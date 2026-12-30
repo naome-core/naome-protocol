@@ -1,6 +1,7 @@
 //! Machine-readable failures shared by command stderr and JSON-line sessions.
 use super::{Effect, Retry, custody, projection, report, session};
 use crate::{evaluation, store, wire::Id};
+use anyhow::Error;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -56,17 +57,24 @@ pub(crate) enum NextAction {
 }
 
 impl NextAction {
+    /// A retry can increase a budget only below its operation's hard ceiling.
+    pub(super) fn below(self, used: usize, ceiling: usize) -> Self {
+        if used < ceiling {
+            self
+        } else {
+            Self::CheckLimits
+        }
+    }
+
     pub(super) fn science(kind: crate::science::ProblemCode) -> Self {
         use crate::science::ProblemCode::*;
         use NextAction::*;
         match kind {
-            Budget | Depth | Limit | ByteBudget | ModuleLimit | ModuleMemory | MachineLimit => {
-                CheckLimits
-            }
+            kind if kind.is_limit() => CheckLimits,
             Unavailable | UncheckedSource | UnboundEvidence | AuditRequired
             | UnverifiedExecution => ObtainMissingEvidence,
-            Unadmitted | UnadmittedArgument | UnadmittedMapping | UnadmittedAuditor
-            | UnapprovedMachine | UnapprovedModule => CheckPolicy,
+            Unadmitted | UnadmittedArgument | UnadmittedChecker | UnadmittedMapping
+            | UnadmittedAuditor | UnapprovedMachine | UnapprovedModule => CheckPolicy,
             _ => CheckInput,
         }
     }
@@ -191,7 +199,7 @@ failures! {
 }
 
 /// Describe a command failure. Only the display string is free text.
-pub fn error_report(error: &anyhow::Error) -> Value {
+pub fn error_report(error: &Error) -> Value {
     let (mut report, action) = fields(error);
     if let Some(input) = error.downcast_ref::<store::ArchiveInput>() {
         report["source_index"] = json!(input.source_index);
@@ -225,76 +233,65 @@ pub fn error_report(error: &anyhow::Error) -> Value {
     report
 }
 
-fn fields(error: &anyhow::Error) -> (Value, NextAction) {
+/// Keep per-source diagnostics consistent with top-level failures.
+pub(super) fn archive_issue(error: &Error) -> Option<(Value, NextAction)> {
+    if let Some(reason) = error.downcast_ref::<store::ArchiveFailure>() {
+        return Some((json!(reason), reason.next_action()));
+    }
+    let reason = error.downcast_ref::<store::ArchiveError>()?;
+    Some((json!(reason), reason.next_action()))
+}
+
+fn fields(error: &Error) -> (Value, NextAction) {
     use NextAction::*;
     use RequestFailure::*;
-    if error.is::<report::ResponseWrite>() {
-        return (json!(ResponseWriteFailed), InspectResponses);
+    // First match wins, including errors wrapped in a more specific context.
+    // Keep each typed cause next to its public payload and recovery action.
+    macro_rules! diagnose {
+        ($($ty:ty, $cause:pat => $detail:expr, $action:expr;)+) => {
+            $(if let Some($cause) = error.downcast_ref::<$ty>() {
+                return (json!($detail), $action);
+            })+
+        };
     }
-    if let Some(problem) = error.downcast_ref::<crate::science::Problem>() {
-        let action = NextAction::science(problem.kind());
-        return (
-            json!({"code":problem.code(),"input":problem.input(),"domain":"science"}),
-            action,
-        );
+    diagnose! {
+        report::ResponseWrite, _ => ResponseWriteFailed, InspectResponses;
+        crate::science::Problem, p => json!({
+            "code": p.code(), "input": p.input(), "domain": "science"
+        }), NextAction::science(p.kind());
     }
     if let Some(request) = error.downcast_ref::<RecoveryRequest>()
         && let Some(report) = request.fields(error)
     {
         return report;
     }
-    if error.is::<session::RequestTooLarge>() {
-        return (
-            json!(SessionRequestTooLarge {
-                maximum_bytes: session::LINE_LIMIT,
-                terminal: true,
-            }),
-            SplitRequest,
-        );
+    diagnose! {
+        session::RequestTooLarge, _ => SessionRequestTooLarge {
+            maximum_bytes: session::LINE_LIMIT, terminal: true,
+        }, SplitRequest;
     }
     if let Some(failure) = error.downcast_ref::<crate::execution::Failure>() {
         let mut detail = json!(failure);
         detail["domain"] = json!("execution");
         return (detail, failure.next_action());
     }
-    if let Some(&crate::comparison::EmptyComparisonField(field)) = error.downcast_ref() {
-        return (json!(InvalidComparisonPlan { field }), CheckStudy);
+    diagnose! {
+        crate::comparison::EmptyComparisonField, e => InvalidComparisonPlan { field: e.0 }, CheckStudy;
+        crate::comparison::TrialRejection, e => e, CheckStudy;
+        evaluation::DuplicateQueryReference, e => DuplicateQueryReference(e), CheckInput;
+        evaluation::DuplicateArgument, e => DuplicateArgument { argument: e.0 }, CheckInput;
+        evaluation::AssessmentLimitExceeded, e => AssessmentLimitExceeded(e), CheckLimits;
+        crate::payload::CaptureFailure, e => e, e.next_action();
+        store::InvalidScanBudget, e => InvalidScanBudget(e), CheckLimits;
+        store::search::SearchError, e => json!({"code": e}), e.next_action();
     }
-    if let Some(rejection) = error.downcast_ref::<crate::comparison::TrialRejection>() {
-        return (json!(rejection), CheckStudy);
+    if let Some((code, action)) = archive_issue(error) {
+        return (json!({"code":code}), action);
     }
-    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateQueryReference>() {
-        return (json!(DuplicateQueryReference(duplicate)), CheckInput);
-    }
-    if let Some(&evaluation::DuplicateArgument(argument)) = error.downcast_ref() {
-        return (json!(DuplicateArgument { argument }), CheckInput);
-    }
-    if let Some(limit) = error.downcast_ref::<evaluation::AssessmentLimitExceeded>() {
-        return (json!(AssessmentLimitExceeded(limit)), CheckLimits);
-    }
-    if let Some(failure) = error.downcast_ref::<crate::payload::CaptureFailure>() {
-        return (json!(failure), failure.next_action());
-    }
-    if let Some(limit) = error.downcast_ref::<store::InvalidScanBudget>() {
-        return (json!(InvalidScanBudget(limit)), CheckLimits);
-    }
-    if let Some(reason) = error.downcast_ref::<store::search::SearchError>() {
-        return (json!({"code":reason}), reason.next_action());
-    }
-    if let Some(reason) = error.downcast_ref::<store::ArchiveFailure>() {
-        return (json!({"code":reason}), reason.next_action());
-    }
-    if let Some(&evaluation::InvalidReceipt { field, .. }) = error.downcast_ref() {
-        return (json!(InvalidReceipt { field }), CheckInput);
-    }
-    if let Some(condition) = error.downcast_ref::<store::ArchiveError>() {
-        return (json!({"code":condition}), condition.next_action());
-    }
-    if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
-        return (json!({"code":condition}), condition.next_action());
-    }
-    if let Some(syntax) = error.downcast_ref::<clap::Error>() {
-        return (arguments(syntax), CheckArguments);
+    diagnose! {
+        evaluation::InvalidReceipt, e => InvalidReceipt { field: e.field }, CheckInput;
+        projection::ProjectionError, e => json!({"code": e}), e.next_action();
+        clap::Error, e => arguments(e), CheckArguments;
     }
     if let Some(failure) = error.downcast_ref::<serde_json::Error>()
         && !failure.is_io()
@@ -327,27 +324,15 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
         };
         return (json!(failure), action);
     }
-    if let Some(limit) = error.downcast_ref::<crate::conformance::SuiteLimit>() {
-        return (json!(SuiteLimit { limit }), CheckLimits);
-    }
-    if error.is::<crate::kit::DigestMismatch>() {
-        return (json!(KitPinMismatch), VerifySourcePin);
-    }
-    if error.is::<store::InventoryBudgetExceeded>() {
-        return (json!(ByteBudgetExhausted), IncreaseByteBudget);
-    }
-    if let Some(&crate::wire::IdentityMismatch(expected)) = error.downcast_ref() {
-        return (json!(IdentityMismatch { expected }), VerifySourcePin);
-    }
-    if error.is::<store::NotVisible>() {
-        let code = store::ArchiveError::UnavailableInput;
-        return (json!({"code":code}), code.next_action());
-    }
-    if let Some(&limit) = error.downcast_ref::<crate::wire::DecodeLimit>() {
-        return (json!(DecoderLimit { limit }), CheckLimits);
-    }
-    if let Some(condition) = error.downcast_ref::<CommandFailure>() {
-        return (json!(condition), condition.next_action());
+    diagnose! {
+        crate::conformance::SuiteLimit, e => SuiteLimit { limit: e }, CheckLimits;
+        crate::kit::DigestMismatch, _ => KitPinMismatch, VerifySourcePin;
+        store::InventoryBudgetExceeded, _ => ByteBudgetExhausted, IncreaseByteBudget;
+        crate::wire::IdentityMismatch, e => IdentityMismatch { expected: e.0 }, VerifySourcePin;
+        store::NotVisible, _ => json!({"code": store::ArchiveError::UnavailableInput}),
+            store::ArchiveError::UnavailableInput.next_action();
+        crate::wire::DecodeLimit, &limit => DecoderLimit { limit }, CheckLimits;
+        CommandFailure, e => e, e.next_action();
     }
     if let Some(kind) = io_kind(error) {
         use std::io::ErrorKind;
@@ -364,7 +349,7 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
     (json!(CommandFailed), InspectFailure)
 }
 
-fn io_kind(error: &anyhow::Error) -> Option<std::io::ErrorKind> {
+fn io_kind(error: &Error) -> Option<std::io::ErrorKind> {
     error
         .downcast_ref::<std::io::Error>()
         .map(std::io::Error::kind)
@@ -487,7 +472,7 @@ pub(super) struct RecoveryRequest {
 }
 
 impl RecoveryRequest {
-    fn fields(&self, error: &anyhow::Error) -> Option<(Value, NextAction)> {
+    fn fields(&self, error: &Error) -> Option<(Value, NextAction)> {
         use crate::payload::{PayloadCheckOutcome::*, RecoveryDetail};
         use NextAction::*;
         use RequestFailure::*;

@@ -1,15 +1,15 @@
 //! A correction can exclude evidence only under a separately authorized,
 //! well-typed comparison. The first operand is always the correction.
-use super::{Document, Engine, Id, Problem::*, Value, check_record};
+use super::{Engine, Problem::*, Value, check_record};
+use crate::prelude::*;
 use crate::{evaluation::EvidenceView, store::ReadBudget};
-use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value as Json;
-use std::{cell::RefCell, collections::BTreeMap};
+use std::cell::RefCell;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     pub(crate) struct Scope {
         pub profile: Id,
-        #[serde(deserialize_with = "crate::profile::unique_json::value")]
+        #[serde(deserialize_with = "unique_json::value")]
         pub selector: Json,
     }
 }

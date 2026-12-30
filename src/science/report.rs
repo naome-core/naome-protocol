@@ -1,24 +1,22 @@
 //! Closed results of investigator-defined types. One rule checks the values in
 //! each signed occurrence. Neither the rule nor a delegate may replace them.
 use super::{
-    Bindings, Document, Engine, Id, Kind, MAX_ITEMS, MAX_RESULT_NODES, Problem::*, Value,
-    check_record, label, program::Program,
+    Bindings, Engine, MAX_ITEMS, Problem::*, Value, check_record, label, program::Program,
 };
 use crate::evaluation::ReceiptBranch;
-use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// Values use reference units. The signed occurrence retains the reported
     /// precision and the original source locators, including for a missing value.
     #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
     pub struct Report {
         pub occurrence: Id,
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub values: BTreeMap<String, Value>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-        pub sources: BTreeMap<String, BTreeSet<Id>>,
+        #[serde(deserialize_with = "unique_json::sets")]
+        pub sources: BTreeMap<String, IdSet>,
     }
 }
 
@@ -27,7 +25,7 @@ impl Document {
         self.has_role(super::REPORT_ROLE)
     }
 
-    fn report_sources(&self) -> BTreeMap<String, BTreeSet<Id>> {
+    fn report_sources(&self) -> BTreeMap<String, IdSet> {
         let mut sources = BTreeMap::<_, BTreeSet<_>>::new();
         for edge in self.links("source-input") {
             sources
@@ -56,7 +54,7 @@ impl Engine<'_> {
             .map(|(key, value)| {
                 check_record(label(key))?;
                 let value = self.reported(schema, value, 0)?;
-                value.count_nodes(self.grants.limits.depth, remaining)?;
+                value.count_nodes(&self.meter.depth, remaining)?;
                 // Include the enclosing list when an assessment forwards this report.
                 value.check_json_depth(8)?;
                 Ok((key.clone(), value))
@@ -98,7 +96,8 @@ impl Engine<'_> {
                 }),
         )?;
         self.argument_fields(argument)?;
-        let mut remaining = MAX_RESULT_NODES;
+        let mut remaining = self.result_limit;
+        let initial = remaining;
         let expected = claim
             .fields
             .contains_key("values")
@@ -107,7 +106,7 @@ impl Engine<'_> {
         let required = claim.report_sources();
         let witnesses = if claim.fields.contains_key("witnesses") {
             let names = claim
-                .field::<crate::profile::unique_json::UniqueSet<String>>("witnesses")
+                .field::<unique_json::UniqueSet<String>>("witnesses")
                 .context(Invalid)?
                 .0;
             check_record(!names.is_empty())?;
@@ -175,6 +174,9 @@ impl Engine<'_> {
             });
         }
         check_record(conditions.is_empty())?;
+        if let Some(nodes) = &mut self.trace.result_nodes {
+            *nodes += initial - remaining;
+        }
         Ok(reports)
     }
 }

@@ -1,29 +1,29 @@
 //! Snapshot identity, local catalog storage, and scoped manifest reads.
 use super::{
-    AccessUse, Archive, ArchiveError, ArchiveLimits, ObjectAvailability, RecordCursor,
-    UnscannedRecords,
+    AccessUse, Archive, ArchiveError, ArchiveLimits, Manifest, NotVisible, ObjectAvailability,
+    RecordCursor, UnscannedRecords,
+    custody::{BATCH_BYTES, Item, MEMBERS, tree::Tree},
+    inventory, scalar,
 };
-use crate::store::scalar;
+use crate::prelude::*;
 use crate::{
-    profile::{PROFILE, PROFILE_ID, PUBLIC},
-    wire::{Id, Record},
+    profile::{PROFILE_ID, PUBLIC_ID},
+    wire::Record,
 };
-use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
     rc::Rc,
 };
 
-use super::{
-    Manifest,
-    custody::{BATCH_BYTES, Item, MEMBERS, tree::Tree},
-    inventory,
-};
-use crate::profile::{Document, allows};
+// A withdrawal can require a new physical tree. A declared local successor
+// still supersedes its seal parent for navigation and continuation.
+pub(super) const LIVE_TIPS: &str = "
+    SELECT head, source FROM custody_tips t
+    WHERE (?1 IS NULL OR source=?1) AND NOT EXISTS (
+        SELECT 1 FROM archive_seal_parents p WHERE p.source=t.source AND p.parent=t.head
+    )";
 
 /// The manifest and its verified members are exposed together, read-only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -31,7 +31,7 @@ use crate::profile::{Document, allows};
 pub struct SnapshotView {
     pub(crate) manifest: Manifest,
     #[serde(skip)]
-    pub objects: BTreeSet<Id>,
+    pub objects: IdSet,
 }
 
 impl std::ops::Deref for SnapshotView {
@@ -148,6 +148,7 @@ pub struct InventoryBudgetExceeded;
 
 /// Logical byte allowance and the policies and profiles already charged in this view.
 /// Only the remaining byte count may cross a horizon boundary.
+#[derive(Default)]
 pub(crate) struct ReadBudget {
     remaining: Rc<Cell<usize>>,
     read_policies: BTreeMap<Id, bool>,
@@ -155,11 +156,14 @@ pub(crate) struct ReadBudget {
 }
 
 impl ReadBudget {
+    pub(crate) fn standard() -> Self {
+        Self::new(crate::evaluation::default_byte_limit())
+    }
+
     pub(crate) fn new(remaining: usize) -> Self {
         Self {
             remaining: Rc::new(Cell::new(remaining)),
-            read_policies: BTreeMap::new(),
-            profile_read: false,
+            ..Self::default()
         }
     }
 
@@ -167,8 +171,7 @@ impl ReadBudget {
     pub(crate) fn shared_allowance(&self) -> Self {
         Self {
             remaining: self.remaining.clone(),
-            read_policies: BTreeMap::new(),
-            profile_read: false,
+            ..Self::default()
         }
     }
 
@@ -253,11 +256,16 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
+    pub(super) fn enclosing_heads(&self) -> &[Id] {
+        match self.view {
+            InventoryView::Materialized(snapshot) => &snapshot.inherited_access,
+            InventoryView::Paged(_) => &[],
+        }
+    }
+
     /// Carry this enclosing view's read constraints into a separately committed inner cut.
     pub(crate) fn inherit_access_into(&self, inner: &mut Snapshot) -> Result<()> {
-        if let InventoryView::Materialized(parent) = &self.view {
-            inner.inherited_access.clone_from(&parent.inherited_access);
-        }
+        inner.inherited_access = self.enclosing_heads().to_vec();
         let scope = self.id()?;
         if !inner.inherited_access.contains(&scope) {
             inner.inherited_access.push(scope);
@@ -274,7 +282,7 @@ impl<'a> InventoryReader<'a> {
     /// A study may refer to a separately admitted cutoff or to a manifest
     /// inside this view. Both routes require complete membership and inherit
     /// the current permissions before returning the cutoff to any caller.
-    pub(crate) fn study_cut(&self, id: Id) -> Result<Snapshot> {
+    pub(crate) fn committed_cut(&self, id: Id) -> Result<Snapshot> {
         let snapshot = match self.archive.head(id) {
             Ok(mut snapshot) => {
                 self.inherit_access_into(&mut snapshot)?;
@@ -296,7 +304,7 @@ impl<'a> InventoryReader<'a> {
         let snapshot = self.linked_snapshot(id)?;
         ensure!(
             self.covers(&snapshot)?,
-            super::ArchiveError::ReceiptInventoryOutsideView
+            ArchiveError::ReceiptInventoryOutsideView
         );
         Ok(snapshot)
     }
@@ -381,7 +389,7 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn resolve_with(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
-        ensure!(self.contains(id)?, super::NotVisible("outside snapshot"));
+        ensure!(self.contains(id)?, NotVisible("outside snapshot"));
         self.resolve_visited(id, usage)
     }
 
@@ -390,10 +398,9 @@ impl<'a> InventoryReader<'a> {
         let (bytes, access) = self
             .archive
             .raw_catalog_bytes(id)?
-            .context(super::NotVisible("unavailable"))?;
+            .context(NotVisible("unavailable"))?;
         self.check_scope(id, access, matches!(usage, AccessUse::Purpose("read")))?;
-        self.archive
-            .check_scoped_access(access, |policy| usage.permits(policy))?;
+        self.archive.check_scoped_access(access, usage.purpose())?;
         usage.check_derivative(id, &bytes)?;
         Ok((bytes, access))
     }
@@ -402,16 +409,14 @@ impl<'a> InventoryReader<'a> {
         for grant in super::grant_chain(access) {
             ensure!(
                 self.contains(grant)?,
-                super::NotVisible("missing access descriptor")
+                NotVisible("missing access descriptor")
             );
         }
         let head = self.id()?;
         self.require_scope(head, id, access, point_read, false)?;
-        if let InventoryView::Materialized(snapshot) = &self.view {
-            for &scope in &snapshot.inherited_access {
-                // A point grant at an enclosing horizon cannot authorize a different one.
-                self.require_scope(scope, id, access, false, true)?;
-            }
+        for &scope in self.enclosing_heads() {
+            // A point grant at an enclosing horizon cannot authorize a different one.
+            self.require_scope(scope, id, access, false, true)?;
         }
         Ok(())
     }
@@ -420,21 +425,13 @@ impl<'a> InventoryReader<'a> {
         Archive::read_with(id, |key| Ok(self.resolve(key)?.0))
     }
 
-    pub(crate) fn read_with_binding(&self, id: Id) -> Result<(Document, Id)> {
-        let (bytes, access) = self.resolve(id)?;
-        let document = Archive::decode_document(&bytes, |key| Ok(self.resolve(key)?.0))?;
-        Ok((document, access))
-    }
-
     pub(crate) fn read_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Document> {
-        Archive::read_with(id, |key| {
-            if key == *PROFILE_ID && budget.profile_read {
-                return Ok(PROFILE.to_vec());
-            }
-            let bytes = self.resolve_bounded(key, budget)?;
-            budget.profile_read |= key == *PROFILE_ID && bytes == PROFILE;
-            Ok(bytes)
-        })
+        let mut checked = budget.profile_read;
+        let result = Archive::read_checked(id, &mut checked, |key| {
+            Ok((self.resolve_bounded(key, budget)?, ()))
+        });
+        budget.profile_read = checked;
+        result.map(|(doc, _)| doc)
     }
 
     /// Check membership and permission, then charge before reading and verifying the bytes.
@@ -449,11 +446,12 @@ impl<'a> InventoryReader<'a> {
         Ok(self
             .archive
             .raw_catalog_bytes(id)?
-            .context(super::NotVisible("unavailable"))?
+            .context(NotVisible("unavailable"))?
             .0)
     }
 
-    pub(crate) fn readable_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<()> {
+    /// Return the grant verified in this view so a proof can cite it without a second lookup.
+    pub(crate) fn readable_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Id> {
         self.check_read(id, budget, true)
     }
 
@@ -462,24 +460,22 @@ impl<'a> InventoryReader<'a> {
         id: Id,
         budget: &mut ReadBudget,
         point_read: bool,
-    ) -> Result<()> {
+    ) -> Result<Id> {
         let access = self.read_access(id, point_read)?;
         let permitted = if let Some(&prior) = budget.read_policies.get(&access) {
             prior
         } else {
             budget.charge(self.archive.size(access)?)?;
-            let grant = self
-                .archive
-                .check_scoped_access(access, |policy| allows(policy, "read"));
-            // Only successful checks can discount subsequent transfer checks.
-            if !point_read && grant.is_err() {
-                return grant;
-            }
-            budget.read_policies.insert(access, grant.is_ok());
-            grant.is_ok()
+            let allowed = match self.archive.check_scoped_access(access, "read") {
+                Ok(()) => true,
+                Err(error) if point_read && error.is::<NotVisible>() => false,
+                Err(error) => return Err(error),
+            };
+            budget.read_policies.insert(access, allowed);
+            allowed
         };
-        ensure!(permitted, super::NotVisible("use withheld"));
-        Ok(())
+        ensure!(permitted, NotVisible("use withheld"));
+        Ok(access)
     }
 
     pub(crate) fn explain(
@@ -489,13 +485,9 @@ impl<'a> InventoryReader<'a> {
         budget: usize,
         depth: usize,
     ) -> super::Closure {
-        self.archive.dependency_walk(
-            roots,
-            budget,
-            depth,
-            |_, _| false,
-            |key| Ok(self.resolve_for(key, purpose)?.0),
-        )
+        self.archive.dependency_walk(roots, budget, depth, |key| {
+            Ok(self.resolve_for(key, purpose)?.0)
+        })
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
@@ -506,23 +498,21 @@ impl<'a> InventoryReader<'a> {
     pub(crate) fn authorize(&self, id: Id, usage: AccessUse<'_>) -> Result<Id> {
         let point_read = matches!(usage, AccessUse::Purpose("read"));
         let access = self.read_access(id, point_read)?;
-        self.archive
-            .check_scoped_access(access, |policy| usage.permits(policy))?;
+        self.archive.check_scoped_access(access, usage.purpose())?;
         Ok(access)
     }
 
     /// Verify the member and its access descriptor together, including point
     /// restrictions in this and every enclosing view, before checking the policy.
     pub(crate) fn read_access(&self, id: Id, point_read: bool) -> Result<Id> {
-        use super::NotVisible;
         ensure!(self.contains(id)?, NotVisible("outside snapshot"));
-        let access = scalar(
-            &self.archive.db,
-            "SELECT access FROM objects WHERE id=? AND data IS NOT NULL",
-            [id],
-        )
-        .optional()?
-        .context(NotVisible("unavailable"))?;
+        let access = self
+            .archive
+            .lookup(
+                "SELECT access FROM objects WHERE id=? AND data IS NOT NULL",
+                [id],
+            )?
+            .context(NotVisible("unavailable"))?;
         self.check_scope(id, access, point_read)?;
         Ok(access)
     }
@@ -594,8 +584,9 @@ impl<'a> InventoryReader<'a> {
         purpose: &str,
         mut visit: impl FnMut(Id, Result<Document>) -> Result<()>,
     ) -> Result<Option<UnscannedRecords>> {
+        let mut checked = false;
         self.scan_records(after, budget, |id| {
-            let read = Archive::read_document_for(id, purpose, |key, usage| {
+            let read = Archive::read_document_for(id, purpose, &mut checked, |key, usage| {
                 if key == id {
                     self.resolve_visited(key, AccessUse::Purpose(usage))
                 } else {
@@ -630,7 +621,7 @@ impl Archive {
     }
 
     fn deposit_manifest_blob(&self, manifest: &Manifest) -> Result<Id> {
-        let deposit = self.blob(&manifest.bytes()?, Id::blob(PUBLIC))?;
+        let deposit = self.blob(&manifest.bytes()?, *PUBLIC_ID)?;
         ensure!(
             deposit.availability == ObjectAvailability::Available,
             ArchiveError::SnapshotManifestWithdrawn
@@ -638,25 +629,23 @@ impl Archive {
         Ok(deposit.id)
     }
 
-    pub fn snapshot(&self, source: &str, parents: BTreeSet<Id>) -> Result<Snapshot> {
+    pub fn snapshot(&self, source: &str, parents: IdSet) -> Result<Snapshot> {
         self.head(self.snapshot_id(source, parents)?)
     }
 
     /// Seal all locally available members without materializing the inventory. A compatible
     /// full parent reuses its trees and reads only catalog rows deposited since that parent.
-    pub fn snapshot_id(&self, source: &str, parents: BTreeSet<Id>) -> Result<Id> {
+    pub fn snapshot_id(&self, source: &str, parents: IdSet) -> Result<Id> {
         inventory::validate_parents(&parents)?;
         self.with_writer(|| {
             let (water, withdrawal_serial) = self.archive_revision()?;
             let encoded = serde_json::to_string(&parents)?;
-            let existing: Option<Id> = scalar(
-                &self.db,
+            if let Some(id) = self.lookup(
                 "SELECT id FROM archive_seals
-             WHERE source=? AND parents=? AND high_water=? AND withdrawal_serial=? ORDER BY rowid DESC LIMIT 1",
+                 WHERE source=? AND parents=? AND high_water=? AND withdrawal_serial=?
+                 ORDER BY rowid DESC LIMIT 1",
                 params![source, encoded, water, withdrawal_serial],
-            )
-            .optional()?;
-            if let Some(id) = existing {
+            )? {
                 return Ok(id);
             }
             let mut base = None;
@@ -724,27 +713,19 @@ impl Archive {
     /// Continue a full local tip, inferring the source when only one is eligible.
     pub fn continue_local_tip(&self, source: Option<&str>) -> Result<Id> {
         self.write_batch(|| {
-            // A withdrawal may rebuild the custody tree. Full seal parents still identify
-            // the tips it continued even when the physical ancestry had to be rebuilt.
-            let mut query = self.db.prepare(
-                "WITH live_tips AS (
-                 SELECT t.head,s.high_water,s.withdrawal_serial,t.source FROM custody_tips t
-                 LEFT JOIN archive_seals s ON s.id=t.head
-                 WHERE (?1 IS NULL OR t.source=?1) AND NOT EXISTS (
-                     SELECT 1 FROM archive_seal_parents p
-                     WHERE p.source=t.source AND p.parent=t.head
+            let mut query = self.db.prepare_cached(&format!(
+                "WITH tips AS (
+                    SELECT t.head, s.high_water, s.withdrawal_serial, t.source
+                    FROM ({LIVE_TIPS}) t LEFT JOIN archive_seals s ON s.id=t.head
                  )
-             )
-             SELECT head,high_water,withdrawal_serial,source FROM live_tips
-             WHERE ?1 IS NOT NULL OR source IN (
-                 SELECT source FROM live_tips WHERE high_water IS NOT NULL
-             )",
-            )?;
+                 SELECT * FROM tips WHERE ?1 IS NOT NULL OR source IN
+                    (SELECT source FROM tips WHERE high_water IS NOT NULL)"
+            ))?;
             let mut rows = query.query([source])?;
             let mut full = None;
             let mut competing_append = false;
             while let Some(row) = rows.next()? {
-                let id: Id = row.get::<_, Id>(0)?;
+                let id: Id = row.get(0)?;
                 if let Some(water) = row.get::<_, Option<i64>>(1)? {
                     ensure!(full.is_none(), ArchiveError::AmbiguousTip);
                     full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
@@ -752,11 +733,10 @@ impl Archive {
                     let tip = self.custody_head(id)?;
                     // Selected cuts build a new tree. Explicit custody appends bootstrap a
                     // lineage or name their physical parent as their sole origin.
-                    let append = tip.bootstrap
-                        || tip.parent.is_some_and(|parent| {
-                            tip.origins.len() == 1 && tip.origins.contains(&parent)
-                        });
-                    competing_append |= append;
+                    competing_append |= tip.bootstrap
+                        || tip
+                            .parent
+                            .is_some_and(|parent| tip.origins.iter().copied().eq([parent]));
                 }
             }
             drop(rows);
@@ -823,22 +803,19 @@ impl Archive {
         )? != 0)
     }
 
-    pub(super) fn register_local(
-        &self,
-        m: &Manifest,
-        base: Option<Id>,
-        supplied: bool,
-    ) -> Result<()> {
-        if self.register_snapshot(m, false)? {
+    pub(super) fn register_local(&self, head: Id, base: Option<Id>, supplied: bool) -> Result<()> {
+        // Verify the stored commitment, including when a prior delivery already installed it.
+        let m = self.custody_head(head)?.manifest()?;
+        if self.register_snapshot(&m, false)? {
             // Only independent supply of this exact cut can close a previous
             // partial admission. Rebuilding an ancestor index grants no access.
             if supplied {
                 self.db
-                    .execute("DELETE FROM archive_omissions WHERE head=?", [m.id()?])?;
+                    .execute("DELETE FROM archive_omissions WHERE head=?", [head])?;
             }
             self.db.execute(
                 "INSERT INTO custody_tips VALUES(?,?)",
-                params![m.source, m.id()?],
+                params![m.source, head],
             )?;
             if let Some(parent) = base {
                 self.db.execute(
@@ -850,12 +827,7 @@ impl Archive {
         Ok(())
     }
 
-    pub fn seal_members(
-        &self,
-        source: &str,
-        parents: BTreeSet<Id>,
-        objects: BTreeSet<Id>,
-    ) -> Result<Snapshot> {
+    pub fn seal_members(&self, source: &str, parents: IdSet, objects: IdSet) -> Result<Snapshot> {
         self.with_writer(|| {
             let head = self.seal_ids(
                 source,
@@ -872,10 +844,10 @@ impl Archive {
     pub(super) fn seal_ids(
         &self,
         source: &str,
-        parents: &BTreeSet<Id>,
+        parents: &IdSet,
         base: Option<Id>,
         ids: impl Iterator<Item = Result<Id>>,
-        withheld: &BTreeSet<Id>,
+        withheld: &IdSet,
     ) -> Result<Id> {
         let mut cursor = base;
         let mut items = Vec::new();
@@ -889,38 +861,31 @@ impl Archive {
             } else if let Some((bytes, access)) = self.raw(id)? {
                 Item::new(id, access, Some(bytes))
             } else {
-                let access = scalar(&self.db, "SELECT access FROM objects WHERE id=?", [id])
-                    .optional()?
-                    .unwrap_or_else(|| Id::blob(PUBLIC));
+                let access = self.catalog_access(id)?.unwrap_or(*PUBLIC_ID);
                 Item::new(id, access, None)
             };
             supplied &= !item.member.absent;
             if !items.is_empty()
                 && (items.len() == MEMBERS || total + item.bytes.len() > BATCH_BYTES)
             {
-                cursor = Some(
-                    self.admit_batch(source, cursor, &items, parents, false, None)?
-                        .head,
-                );
+                let batch = self.admit_batch(source, cursor, &items, parents, false, None)?;
+                cursor = Some(batch.head);
                 items.clear();
                 total = 0;
             }
             total += item.bytes.len();
             items.push(item);
         }
-        let head = self
-            .admit_batch(source, cursor, &items, parents, false, None)?
-            .head;
-        let manifest = self.custody_head(head)?.manifest()?;
-        self.register_local(&manifest, base, supplied)?;
-        Ok(head)
+        let batch = self.admit_batch(source, cursor, &items, parents, false, None)?;
+        self.register_local(batch.head, base, supplied)?;
+        Ok(batch.head)
     }
     /// Seal the readable forward dependency closure of explicitly selected objects.
     pub fn selected_snapshot(
         &self,
         source: &str,
-        parents: BTreeSet<Id>,
-        roots: BTreeSet<Id>,
+        parents: IdSet,
+        roots: IdSet,
     ) -> Result<Snapshot> {
         self.selected_snapshot_with_limits(source, parents, roots, ArchiveLimits::default())
     }
@@ -929,8 +894,8 @@ impl Archive {
     pub fn selected_snapshot_with_limits(
         &self,
         source: &str,
-        parents: BTreeSet<Id>,
-        roots: BTreeSet<Id>,
+        parents: IdSet,
+        roots: IdSet,
         mut limits: ArchiveLimits,
     ) -> Result<Snapshot> {
         ensure!(!roots.is_empty(), super::ArchiveFailure::InvalidSelection);
@@ -939,11 +904,9 @@ impl Archive {
             let mut objects = roots;
             while let Some(id) = pending.pop() {
                 limits.charge(self.size(id)?)?;
-                let (bytes, access) = self
-                    .raw(id)?
-                    .context(super::ArchiveError::UnavailableInput)?;
+                let (bytes, access) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
                 limits.charge(self.size(access)?)?;
-                self.check_access(access, |policy| allows(policy, "read"))?;
+                self.check_access(access, "read")?;
                 let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
                 // Records carry their own grant. A blob's grant is custody metadata.
                 let blob_grant = record.is_none().then_some(access);
@@ -971,12 +934,10 @@ impl Archive {
     }
 
     pub(super) fn active_manifest(&self, id: Id) -> Result<Manifest> {
-        let b: Option<Vec<u8>> = scalar(
-            &self.db,
+        let b: Option<Vec<u8>> = self.lookup(
             "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END FROM heads WHERE id=?1",
             params![id, Manifest::MAX_BYTES as i64],
-        )
-        .optional()?;
+        )?;
         if b.is_none()
             && let Some(h) = self.custody_head_if_present(id)?
         {
@@ -994,11 +955,7 @@ impl Archive {
     }
 
     pub(super) fn registered_head(&self, id: Id) -> Result<bool> {
-        Ok(scalar(
-            &self.db,
-            "SELECT EXISTS(SELECT 1 FROM heads WHERE id=?)",
-            [id],
-        )?)
+        self.exists("SELECT 1 FROM heads WHERE id=?", [id])
     }
 
     pub(crate) fn local_receipt_horizon(&self, id: Id) -> Result<Snapshot> {
@@ -1006,7 +963,7 @@ impl Archive {
         // Direct replay uses only a horizon the archive already recognizes on its own.
         ensure!(
             self.registered_head(id)?,
-            super::ArchiveError::ReceiptHorizonNotAdmitted
+            ArchiveError::ReceiptHorizonNotAdmitted
         );
         Manifest::decode(id, &self.resolve_local(id)?)?.load(&self.db)
     }
@@ -1022,32 +979,26 @@ mod tests {
         let path = dir.path().join("archive.nao");
         let writer = Archive::open(&path)?;
         writer.db.busy_timeout(std::time::Duration::ZERO)?;
-        let public = Id::blob(PUBLIC);
+        let public = Id::blob(crate::profile::PUBLIC);
         let a = writer.blob(b"first", public)?.id;
         let b = writer.blob(b"second", public)?.id;
         let cut = writer.snapshot("both", Default::default())?;
         let reader = Archive::open_for_read(&path)?;
         let roots = [a, a, b];
-        let walk = reader.dependency_walk(
-            &roots,
-            2,
-            0,
-            |_, _| false,
-            |id| {
-                let bytes = reader.resolve(&cut, id, "read")?;
-                if id == a {
-                    let error = writer.withdraw(b).unwrap_err();
-                    assert_eq!(
-                        error
-                            .downcast_ref::<rusqlite::Error>()
-                            .unwrap()
-                            .sqlite_error_code(),
-                        Some(rusqlite::ErrorCode::DatabaseBusy)
-                    );
-                }
-                Ok(bytes)
-            },
-        );
+        let walk = reader.dependency_walk(&roots, 2, 0, |id| {
+            let bytes = reader.resolve(&cut, id, "read")?;
+            if id == a {
+                let error = writer.withdraw(b).unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .unwrap()
+                        .sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+            }
+            Ok(bytes)
+        });
         assert_eq!(walk.visited, [a, b].into());
         assert!(walk.frontier.is_empty());
         writer.withdraw(b)?;
@@ -1065,7 +1016,7 @@ mod tests {
         let peer = Archive::open_for_read(&path)?;
         let payload = vec![42; crate::store::custody::BLOCK + 1];
         let deposit = || -> Result<_> {
-            let id = archive.blob(&payload, Id::blob(PUBLIC))?.id;
+            let id = archive.blob(&payload, Id::blob(crate::profile::PUBLIC))?.id;
             let head = archive.snapshot_id("batch", BTreeSet::new())?;
             assert_eq!(archive.resolve(head, id, "read")?, payload);
             assert!(peer.head(head).is_err());
@@ -1077,7 +1028,12 @@ mod tests {
         assert!(archive.withdraw(id).is_err());
         assert!(
             archive
-                .capture(&payload[..], "text/plain", 32, Id::blob(PUBLIC))
+                .capture(
+                    &payload[..],
+                    "text/plain",
+                    32,
+                    Id::blob(crate::profile::PUBLIC)
+                )
                 .is_err()
         );
         assert_eq!(archive.resolve(head, id, "read")?, payload);
@@ -1123,7 +1079,7 @@ mod tests {
     #[test]
     fn an_earlier_cut_inherits_withheld_evidence_from_the_review_view() -> Result<()> {
         let archive = Archive::memory()?;
-        let public = Id::blob(PUBLIC);
+        let public = Id::blob(crate::profile::PUBLIC);
         let sample = archive.blob(b"protected sample", public)?.id;
         let method = archive.blob(b"shared method", public)?.id;
         let mut sealed = archive.snapshot("precommitment", Default::default())?;

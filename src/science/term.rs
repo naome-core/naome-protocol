@@ -1,18 +1,15 @@
 //! A datatype describes one family of constructors. Only the local "self"
 //! slot is recursive, so the immutable definition graph stays acyclic.
 use super::{
-    Document, Engine, Id, MAX_ITEMS, MAX_TOKEN_BYTES,
+    Engine, MAX_ITEMS, MAX_TOKEN_BYTES,
     Problem::*,
     Value, check_record, check_type,
     definition::{Bindings, Named, Type, label},
 };
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Deserializer, de::Error};
+use crate::prelude::*;
+use serde::{Deserializer, de::Error};
 use serde_json::Value as Json;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::rc::Rc;
 
 /// A formal target is independent of the author's explanatory text.
 pub(crate) struct Goal<'a> {
@@ -24,7 +21,10 @@ pub(crate) struct Goal<'a> {
 impl Document {
     pub(crate) fn formal_goal(&self) -> Result<Option<Goal<'_>>> {
         let schema = self.optional_link(super::GOAL_TYPE_ROLE).context(Invalid)?;
-        if schema.is_none() && self.text_field("predicate") != Some(super::GOAL_PREDICATE) {
+        if schema.is_none()
+            && (self.has_role(super::CHECKER_ROLE)
+                || self.text_field("predicate") != Some(super::GOAL_PREDICATE))
+        {
             return Ok(None);
         }
         let name = match schema.map(|e| e.qualifier.as_str()) {
@@ -106,7 +106,7 @@ impl Constructors {
         let mut used = BTreeSet::new();
         let mut bound = BTreeMap::new();
         for (name, slots) in constructors {
-            check_record(label(&name) && slots.len() <= engine.grants.limits.arity)?;
+            check_record(label(&name) && engine.meter.arity.permits(slots.len()))?;
             let mut types = Vec::with_capacity(slots.len());
             for slot in slots {
                 let kind = if slot == "self" {
@@ -137,40 +137,45 @@ impl Constructors {
 }
 
 impl Value {
-    /// A native term spends two JSON levels per edge (the object and its args).
-    /// A JSON leaf can have independent nesting even when the term itself fits.
+    /// Preorder counts occurrences, including shared subtrees, in operand order.
+    fn occurrences(&self) -> impl Iterator<Item = (&Self, usize)> {
+        let mut pending = vec![(self, 0)];
+        std::iter::from_fn(move || {
+            let (value, level) = pending.pop()?;
+            if let Self::Term { args, .. } = value {
+                pending.extend(args.iter().rev().map(|arg| (arg, level + 1)));
+            }
+            Some((value, level))
+        })
+    }
+
     pub(crate) fn check_json_depth(&self, enclosing: usize) -> Result<()> {
-        match self {
-            Self::Term { args, .. } => {
-                for arg in args.iter() {
-                    arg.check_json_depth(enclosing + 2)?;
-                }
-            }
-            Self::Json { data, .. } => {
+        for (value, level) in self.occurrences() {
+            if let Self::Json { data, .. } = value {
+                // A term edge uses two levels (object and args). Every JSON container needs two bytes.
                 let room = crate::profile::MAX_JSON_DEPTH
-                    .checked_sub(enclosing + 1)
+                    .checked_sub(enclosing + 2 * level + 1)
                     .context(Depth)?;
-                // Every nested container needs at least two bytes.
                 if data.len() / 2 > room {
-                    let json = self.json_output()?;
-                    ensure!(crate::profile::unique_json::fits_depth(&json, room), Depth);
+                    ensure!(unique_json::fits_depth(&value.json_output()?, room), Depth);
                 }
             }
-            _ => {}
         }
         Ok(())
     }
 
-    fn size(&self, depth: usize) -> Result<usize> {
+    fn size(&self, depth: &super::policy::Ceiling) -> Result<usize> {
         let mut remaining = MAX_ITEMS;
         self.count_nodes(depth, &mut remaining)?;
         Ok(MAX_ITEMS - remaining)
     }
 
-    // Count expanded occurrences, even when two slots share the same allocation.
-    pub(super) fn count_nodes(&self, depth: usize, remaining: &mut usize) -> Result<()> {
-        let mut pending = vec![(self, depth)];
-        while let Some((value, depth)) = pending.pop() {
+    pub(super) fn count_nodes(
+        &self,
+        depth: &super::policy::Ceiling,
+        remaining: &mut usize,
+    ) -> Result<()> {
+        for (value, level) in self.occurrences() {
             let nodes = match value {
                 Self::Bytes { data, .. } | Self::Json { data, .. } => {
                     data.len().div_ceil(1024).max(1)
@@ -178,11 +183,8 @@ impl Value {
                 _ => 1,
             };
             *remaining = remaining.checked_sub(nodes).context(Limit)?;
-            if let Self::Term { args, .. } = value
-                && !args.is_empty()
-            {
-                let child = depth.checked_sub(1).context(Depth)?;
-                pending.extend(args.iter().rev().map(|arg| (arg, child)));
+            if let Self::Term { args, .. } = value {
+                ensure!(args.is_empty() || depth.permits(level + 1), Depth);
             }
         }
         Ok(())
@@ -206,12 +208,11 @@ impl Engine<'_> {
         term: &Value,
     ) -> Result<()> {
         let mut bytes = Vec::new();
-        let mut pending = vec![term];
-        while let Some(node) = pending.pop() {
+        for (node, _) in term.occurrences() {
             let Value::Term {
                 schema,
                 constructor,
-                args,
+                ..
             } = node
             else {
                 bail!(Incompatible)
@@ -222,7 +223,6 @@ impl Engine<'_> {
             let token = datatype.tokens.get(constructor).context(Invalid)?;
             bytes.extend_from_slice(token);
             self.spend(1 + token.len())?;
-            pending.extend(args.iter().rev());
         }
         let complete = if source.is_record() || doc.fields.contains_key("byte_range") {
             let (window, read) = self.read_source(id, doc, source, None)?;
@@ -243,7 +243,7 @@ impl Engine<'_> {
     pub(super) fn same(&mut self, left: &Value, right: &Value) -> Result<bool> {
         check_type(left.kind() == right.kind())?;
         if matches!(left, Value::Term { .. }) {
-            self.spend(left.size(self.grants.limits.depth)?)?;
+            self.spend(left.size(&self.meter.depth)?)?;
         } else if let Value::Bytes { data, .. } | Value::Json { data, .. } = left {
             self.spend(data.len().div_ceil(super::portable::BLOCK))?;
         }
@@ -281,7 +281,7 @@ impl Engine<'_> {
             constructor: name.to_owned(),
             args: args.into(),
         };
-        self.spend(value.size(self.grants.limits.depth)?)?;
+        self.spend(value.size(&self.meter.depth)?)?;
         Ok(value)
     }
 
@@ -321,7 +321,7 @@ impl Engine<'_> {
         depth: usize,
         mut term: Option<&mut TermInputs<'_>>,
     ) -> Result<Value> {
-        ensure!(depth <= self.grants.limits.depth, Depth);
+        ensure!(self.meter.depth.permits(depth), Depth);
         let slot = &self.types[&schema];
         if let Some(inputs) = &mut term {
             inputs.nodes += 1;
@@ -342,7 +342,7 @@ impl Engine<'_> {
             self.spend(1)?;
         }
         match &self.types[&schema] {
-            Type::Quantity { .. } => Ok(Value::normalized(
+            Type::Quantity(..) => Ok(Value::normalized(
                 schema,
                 super::Fraction::deserialize(raw).context(Invalid)?,
             )),

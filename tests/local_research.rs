@@ -1427,6 +1427,60 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
 }
 
 #[test]
+fn a_named_checker_links_its_study_without_granting_a_verdict() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.nao");
+    let db = Archive::open(&path)?;
+    let put = |kind, subject: &str, fields, links| {
+        fixture::put(&db, kind, subject, "stratigraphy", fields, links)
+    };
+    let question = put(Kind::Question, "Layer order", json!({}), vec![])?;
+    let note = put(Kind::Plan, "Site survey", json!({}), vec![])?;
+    let claim = put(
+        Kind::Claim,
+        "Later fill",
+        json!({"predicate":"above"}),
+        vec![],
+    )?;
+    let profile = put(Kind::Profile, "Local model", json!({}), vec![])?;
+    let argument = |method: &str, checker: bool| {
+        let mut links = vec![link("question", question), link("context", note)];
+        if checker {
+            links.push(link("checker", profile));
+        }
+        put(Kind::Argument, method, json!({"method":method}), links)
+    };
+    let candidate = put(
+        Kind::Argument,
+        "Deposits",
+        json!({"method":"interleaving"}),
+        vec![
+            link("checker", profile),
+            link("question", question),
+            link("context", note),
+            link("claim", claim),
+        ],
+    )?;
+    let unrelated = [argument("notes", false)?, argument("signed-tests", true)?];
+    let head = db.snapshot_id("field", Default::default())?;
+    let result = db.question(head, question, 64, None)?;
+    let ids: std::collections::BTreeSet<_> = result.records.iter().map(|r| r.id).collect();
+    assert_eq!(ids, [question, note, claim, candidate, profile].into());
+    assert!(!result.limited_coverage);
+    for row in &result.records {
+        assert!(row.reported_standing.is_none() && row.judgment.is_none());
+        assert!(!unrelated.contains(&row.id));
+    }
+    let prefix = &question.to_string()[4..16];
+    let cli = Cli(&path, dir.path());
+    assert_eq!(
+        cli.run(&["question", prefix, "--head", "@field", "--budget", "64"])?,
+        json!(result)
+    );
+    Ok(())
+}
+
+#[test]
 fn question_links_only_show_checked_readable_sources_within_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("archive.nao");

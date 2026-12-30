@@ -1,5 +1,6 @@
 use super::*;
 use crate::profile::{Kind, link};
+use crate::store::scalar;
 
 use serde_json::json;
 

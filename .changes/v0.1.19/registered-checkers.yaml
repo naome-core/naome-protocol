@@ -1,0 +1,4 @@
+kind: change
+body: Recipients can admit versioned checkers for new argument methods. The evaluator binds named inputs, verifies any required signed reviews and compares a typed result with the submitted value. A predicate bound to a checker keeps its declared meaning even when it shares a name with a built-in method. A successful check alone supplies no claim standing.
+custom:
+  area: Scientific assessment

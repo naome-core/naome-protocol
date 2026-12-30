@@ -181,7 +181,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
             cases: [vec![unit], vec![unit, predecessor], vec![predecessor, unit]]
                 .into_iter()
                 .map(|features| Case {
-                    features,
+                    inputs: features,
                     ..row(receipt)
                 })
                 .collect(),

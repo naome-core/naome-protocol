@@ -1,19 +1,14 @@
 //! A disposable, read-purpose projection. Publish the checked root and all of
 //! its immutable pages in one transaction. Neither belongs to the custody tree.
 use super::{
-    FieldPart, SearchError,
+    FieldPart,
+    SearchError::{InvalidSearchIndex, SearchLimit},
     query::{numeric_key, tokens},
 };
-use crate::{
-    profile::{Document, Kind},
-    store::{Archive, ArchiveLimits, InventoryBudgetExceeded, ReadBudget, custody::tree::Tree},
-    wire::Id,
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::store::{Archive, ArchiveLimits, ReadBudget, custody::tree::Tree};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 pub const MAX_INDEX_KEYS: usize = 2_500_000;
 pub const MAX_INDEX_KEY_BYTES: usize = 256 << 20;
@@ -55,7 +50,7 @@ impl Root {
     // Bind the tokenization tables as well as the projection format and exact pin.
     fn checksum(&self, db: &Connection, head: Id) -> Result<Id> {
         Ok(Id::blob(&serde_json::to_vec(&(
-            "read-search-4",
+            "read-search-5",
             char::UNICODE_VERSION,
             visibility(db, head)?,
             self.id,
@@ -76,17 +71,14 @@ impl Root {
         let Some((id, records, limited, digest)) = row else {
             return Ok(None);
         };
-        ensure!(matches!(limited, 0 | 1), SearchError::InvalidSearchIndex);
+        ensure!(matches!(limited, 0 | 1), InvalidSearchIndex);
         let root = Self {
             id,
             records: usize::try_from(records)?,
             limited: limited != 0,
             reverse,
         };
-        ensure!(
-            root.checksum(tree.db, head)? == digest,
-            SearchError::InvalidSearchIndex
-        );
+        ensure!(root.checksum(tree.db, head)? == digest, InvalidSearchIndex);
         tree.cached(id)?;
         Ok(Some(root))
     }
@@ -134,10 +126,17 @@ pub(super) fn pair_key(first: &str, second: &str) -> String {
     label_key("b", &format!("{first}\0{second}"))
 }
 pub(super) fn equal_key(path: &[FieldPart], value: &Value) -> Result<String> {
-    Ok(format!(
-        "e/{}/",
-        bucket(&serde_json::to_vec(&(path, value))?)
-    ))
+    // Reuse the ordered posting for equality. The original JSON still
+    // distinguishes integer and decimal tokens and resolves long prefixes.
+    let prefix = match value {
+        Value::Number(n) => format!(
+            "{}{}",
+            number_prefix(path)?,
+            number_bucket(&numeric_key(n)?)
+        ),
+        _ => format!("e/{}", bucket(&serde_json::to_vec(&(path, value))?)),
+    };
+    Ok(prefix + "/")
 }
 pub(super) fn number_prefix(path: &[FieldPart]) -> Result<String> {
     Ok(format!("n/{}/", bucket(&serde_json::to_vec(path)?)))
@@ -160,10 +159,10 @@ impl Postings {
         self.bytes = self
             .bytes
             .checked_add(prefix.len() + suffix)
-            .context(SearchError::SearchLimit)?;
+            .context(SearchLimit)?;
         ensure!(
             self.bytes <= MAX_INDEX_KEY_BYTES && self.entries.len() < MAX_INDEX_KEYS,
-            SearchError::SearchLimit
+            SearchLimit
         );
         self.entries.insert((prefix.into_boxed_str(), id));
         Ok(())
@@ -183,7 +182,7 @@ impl Postings {
     }
 
     fn text(&mut self, text: &str, id: Id) -> Result<()> {
-        let mut previous: Option<String> = None;
+        let mut previous: Option<std::borrow::Cow<'_, str>> = None;
         for word in tokens(text) {
             if let Some(first) = &previous {
                 self.insert(pair_key(first, &word), id)?;
@@ -212,14 +211,8 @@ impl Postings {
             }
             _ => {
                 self.insert(equal_key(path, value)?, id)?;
-                match value {
-                    Value::Number(n) => {
-                        let prefix = number_prefix(path)?;
-                        let key = numeric_key(n)?;
-                        self.insert(format!("{prefix}{}/", number_bucket(&key)), id)?;
-                    }
-                    Value::String(s) => self.text(s, id)?,
-                    _ => {}
+                if let Value::String(s) = value {
+                    self.text(s, id)?;
                 }
             }
         }
@@ -243,7 +236,7 @@ impl Postings {
 struct Delta {
     base: Id,
     root: Root,
-    records: BTreeSet<Id>,
+    records: IdSet,
 }
 
 impl Archive {
@@ -254,7 +247,7 @@ impl Archive {
         head: Id,
         limit: usize,
         mut select: impl FnMut(Id) -> Result<Option<T>>,
-    ) -> Result<Option<(T, BTreeSet<Id>)>> {
+    ) -> Result<Option<(T, IdSet)>> {
         let mut current = head;
         let mut records = BTreeSet::new();
         for _ in 0..MAX_DELTA_HEADS {
@@ -283,13 +276,7 @@ impl Archive {
     }
 
     fn search_delta(&self, tree: &mut Tree<'_>, head: Id, reverse: bool) -> Result<Option<Delta>> {
-        if self.has_omissions(head)?
-            || !super::super::scalar::<bool>(
-                &self.db,
-                "SELECT EXISTS(SELECT 1 FROM search_indexes)",
-                [],
-            )?
-        {
+        if self.has_omissions(head)? || !self.exists("SELECT 1 FROM search_indexes", [])? {
             return Ok(None);
         }
         let history = self.appended_records(head, MAX_INDEX_KEYS, |base| {
@@ -309,7 +296,7 @@ impl Archive {
     pub fn index_search(&self, head: Id, rebuild: bool) -> Result<SearchIndexReport> {
         self.with_writer(|| {
             let view = self.inventory_reader(head)?;
-            let (backlinks, limited) = self.search_coverage(head)?;
+            let (backlinks, limited) = view.search_coverage()?;
             let reverse = backlinks.is_none();
             let mut tree = Tree::search(&self.db);
             let delta = if rebuild {
@@ -329,26 +316,25 @@ impl Archive {
             let limits = ArchiveLimits::default();
             let mut budget = ReadBudget::new(usize::try_from(limits.bytes)?);
             let mut add = |id| {
-                if let Some(doc) = indexable(view.read_bounded(id, &mut budget))? {
+                let read = view.read_bounded(id, &mut budget);
+                if let Some(doc) = super::available(read, &mut report.limited, SearchLimit)? {
                     postings.document(&doc, id)?;
                     // Complete public inventories already have authenticated
                     // backlinks. Index only readable endpoints on other cuts.
                     for link in &doc.inputs {
-                        if !reverse && link.target.is_record() {
+                        let target = link.target;
+                        if !reverse && target.is_record() {
                             continue;
                         }
-                        match indexable(view.readable_bounded(link.target, &mut budget))? {
-                            Some(()) if link.target.is_record() => {
-                                postings.insert(format!("r/{}/", link.target), id)?;
-                            }
-                            Some(()) => {}
-                            None => report.limited = true,
+                        let read = view.readable_bounded(target, &mut budget);
+                        if super::available(read, &mut report.limited, SearchLimit)?.is_some()
+                            && target.is_record()
+                        {
+                            postings.insert(format!("r/{target}/"), id)?;
                         }
                     }
                     report.indexed += 1;
                     report.records += 1;
-                } else {
-                    report.limited = true;
                 }
                 Ok(true)
             };
@@ -369,13 +355,13 @@ impl Archive {
                 None => {
                     let suffix =
                         view.scan_records(None, usize::try_from(limits.steps)?, &mut add)?;
-                    ensure!(suffix.is_none(), SearchError::SearchLimit);
+                    ensure!(suffix.is_none(), SearchLimit);
                     None
                 }
             };
             let id = postings
                 .publish(&mut tree, parent)
-                .context(SearchError::InvalidSearchIndex)?;
+                .context(InvalidSearchIndex)?;
             Root {
                 id,
                 records: report.records,
@@ -385,16 +371,5 @@ impl Archive {
             .publish(&self.db, head)?;
             Ok(report)
         })
-    }
-}
-
-// Only readable inputs enter the projection. Unavailable inputs leave
-// a coverage gap, while exhausted work or storage failures abort publication.
-fn indexable<T>(read: Result<T>) -> Result<Option<T>> {
-    match read {
-        Ok(doc) => Ok(Some(doc)),
-        Err(error) if error.is::<InventoryBudgetExceeded>() => Err(SearchError::SearchLimit.into()),
-        Err(error) if error.is::<rusqlite::Error>() => Err(error),
-        Err(_) => Ok(None),
     }
 }

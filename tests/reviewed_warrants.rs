@@ -1524,9 +1524,9 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
             assert_eq!(result.claim_standing(Some(cells[1]))?, Standing::Unresolved);
             for (feature, admitted) in [(cells[0], true), (reviews[1], false)] {
                 let request = serde_json::from_value(
-                    json!({"feature_cutoff":head.id()?,"horizon":assessed.id()?,
+                    json!({"commitment":{"cutoff":head.id()?},"horizon":assessed.id()?,
                 "policy":policy,"independent_roles":[],
-                "cases":[{"features":[feature],"receipt":receipt_id,"origin":"inferred","condition":cells[0],"partition":"test"}]}),
+                "cases":[{"inputs":[feature],"receipt":receipt_id,"origin":"inferred","condition":cells[0],"group":"test"}]}),
                 )?;
                 assert_eq!(
                     db.review_evidence(&request)?.rows[0].rejection.is_none(),

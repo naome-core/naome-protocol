@@ -2339,6 +2339,52 @@ fn grade_requires_the_adjudicated_sources_of_each_argument() -> Result<()> {
 }
 
 #[test]
+fn an_open_method_can_be_graded_without_inventing_a_warrant() -> Result<()> {
+    let db = Archive::memory()?;
+    let claim = fixture::bar(&db, Kind::Claim, json!({"predicate":"dating"}), vec![])?;
+    let policy = research_policy(&db, "curator", json!({"keys":{}}), vec![])?;
+    for method in [None, Some("unclassified-reading")] {
+        let fields = method.map_or_else(|| json!({}), |m| json!({"method":m}));
+        let arg = fixture::bar(&db, Kind::Argument, fields, vec![link("claim", claim)])?;
+        let head = db.snapshot("catalogue", Default::default())?;
+        let query = fixture::query(claim, policy, &[arg])?;
+        let receipt = evaluation::assess(&db, &head, &query)?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved));
+        assert_eq!(receipt.argument_evidence[0].basis, None);
+        let cases: Cases = serde_json::from_value(json!({"entry":{
+            "family":"reading","archive":"entry.nao","head":head.id()?,"query":query
+        }}))?;
+        let mut key = json!({"entry":{
+            "verdict":"unresolved","head":head.id()?,"visible_notices":[],"notice_classifications":{},
+            "checks":[{"argument":arg,"test":"argument warrant","status":"unknown","inputs":[arg],"branches":[]}],
+            "tasks":[{"code":"check","argument":arg,"criterion":"argument warrant"},{"code":"establish-warrant"}],
+            "arguments":[{"id":arg,"method":method,"basis":null,"result":"unresolved",
+                "source_required":false,"sources":[],"uncited_required_tests":[],"applicable_notices":[],"reviews":[]}]
+        }});
+        let entries: Submissions = serde_json::from_value(json!({"entry":{
+            "head":head.id()?,"query":query,"receipt":receipt
+        }}))?;
+        let expected: SuiteKey = serde_json::from_value(key.clone())?;
+        let report = grade(&cases, &expected, &entries)?;
+        assert_eq!(report.correct, 1, "{}", json!(report));
+        for field in ["method", "basis"] {
+            let mut missing = key.clone();
+            missing["entry"]["arguments"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(serde_json::from_value::<SuiteKey>(missing).is_err());
+        }
+        key["entry"]["arguments"][0]["basis"] = json!("computed");
+        assert_eq!(
+            grade(&cases, &serde_json::from_value(key)?, &entries)?.correct,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn the_grade_preserves_missing_case_attribution_on_a_delegated_conflict() -> Result<()> {
     let db = Archive::memory()?;
     let claim = fixture::bar(&db, Kind::Claim, json!({"predicate":"above"}), vec![])?;
@@ -2491,6 +2537,46 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
             "{:?}",
             correct.evidence_failures
         );
+        if local_name != "date" {
+            // Adjudicating one local test never makes its name a blanket
+            // exemption, even inside the same argument's checked range.
+            let receipt = &mut submissions.get_mut(name).unwrap().receipt;
+            let index = receipt.argument_evidence[0].checks.end;
+            receipt.checks.insert(
+                index,
+                evaluation::Check {
+                    test: local_name.into(),
+                    status: Status::Pass,
+                    inputs: vec![claim],
+                    basis: "not adjudicated".into(),
+                },
+            );
+            receipt.argument_evidence[0].checks.end += 1;
+            assert_eq!(
+                grade(&cases, &key, &submissions)?.evidence_failures[name],
+                EvidenceFailure::UnexpectedWitnessCheck
+            );
+            let receipt = &mut submissions.get_mut(name).unwrap().receipt;
+            receipt.checks.remove(index);
+            receipt.argument_evidence[0].checks.end -= 1;
+
+            // A visible notice remains a protocol witness even if its ID
+            // appears in the adjudicator's otherwise matching local check.
+            let mut visible = json!(key);
+            visible[name]["visible_notices"] = json!([date]);
+            let visible: SuiteKey = serde_json::from_value(visible)?;
+            receipt.visible_notices.insert(date);
+            assert_eq!(
+                grade(&cases, &visible, &submissions)?.evidence_failures[name],
+                EvidenceFailure::UnexpectedWitnessCheck
+            );
+            submissions
+                .get_mut(name)
+                .unwrap()
+                .receipt
+                .visible_notices
+                .clear();
+        }
         submissions.get_mut(name).unwrap().receipt.argument_evidence[0]
             .uncited_required_tests
             .clear();

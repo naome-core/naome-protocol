@@ -1,21 +1,17 @@
 //! The recipient selects definitions, rule applications and execution limits by ID.
 use super::{
-    ADMISSION_ROLE, ARGUMENT_ROLE, Document, Id, Kind, MACHINE_ROLE, MAPPING_ROLE,
-    Problem::Invalid, RELATION_ROLE, RESEARCH_POLICY, SELECTOR_ROLE, SYNTHESIS_ROLE, WASM_ROLE,
-    check_record, label,
+    ADMISSION_ROLE, ARGUMENT_ROLE, MACHINE_ROLE, MAPPING_ROLE, Problem::Invalid, RELATION_ROLE,
+    RESEARCH_POLICY, SELECTOR_ROLE, SYNTHESIS_ROLE, WASM_ROLE, check_record, label,
 };
+use crate::prelude::*;
 use crate::{
     evaluation::MAX_EVALUATION_STEPS,
     execution::ExecutionTrust,
     profile::{PublicKey, link, qualified_link},
 };
-use anyhow::{Context, Result, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::rc::Rc;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     #[derive(Debug, PartialEq, Eq)]
     pub struct MachineUse {
         pub limit: usize,
@@ -24,7 +20,7 @@ crate::profile::unique_json::json_object! {
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// Fuel is cumulative per module and calculation. Pages bound each fresh instance.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct WasmGrant {
@@ -58,7 +54,7 @@ impl WasmGrant {
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     #[derive(Debug, PartialEq, Eq)]
     pub struct WasmUse {
         pub limit: WasmGrant,
@@ -68,7 +64,7 @@ crate::profile::unique_json::json_object! {
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// Bounds the recipient can tighten or widen independently of the method.
     /// The request still supplies one operation budget for the entire calculation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,39 +82,68 @@ crate::profile::unique_json::json_object! {
     }
 }
 
-impl Default for ScienceLimits {
-    fn default() -> Self {
+/// Track the largest admitted request at the point where it is checked.
+/// Never use a sender's limits to run a program on the recipient's machine.
+pub(super) struct Ceiling {
+    maximum: usize,
+    used: std::cell::Cell<usize>,
+}
+
+impl Ceiling {
+    pub fn new(maximum: usize) -> Self {
         Self {
-            program_steps: super::MAX_STEPS,
-            arity: super::MAX_ARITY,
-            depth: super::MAX_DEPTH,
-            source_bytes: super::MAX_ITEMS,
+            maximum,
+            used: 0.into(),
         }
     }
-}
 
-impl ScienceLimits {
-    pub const CEILINGS: Self = Self {
-        program_steps: MAX_EVALUATION_STEPS,
-        arity: super::MAX_ITEMS,
-        depth: 48,
-        source_bytes: crate::evaluation::MAX_EVALUATION_BYTE_LIMIT,
-    };
-
-    fn check(&self) -> Result<()> {
-        let caps = Self::CEILINGS;
-        ensure!(
-            self.program_steps <= caps.program_steps
-                && self.arity <= caps.arity
-                && self.depth <= caps.depth
-                && self.source_bytes <= caps.source_bytes,
-            super::Problem::Limit
-        );
-        Ok(())
+    pub fn permits(&self, n: usize) -> bool {
+        self.used.set(self.used.get().max(n));
+        n <= self.maximum
     }
 }
 
-crate::profile::unique_json::json_object! {
+// Keep protocol defaults, hard ceilings and receiver-side measurement
+// in lockstep. Every new dimension also participates in delegation.
+macro_rules! limits {
+    ($($name:ident => $default:expr, $ceiling:expr;)*) => {
+        impl Default for ScienceLimits {
+            fn default() -> Self {
+                Self { $($name: $default,)* }
+            }
+        }
+
+        impl ScienceLimits {
+            pub const CEILINGS: Self = Self { $($name: $ceiling,)* };
+
+            pub(crate) fn covers(self, required: Self) -> bool {
+                $(self.$name >= required.$name)&&*
+            }
+
+        }
+
+        pub(super) struct Meter { $(pub $name: Ceiling,)* }
+
+        impl Meter {
+            pub fn new(caps: ScienceLimits) -> Self {
+                Self { $($name: Ceiling::new(caps.$name),)* }
+            }
+
+            pub fn used(&self) -> ScienceLimits {
+                ScienceLimits { $($name: self.$name.used.get(),)* }
+            }
+        }
+    };
+}
+
+limits! {
+    program_steps => super::MAX_STEPS, MAX_EVALUATION_STEPS;
+    arity => super::MAX_ARITY, super::MAX_ITEMS;
+    depth => super::MAX_DEPTH, 48;
+    source_bytes => super::MAX_ITEMS, crate::evaluation::MAX_EVALUATION_BYTE_LIMIT;
+}
+
+json_object! {
     /// Optional additions to the recipient's research policy.
     #[derive(Default, Debug)]
     #[serde(default)]
@@ -126,6 +151,8 @@ crate::profile::unique_json::json_object! {
         pub limits: ScienceLimits,
         /// Apply this exact defined-rule argument to a claim without a pinned rule.
         pub arguments: Vec<Id>,
+        /// Select an admitted checker by content ID for non-voting contributions.
+        pub checkers: Vec<Id>,
         /// Permit this exact Mapping to bring a value into its stated study.
         pub mappings: Vec<Id>,
         /// Compare a correction with a declared selector or with the two byte_range offsets.
@@ -184,6 +211,33 @@ impl Interpretation {
 }
 
 impl Document {
+    /// Each unqualified grant names a distinct record, independently of its use.
+    pub(crate) fn admissions(&self, role: &str) -> Result<IdSet> {
+        let mut ids = BTreeSet::new();
+        for edge in self.links(role) {
+            check_record(
+                edge.qualifier.is_empty() && edge.target.is_record() && ids.insert(edge.target),
+            )?;
+        }
+        Ok(ids)
+    }
+
+    fn restricted<T>(
+        &self,
+        role: &str,
+        definitions: &IdSet,
+        parse: impl Fn(&str) -> Result<T>,
+    ) -> Result<BTreeMap<Id, T>> {
+        let mut grants = BTreeMap::new();
+        for edge in self.links(role) {
+            let limit = parse(&edge.qualifier)?;
+            check_record(
+                definitions.contains(&edge.target) && grants.insert(edge.target, limit).is_none(),
+            )?;
+        }
+        Ok(grants)
+    }
+
     pub(crate) fn interpretations(&self) -> Result<BTreeMap<Interpretation, Id>> {
         let mut selected = BTreeMap::new();
         for edge in &self.inputs {
@@ -216,11 +270,14 @@ impl Permissions {
         for (role, records) in [
             (ADMISSION_ROLE, definitions),
             (ARGUMENT_ROLE, &self.arguments),
+            (super::CHECKER_ADMISSION, &self.checkers),
             (MAPPING_ROLE, &self.mappings),
             (SELECTOR_ROLE, &self.selectors),
             (RELATION_ROLE, &self.relations),
             (super::EXECUTION_ROLE, &self.procedures),
             (super::AUDITOR_ROLE, &self.auditors),
+            (super::JUDGMENT_ROLE, self.judgment.as_slice()),
+            (SYNTHESIS_ROLE, self.synthesis.as_slice()),
         ] {
             links.extend(records.iter().map(|&id| link(role, id)));
         }
@@ -230,14 +287,6 @@ impl Permissions {
         for &(id, limit) in &self.wasm {
             links.push(qualified_link(WASM_ROLE, limit.qualifier(), id));
         }
-        for (role, selection) in [
-            (super::JUDGMENT_ROLE, self.judgment),
-            (SYNTHESIS_ROLE, self.synthesis),
-        ] {
-            if let Some(id) = selection {
-                links.push(link(role, id));
-            }
-        }
         for (name, id) in &self.interpretations {
             check_record(label(name))?;
             links.push(qualified_link(SYNTHESIS_ROLE, name, *id));
@@ -245,9 +294,9 @@ impl Permissions {
         links.sort_by(|a, b| {
             (&a.role, a.target, &a.qualifier).cmp(&(&b.role, b.target, &b.qualifier))
         });
-        let mut fields = serde_json::json!({"keys":{}});
+        let mut fields = json!({"keys":{}});
         if self.limits != ScienceLimits::default() {
-            fields["science_limits"] = serde_json::json!(self.limits);
+            fields["science_limits"] = json!(self.limits);
         }
         for (key, required) in [
             ("require_all_imports", self.require_all_imports),
@@ -264,7 +313,7 @@ impl Permissions {
             ("readback", &self.readback_keys),
         ] {
             if !trusted.is_empty() {
-                fields["keys"][role] = serde_json::json!(trusted.iter().collect::<BTreeSet<_>>());
+                fields["keys"][role] = json!(trusted.iter().collect::<BTreeSet<_>>());
             }
         }
         let doc = Document::new(Kind::Policy, receiver, RESEARCH_POLICY, fields, links)?;
@@ -279,15 +328,17 @@ impl Permissions {
 #[derive(Default)]
 pub(crate) struct Grants {
     pub(super) custody: bool,
+    pub(super) interprets: bool,
     pub(super) limits: ScienceLimits,
-    pub(super) definitions: BTreeSet<Id>,
-    pub(super) arguments: BTreeSet<Id>,
-    pub(super) mappings: BTreeSet<Id>,
-    pub(super) selectors: BTreeSet<Id>,
-    pub(super) relations: BTreeSet<Id>,
+    pub(super) definitions: IdSet,
+    pub(super) arguments: IdSet,
+    pub(super) checkers: IdSet,
+    pub(super) mappings: IdSet,
+    pub(super) selectors: IdSet,
+    pub(super) relations: IdSet,
     pub(super) require_all_imports: bool,
     pub(super) require_source_bytes: bool,
-    pub(super) auditors: BTreeSet<Id>,
+    pub(super) auditors: IdSet,
     pub(super) require_audit: bool,
     pub(super) execution: ExecutionTrust,
     pub(super) require_execution: bool,
@@ -299,59 +350,39 @@ impl Grants {
     pub(crate) fn read(policy: &Document) -> Result<Rc<Self>> {
         let execution = ExecutionTrust::read(policy)?;
         let limits: ScienceLimits = policy.field_or_default("science_limits").context(Invalid)?;
-        limits.check()?;
-        let mut grants = Self {
+        ensure!(
+            ScienceLimits::CEILINGS.covers(limits),
+            super::Problem::Limit
+        );
+        let required = |name| policy.field_or_default(name).context(Invalid);
+        let definitions = policy.admissions(ADMISSION_ROLE)?;
+        let admitted = |role| -> Result<_> {
+            let ids = policy.admissions(role)?;
+            check_record(ids.is_subset(&definitions))?;
+            Ok(ids)
+        };
+        Ok(Rc::new(Self {
+            arguments: policy.admissions(ARGUMENT_ROLE)?,
+            mappings: policy.admissions(MAPPING_ROLE)?,
+            selectors: admitted(SELECTOR_ROLE)?,
+            auditors: admitted(super::AUDITOR_ROLE)?,
+            checkers: admitted(super::CHECKER_ADMISSION)?,
+            relations: admitted(RELATION_ROLE)?,
+            machines: policy.restricted(MACHINE_ROLE, &definitions, |text| {
+                let limit: usize = text.parse().context(Invalid)?;
+                check_record(limit <= MAX_EVALUATION_STEPS && text == limit.to_string())?;
+                Ok(limit)
+            })?,
+            wasm: policy.restricted(WASM_ROLE, &definitions, WasmGrant::parse)?,
+            definitions,
+            interprets: policy.has_role(super::JUDGMENT_ROLE) || policy.has_role(SYNTHESIS_ROLE),
             custody: policy.text_field("acquisition_basis") == Some("admitted-custody"),
             execution,
             limits,
-            require_all_imports: policy
-                .field_or_default("require_all_imports")
-                .context(Invalid)?,
-            require_source_bytes: policy
-                .field_or_default("require_source_bytes")
-                .context(Invalid)?,
-            require_audit: policy.field_or_default("require_audit").context(Invalid)?,
-            require_execution: policy
-                .field_or_default("require_execution")
-                .context(Invalid)?,
-            ..Self::default()
-        };
-        for edge in &policy.inputs {
-            let id = edge.target;
-            let ids = match edge.role.as_str() {
-                ADMISSION_ROLE => &mut grants.definitions,
-                ARGUMENT_ROLE => &mut grants.arguments,
-                MAPPING_ROLE => &mut grants.mappings,
-                SELECTOR_ROLE => &mut grants.selectors,
-                RELATION_ROLE => &mut grants.relations,
-                super::AUDITOR_ROLE => &mut grants.auditors,
-                WASM_ROLE => {
-                    let limit = WasmGrant::parse(&edge.qualifier)?;
-                    check_record(grants.wasm.insert(id, limit).is_none())?;
-                    continue;
-                }
-                MACHINE_ROLE => {
-                    let limit: usize = edge.qualifier.parse().context(Invalid)?;
-                    check_record(
-                        limit <= MAX_EVALUATION_STEPS && edge.qualifier == limit.to_string(),
-                    )?;
-                    check_record(grants.machines.insert(id, limit).is_none())?;
-                    continue;
-                }
-                _ => continue,
-            };
-            check_record(edge.qualifier.is_empty() && id.is_record() && ids.insert(id))?;
-        }
-        check_record(
-            grants
-                .selectors
-                .iter()
-                .chain(&grants.auditors)
-                .chain(&grants.relations)
-                .chain(grants.wasm.keys())
-                .chain(grants.machines.keys())
-                .all(|id| grants.definitions.contains(id)),
-        )?;
-        Ok(Rc::new(grants))
+            require_all_imports: required("require_all_imports")?,
+            require_source_bytes: required("require_source_bytes")?,
+            require_audit: required("require_audit")?,
+            require_execution: required("require_execution")?,
+        }))
     }
 }

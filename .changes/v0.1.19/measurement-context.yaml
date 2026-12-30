@@ -1,0 +1,4 @@
+kind: change
+body: Range programs can read typed context fields from each individual observation. Both endpoint methods receive those fields before shared calibration and uncertainty inputs.
+custom:
+  area: Measurement models

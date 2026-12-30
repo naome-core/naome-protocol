@@ -3,19 +3,16 @@
 use super::{
     Archive, Manifest, ObjectAvailability,
     custody::{self, Descriptor, Head, Item, tree::Tree},
-    insert_bytes, inventory, point, scalar, validate,
+    insert_bytes, inventory, point, validate,
 };
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, PROFILE_ID, PUBLIC, allows},
-    wire::{Id, Record},
+    profile::{PROFILE_ID, PUBLIC_ID, allows},
+    wire::Record,
 };
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use anyhow::Error;
+use rusqlite::{Connection, params};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
@@ -72,7 +69,7 @@ failures! {
 }
 
 impl ArchiveFailure {
-    fn evidence(error: anyhow::Error) -> anyhow::Error {
+    fn evidence(error: Error) -> Error {
         if error.is::<Self>() || error.is::<super::ArchiveError>() {
             error
         } else {
@@ -110,15 +107,15 @@ impl ArchiveLimits {
 pub enum Selection {
     #[default]
     All,
-    Roots(BTreeSet<Id>),
-    Points(BTreeSet<Id>),
-    Except(BTreeSet<Id>),
+    Roots(IdSet),
+    Points(IdSet),
+    Except(IdSet),
 }
 
 #[derive(Debug, Serialize)]
 pub struct ArchiveReport {
     pub head: Id,
-    pub parents: BTreeSet<Id>,
+    pub parents: IdSet,
     pub inventory: u64,
     pub supplied: u64,
     pub omitted: u64,
@@ -166,7 +163,7 @@ impl ArchiveReport {
 #[cfg(feature = "cli")]
 pub(crate) fn archive_capabilities() -> serde_json::Value {
     use custody::tree;
-    serde_json::json!({
+    json!({
         "format":".nao", "application_id":super::schema::APPLICATION_ID,
         "retired_profiles":*super::RETIRED_PROFILES,
         "parents":inventory::MAX_MANIFEST_PARENTS, "manifest_bytes":Manifest::MAX_BYTES,"descriptor_bytes":custody::MAX_DESCRIPTOR_BYTES,
@@ -198,35 +195,44 @@ impl Archive {
     pub fn merge(
         &self,
         sources: &[(&Archive, Id)],
+        limits: ArchiveLimits,
+    ) -> Result<Vec<ArchiveReport>> {
+        self.merge_selected(sources, None, limits)
+    }
+
+    /// Point grants name exactly one pin. An explicit empty selection must
+    /// reach the point validator, never fall back to a complete merge.
+    pub(crate) fn merge_selected(
+        &self,
+        sources: &[(&Archive, Id)],
+        members: Option<IdSet>,
         mut limits: ArchiveLimits,
     ) -> Result<Vec<ArchiveReport>> {
-        ensure!(!sources.is_empty(), ArchiveFailure::InvalidSelection);
-        self.write_batch(|| {
-            let input = |source_index: usize| ArchiveInput {
-                source_index,
-                expected_head: sources[source_index].1,
-            };
-            let mut guards = Vec::new();
-            for (i, (src, _)) in sources.iter().enumerate() {
-                if src.db.is_autocommit() {
-                    guards.push(
-                        src.db
-                            .unchecked_transaction()
-                            .context(super::ArchiveError::ArchiveReadFailed)
-                            .context(input(i))?,
-                    );
-                }
-            }
+        let selection = match (sources.len(), members) {
+            (1, Some(ids)) => Selection::Points(ids),
+            (1.., None) => Selection::All,
+            _ => return Err(ArchiveFailure::InvalidSelection.into()),
+        };
+        let admit = || {
+            let _guards = Self::read_sources(sources)?;
             sources
                 .iter()
                 .enumerate()
-                .map(|(i, &(src, head))| {
-                    self.admit_view(src, head, &Selection::All, &mut limits, false)
+                .map(|(source_index, &(src, head))| {
+                    self.admit_view(src, head, &selection, &mut limits, false)
                         .map_err(ArchiveFailure::evidence)
-                        .context(input(i))
+                        .context(ArchiveInput {
+                            source_index,
+                            expected_head: head,
+                        })
                 })
                 .collect()
-        })
+        };
+        if matches!(selection, Selection::Points(_)) {
+            self.with_writer(admit)
+        } else {
+            self.write_batch(admit)
+        }
     }
 
     /// Admit one pin using the default resource limits. Inspect merge for gap details.
@@ -238,25 +244,12 @@ impl Archive {
         &self,
         source: &Archive,
         head: Id,
-        members: BTreeSet<Id>,
-        mut limits: ArchiveLimits,
+        members: IdSet,
+        limits: ArchiveLimits,
     ) -> Result<ArchiveReport> {
-        self.with_writer(|| {
-            source.with_read_view(|| {
-                self.admit_view(
-                    source,
-                    head,
-                    &Selection::Points(members),
-                    &mut limits,
-                    false,
-                )
-                .map_err(ArchiveFailure::evidence)
-                .context(ArchiveInput {
-                    source_index: 0,
-                    expected_head: head,
-                })
-            })
-        })
+        Ok(self
+            .merge_selected(&[(source, head)], Some(members), limits)?
+            .remove(0))
     }
 
     pub fn extract(
@@ -328,7 +321,7 @@ impl Archive {
         Self::check_destination(path)?;
         file.persist_noclobber(path).map_err(|e| {
             if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                anyhow::Error::from(ArchiveFailure::OutputExists)
+                Error::from(ArchiveFailure::OutputExists)
             } else {
                 e.error.into()
             }
@@ -446,8 +439,7 @@ impl Admission<'_> {
                 None,
             )?;
         }
-        let local: Option<Id> =
-            scalar(&self.dst.db, "SELECT access FROM objects WHERE id=?", [id]).optional()?;
+        let local: Option<Id> = self.dst.catalog_access(id)?;
         ensure!(
             local.is_none_or(|a| a == access),
             ArchiveFailure::AccessConflict
@@ -455,7 +447,7 @@ impl Admission<'_> {
         Ok(record)
     }
 
-    fn points(&mut self, h: &Head, ids: &BTreeSet<Id>, publishing: bool) -> Result<()> {
+    fn points(&mut self, h: &Head, ids: &IdSet, publishing: bool) -> Result<()> {
         ensure!(
             (1..=custody::MEMBERS).contains(&ids.len()),
             ArchiveFailure::InvalidSelection
@@ -476,11 +468,7 @@ impl Admission<'_> {
             } else {
                 ensure!(
                     !publishing
-                        && scalar::<bool>(
-                            &self.src.db,
-                            "SELECT EXISTS(SELECT 1 FROM archive_point_access WHERE head=? AND member=? AND access=? AND issued)",
-                            params![head, id, access]
-                        )?,
+                        && self.src.exists("SELECT 1 FROM archive_point_access WHERE head=? AND member=? AND access=? AND issued", params![head, id, access])?,
                     ArchiveFailure::PointScope
                 );
             }
@@ -489,7 +477,7 @@ impl Admission<'_> {
             })?;
             let (policy, outer) = self.load(access)?.context("missing point policy")?;
             ensure!(
-                outer == Id::blob(PUBLIC) && allows(&policy, "read"),
+                outer == *PUBLIC_ID && allows(&policy, "read"),
                 "point access denied"
             );
             if let Some(record) = self.check(id, &bytes, access)? {
@@ -550,7 +538,7 @@ impl Admission<'_> {
 
     /// Only explicitly grouped parent manifests travel. No parent labels,
     /// decisions or bytes from unrelated working history are discovered by scanning.
-    fn groups(&mut self, parents: &BTreeSet<Id>) -> Result<()> {
+    fn groups(&mut self, parents: &IdSet) -> Result<()> {
         super::reachable(parents.iter().copied(), |id, todo| {
             self.limits.charge(0)?;
             if let Some(group) = self.src.group_manifest(id)? {
@@ -586,8 +574,7 @@ impl Admission<'_> {
             _ => None,
         };
         // The public grant is also the access policy of every custom grant.
-        let exclude_all =
-            matches!(selection, Selection::Except(ids) if ids.contains(&Id::blob(PUBLIC)));
+        let exclude_all = matches!(selection, Selection::Except(ids) if ids.contains(&*PUBLIC_ID));
         let known = self.dst.registered_head(head)?;
         // A supplement can finish an earlier selection. Count only previous
         // ordinary admissions at this pin, never a point read or matching bytes
@@ -650,12 +637,12 @@ impl Admission<'_> {
             if binding == custody::absent_policy() {
                 return Ok(Some(Gap::MISSING_POLICY));
             }
-            ensure!(binding == Id::blob(PUBLIC), "invalid policy binding");
+            ensure!(binding == *PUBLIC_ID, "invalid policy binding");
         }
         let Some((policy, outer)) = self.load(access)? else {
             return Ok(Some(Gap::UNAVAILABLE_POLICY));
         };
-        ensure!(outer == Id::blob(PUBLIC), "invalid policy access");
+        ensure!(outer == *PUBLIC_ID, "invalid policy access");
         if !allows(&policy, "read") {
             return Ok(Some(Gap::WITHHELD));
         }
@@ -665,11 +652,8 @@ impl Admission<'_> {
     fn copy_member(&mut self, h: &Head, id: Id, access: Id) -> Result<Option<Gap>> {
         let Some((bytes, actual)) = self.load(id)? else {
             ensure!(
-                scalar::<bool>(
-                    &self.src.db,
-                    "SELECT EXISTS(SELECT 1 FROM objects WHERE id=? AND data IS NULL)",
-                    [id]
-                )?,
+                self.src
+                    .exists("SELECT 1 FROM objects WHERE id=? AND data IS NULL", [id])?,
                 "missing object without omission"
             );
             return Ok(Some(Gap::WITHDRAWN));
@@ -797,7 +781,7 @@ impl Admission<'_> {
 
     /// Discover notices and signatures from the records themselves, including
     /// notices about prior notices. Never follow unrelated records via a common profile.
-    fn related(&mut self, h: &Head, roots: &BTreeSet<Id>) -> Result<BTreeSet<Id>> {
+    fn related(&mut self, h: &Head, roots: &IdSet) -> Result<IdSet> {
         ensure!(!roots.is_empty(), ArchiveFailure::InvalidSelection);
         let mut reverse = BTreeMap::<Id, Vec<Id>>::new();
         h.manifest()?.pages(

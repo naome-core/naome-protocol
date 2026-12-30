@@ -709,3 +709,71 @@ fn unknowns_keep_the_declared_result_type_across_method_calls() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_resource_profiles_can_only_reduce_a_receivers_budget() -> Result<()> {
+    use naome_protocol::science::MAX_RESULT_NODES;
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let raw = s.number(unit, 7)?;
+    let method = |s: &mut Study, operations: usize, nodes: usize, inner: Option<Id>| -> Result<_> {
+        let limits = s.define(
+            json!({"type":"resources","operations":operations,"result_nodes":nodes}),
+            vec![],
+        )?;
+        let mut steps = vec![json!({"op":"input","name":"x"})];
+        let mut links = vec![link("resources", limits), link("result-type", qty)];
+        if let Some(inner) = inner {
+            steps.push(json!({"op":"call","args":[0]}));
+            links.push(named("function", "1", inner));
+        }
+        let program = s.program(&[("x", qty)], json!({"type":"method","steps":steps}), links)?;
+        Ok((limits, program, s.derive(program, &[("x", raw)])?))
+    };
+    let (_, generous, initial) = method(&mut s, 100000, MAX_RESULT_NODES, None)?;
+    let grant = s.policy(None)?;
+    let sample =
+        s.db.snapshot_id("weigh the expression", Default::default())?;
+    let observed = s.db.compute(sample, grant, initial, None, 1000)?;
+    assert_eq!(observed.result_nodes, Some(2)); // saved derivation and return value
+    let cost = observed.operations;
+    let (profile, exact, enough) = method(&mut s, cost, 2, None)?;
+    let (_, _, short) = method(&mut s, cost - 1, 2, None)?;
+    let (_, _, none) = method(&mut s, 0, 2, None)?;
+    let (_, _, huge) = method(&mut s, 100001, 2, None)?;
+    let (_, _, excess) = method(&mut s, cost, MAX_RESULT_NODES + 1, None)?;
+    let (_, _, small) = method(&mut s, 100000, 1, None)?;
+    let (_, _, outer) = method(&mut s, 99999, 2, Some(exact))?;
+    let (_, _, limited) = method(&mut s, cost, 3, Some(generous))?;
+    let (_, _, larger) = method(&mut s, cost + 100, 3, Some(generous))?;
+    let policy = s.policy(None)?;
+    let forbidden = s.policy(Some(profile))?;
+    let head = s.db.snapshot_id("agreement", [sample].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, head)?;
+    for db in [&s.db, &peer] {
+        let compute = |arg| db.compute(head, policy, arg, None, 1000);
+        let full = compute(enough)?;
+        assert_eq!(full.value, observed.value);
+        assert_eq!(full.operations, cost);
+        assert_eq!(full.result_nodes, Some(2));
+        assert!(full.definitions.contains(&profile));
+        rejects(
+            db.compute(head, forbidden, enough, None, 1000),
+            Problem::Unadmitted(profile),
+        )?;
+        for id in [short, none, outer, limited] {
+            rejects(compute(id), Problem::Budget)?;
+        }
+        for id in [huge, excess, small] {
+            rejects(compute(id), Problem::Limit)?;
+        }
+        let nested = compute(larger)?;
+        assert!(nested.operations > cost);
+        rejects(
+            db.compute(head, policy, larger, None, nested.operations - 1),
+            Problem::Budget,
+        )?;
+        assert_eq!(compute(larger)?, nested);
+    }
+    Ok(())
+}

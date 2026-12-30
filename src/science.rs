@@ -33,15 +33,13 @@ mod source;
 mod synthesis;
 mod term;
 
-use crate::evaluation::{Receipt, Standing, Warrants};
+use crate::evaluation::{Method, Receipt, Standing, Warrants, check_operand, correction::Trace};
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, RESEARCH_POLICY},
-    store::{Archive, InventoryBudgetExceeded, ReadBudget},
-    wire::Id,
+    profile::{MEASUREMENT_PROFILE, RESEARCH_POLICY},
+    store::{Archive, InventoryBudgetExceeded, InventoryReader, ReadBudget},
 };
 use Problem::*;
-use anyhow::{Context, Result, bail, ensure};
-pub(crate) use comparison::{compare_evidence, compare_study};
 #[cfg(feature = "cli")]
 pub(crate) use definition::DEFINITION_TYPES;
 pub(crate) use definition::label;
@@ -56,19 +54,15 @@ pub use policy::{MachineUse, Permissions, ScienceLimits, WasmGrant, WasmUse};
 #[cfg(feature = "cli")]
 pub(crate) use portable::{BLOCK as BINARY_BLOCK_BYTES, FUEL_PER_STEP, PAGE as WASM_PAGE_BYTES};
 #[cfg(feature = "cli")]
-pub(crate) use program::MACHINE_OPERATIONS;
+pub(crate) use program::{INSTRUCTIONS, MACHINE_OPERATIONS};
 pub(crate) use proposal::generate_plans;
 pub use relation::RelationMatch;
 pub(crate) use relation::Relations;
 pub use report::Report;
 pub(crate) use selector::{Scope as SelectorScope, SelectorRule};
-use serde::Serialize;
 pub use source::SourceRead;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-    sync::Arc,
-};
+pub(crate) use source::read_error;
+use std::{rc::Rc, sync::Arc};
 pub(crate) use synthesis::synthesize;
 #[cfg(feature = "cli")]
 pub(crate) use synthesis::{Binary, Unary};
@@ -81,6 +75,8 @@ pub const REPORT_ROLE: &str = "report-rule";
 pub const RULE_ROLE: &str = "science-rule";
 pub const ADMISSION_ROLE: &str = "admit-definition";
 pub const ARGUMENT_ROLE: &str = "admit-argument";
+pub const CHECKER_ROLE: &str = "checker";
+pub const CHECKER_ADMISSION: &str = "admit-checker";
 pub const MAPPING_ROLE: &str = "admit-mapping";
 pub const SELECTOR_ROLE: &str = "compare-selector";
 pub const RELATION_ROLE: &str = "use-relation";
@@ -119,7 +115,8 @@ impl Document {
                     _ => false,
                 })
                 && self.inputs.iter().all(|edge| {
-                    !self.is_premise(edge) || matches!(edge.role.as_str(), "question" | "plan")
+                    !self.is_premise(&edge.role)
+                        || matches!(edge.role.as_str(), "question" | "plan")
                 }))
     }
 
@@ -140,7 +137,8 @@ impl Document {
         };
         // This reconstructs the recorded use, even if a different recipient
         // admitted a wider rule. Execution checks the recipient's own limit.
-        body.take_roles(ScienceLimits::CEILINGS.arity).ok()
+        body.take_roles(&policy::Ceiling::new(ScienceLimits::CEILINGS.arity))
+            .ok()
     }
 }
 
@@ -162,7 +160,7 @@ macro_rules! problems {
         impl Problem {
             #[cfg(feature = "cli")]
             pub(crate) fn catalogue() -> serde_json::Value {
-                serde_json::json!({"without_input": [$($code,)*], "with_input": [$($reason,)*]})
+                json!({"without_input": [$($code,)*], "with_input": [$($reason,)*]})
             }
             pub fn code(self) -> &'static str {
                 match self {
@@ -206,6 +204,7 @@ problems! {
     Unavailable => "science_input_unavailable",
     Unadmitted => "unadmitted_definition",
     UnadmittedArgument => "unadmitted_argument",
+    UnadmittedChecker => "unadmitted_checker",
     UncheckedArgument => "unchecked_argument_value",
     UnadmittedMapping => "unadmitted_mapping",
     UncheckedSource => "source_bytes_unchecked",
@@ -234,6 +233,18 @@ problems! {
     UnboundEvidence => "unbound_scientific_evidence",
 }
 
+impl ProblemCode {
+    /// An exhausted allowance ends the whole computation, even when
+    /// another candidate would otherwise provide a sufficient witness.
+    pub(crate) fn is_limit(self) -> bool {
+        use ProblemCode::*;
+        matches!(
+            self,
+            Budget | Depth | Limit | ByteBudget | MachineLimit | ModuleLimit | ModuleMemory
+        )
+    }
+}
+
 // Keep malformed records and incompatible scientific types distinct, even
 // when both checks are part of the same binding or evaluation.
 fn check_record(valid: bool) -> Result<()> {
@@ -246,7 +257,7 @@ fn check_type(compatible: bool) -> Result<()> {
     Ok(())
 }
 
-crate::profile::unique_json::exact_enum! {
+exact_enum! {
     /// Numbers are in the quantity's reference scale unless a unit was requested.
     /// Groups retain their record identity. Terms have structural equality and
     /// share immutable subtrees during evaluation.
@@ -349,75 +360,134 @@ impl Value {
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// A reproducible calculation, separate from a claim's scientific standing.
     #[derive(Debug, Default, PartialEq, Eq)]
     pub struct Calculation {
         pub value: Value,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub definitions: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub definitions: IdSet,
         /// Checked imports without a local admission. None was executed or used as a premise.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub unadmitted_imports: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub unadmitted_imports: IdSet,
         /// Admitted premises read while evaluating guards and selected results.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub assumptions: BTreeSet<Id>,
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::set")]
+        pub assumptions: IdSet,
+        #[serde(deserialize_with = "unique_json::named")]
         pub derivations: BTreeMap<Id, Value>,
         /// Each pair identifies the citing occurrence and its original source.
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         pub sources: BTreeSet<(Id, Id)>,
         /// Occurrences whose bytes matched the complete source.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub matched_source_bytes: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub matched_source_bytes: IdSet,
         /// Actual byte windows and any interpreter used, keyed by occurrence.
         /// The separate audits field identifies successful value checks.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub source_reads: BTreeMap<Id, SourceRead>,
         /// Verified external readback signatures by citing observation.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub executions: BTreeMap<Id, Id>,
         /// Recipient-approved recomputations that accepted each observed value.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-        pub audits: BTreeMap<Id, BTreeSet<Id>>,
+        #[serde(deserialize_with = "unique_json::sets")]
+        pub audits: BTreeMap<Id, IdSet>,
         /// Explicit cross-study mappings and the exact records they imported.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub mappings: BTreeMap<Id, Id>,
         /// Transitions used across all invocations of each authorized machine.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub machines: BTreeMap<Id, MachineUse>,
         /// Actual metered use of each portable program, including type validators.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub wasm: BTreeMap<Id, WasmUse>,
+        /// Expanded output and report nodes charged by registered resource profiles.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub result_nodes: Option<usize>,
         pub operations: usize,
     }
 }
 
 impl Calculation {
+    /// One set of citation requirements for issuing a calculation and
+    /// checking that a signed calculation satisfies its own source policy.
+    fn require_sources(&self, policy: &Grants) -> Result<()> {
+        let cited = || self.sources.iter().map(|(record, _)| *record);
+        if policy.require_audit
+            && let Some(id) = cited().find(|id| !self.audits.contains_key(id))
+        {
+            bail!(AuditRequired(id))
+        }
+        if policy.require_execution
+            && let Some(id) = cited().find(|id| !self.executions.contains_key(id))
+        {
+            bail!(UnverifiedExecution(id))
+        }
+        if policy.require_source_bytes
+            && let Some(id) = cited().find(|id| {
+                !self.matched_source_bytes.contains(id) && !self.source_reads.contains_key(id)
+            })
+        {
+            bail!(UncheckedSource(id))
+        }
+        Ok(())
+    }
+
+    /// Check the permissions actually used, without executing any program under the issuer's policy.
+    fn granted_by(&self, issuer: &Grants, docs: &Documents, required: ScienceLimits) -> bool {
+        issuer.limits.covers(required)
+            && self
+                .definitions
+                .difference(&issuer.definitions)
+                .eq(&self.unadmitted_imports)
+            && (!issuer.require_all_imports || self.unadmitted_imports.is_empty())
+            && self.require_sources(issuer).is_ok()
+            && self.mappings.keys().all(|id| issuer.mappings.contains(id))
+            && self
+                .audits
+                .values()
+                .all(|ids| ids.is_subset(&issuer.auditors))
+            && self
+                .executions
+                .values()
+                .all(|&id| issuer.execution.check(docs, id).is_ok())
+            && self.machines.iter().all(|(id, usage)| {
+                issuer.machines.get(id) == Some(&usage.limit) && usage.transitions <= usage.limit
+            })
+            && self.wasm.iter().all(|(id, usage)| {
+                issuer.wasm.get(id) == Some(&usage.limit)
+                    && usage.fuel <= usage.limit.fuel
+                    && usage.peak_pages <= usage.limit.pages
+            })
+    }
+
     /// Each recipient enforces its own ceilings. Compare the work actually
     /// performed, including intermediate results and every source binding.
     pub(crate) fn same_evidence(
         &self,
         checked: &Self,
         issuer: &Grants,
-        inspected_only: &BTreeSet<Id>,
+        docs: &Documents,
+        requirements: &Requirements,
     ) -> bool {
-        self.value == checked.value
+        // The grant is policy-specific. Compare every charged counter by program ID.
+        let machine = |(&id, m): (&Id, &MachineUse)| (id, m.calls, m.transitions);
+        let wasm = |(&id, m): (&Id, &WasmUse)| (id, m.calls, m.fuel, m.peak_pages);
+        self.granted_by(issuer, docs, requirements.limits)
+            && self
+                .unadmitted_imports
+                .is_subset(&requirements.inspected_only)
+            && self.value == checked.value
             && self.definitions == checked.definitions
             && self.assumptions == checked.assumptions
-            // Unused admissions may differ, but each report must describe its own policy.
-            && self.definitions.difference(&issuer.definitions).eq(&self.unadmitted_imports)
-            && (!issuer.require_all_imports || self.unadmitted_imports.is_empty())
-            && self.unadmitted_imports.is_subset(inspected_only)
             && self.derivations == checked.derivations
             && self.sources == checked.sources
             && self.matched_source_bytes == checked.matched_source_bytes
@@ -426,29 +496,21 @@ impl Calculation {
             && self.audits == checked.audits
             && self.mappings == checked.mappings
             && self.operations == checked.operations
-            && self.machines.len() == checked.machines.len()
-            && self.machines.iter().all(|(id, usage)| {
-                issuer.machines.get(id) == Some(&usage.limit)
-                    && usage.transitions <= usage.limit
-                    && checked.machines.get(id).is_some_and(|other| {
-                        usage.calls == other.calls && usage.transitions == other.transitions
-                    })
-            })
-            && self.wasm.len() == checked.wasm.len()
-            && self.wasm.iter().all(|(id, usage)| {
-                issuer.wasm.get(id) == Some(&usage.limit)
-                    && usage.fuel <= usage.limit.fuel
-                    && usage.peak_pages <= usage.limit.pages
-                    && checked.wasm.get(id).is_some_and(|other| {
-                        usage.calls == other.calls
-                            && usage.fuel == other.fuel
-                            && usage.peak_pages == other.peak_pages
-                    })
-            })
+            && self.result_nodes == checked.result_nodes
+            && self
+                .machines
+                .iter()
+                .map(machine)
+                .eq(checked.machines.iter().map(machine))
+            && self.wasm.iter().map(wasm).eq(checked.wasm.iter().map(wasm))
     }
 }
 
-type Documents = BTreeMap<Id, Document>;
+/// Local facts for checking the issuer, never supplied by a receipt.
+pub(crate) struct Requirements {
+    inspected_only: IdSet,
+    limits: ScienceLimits,
+}
 
 /// One independent evaluation. Admission and caches never survive a change
 /// of policy, horizon, subject or scope.
@@ -457,17 +519,19 @@ pub(crate) struct Engine<'a> {
     reader: Option<&'a mut dyn source::SourceReader>,
     target: &'a Document,
     grants: Rc<Grants>,
+    meter: policy::Meter,
     types: BTreeMap<Id, Type>,
     /// Only these imports could have been omitted under a different issuer's policy.
-    inspected_only: BTreeSet<Id>,
+    inspected_only: IdSet,
     /// One slot per operand. A direct observation has no typed value yet.
     /// A completed computation may legitimately return Some(Value::Unknown).
     operands: BTreeMap<Id, Option<Value>>,
-    contexts: BTreeSet<Id>,
+    contexts: IdSet,
     // A projected series can supply different declared types to several parameters.
     groups: BTreeMap<(Id, Id), Rc<Vec<Value>>>,
     registers: Vec<program::Register>,
     budget: usize,
+    result_limit: usize,
     trace: Calculation,
 }
 
@@ -482,6 +546,7 @@ impl<'a> Engine<'a> {
             docs,
             reader: None,
             target,
+            meter: policy::Meter::new(grants.limits),
             grants,
             types: BTreeMap::new(),
             inspected_only: BTreeSet::new(),
@@ -490,6 +555,7 @@ impl<'a> Engine<'a> {
             groups: BTreeMap::new(),
             registers: Vec::new(),
             budget,
+            result_limit: MAX_RESULT_NODES,
             // Only finish can return this trace. The result and the derivation
             // subset become known once every operand and source has been checked.
             trace: Calculation::default(),
@@ -509,7 +575,7 @@ impl<'a> Engine<'a> {
     }
 
     fn charge(&mut self, depth: usize) -> Result<()> {
-        ensure!(depth <= self.grants.limits.depth, Depth);
+        ensure!(self.meter.depth.permits(depth), Depth);
         self.spend(1)
     }
 
@@ -545,7 +611,7 @@ impl<'a> Engine<'a> {
                     "context" | "source-input" | "calibration"
                 ),
                 Kind::Argument => matches!(edge.role.as_str(), "context" | "source-input"),
-                _ => source.is_premise(edge) && edge.role != "calibration",
+                _ => source.is_premise(&edge.role) && edge.role != "calibration",
             };
             if selected && edge.target.is_record() {
                 self.spend(1)?;
@@ -570,10 +636,14 @@ impl<'a> Engine<'a> {
 
     fn finish(self, value: Value) -> Result<Calculation> {
         let mut remaining = MAX_RESULT_NODES;
-        self.finish_bounded(value, &mut remaining)
+        Ok(self.finish_bounded(value, &mut remaining)?.0)
     }
 
-    fn finish_bounded(self, value: Value, remaining: &mut usize) -> Result<Calculation> {
+    fn finish_bounded(
+        self,
+        value: Value,
+        remaining: &mut usize,
+    ) -> Result<(Calculation, Requirements)> {
         // A context may be bound later in the same calculation. Check after
         // evaluating every parameter so that their order is immaterial.
         for id in self.contexts {
@@ -583,37 +653,32 @@ impl<'a> Engine<'a> {
             );
         }
         let mut trace = self.trace;
-        let cited = || trace.sources.iter().map(|(record, _)| *record);
-        if self.grants.require_audit
-            && let Some(id) = cited().find(|id| !trace.audits.contains_key(id))
-        {
-            bail!(AuditRequired(id))
-        }
-        if self.grants.require_execution
-            && let Some(id) = cited().find(|id| !trace.executions.contains_key(id))
-        {
-            bail!(UnverifiedExecution(id))
-        }
-        if self.grants.require_source_bytes
-            && let Some(id) = cited().find(|id| {
-                !trace.matched_source_bytes.contains(id) && !trace.source_reads.contains_key(id)
-            })
-        {
-            bail!(UncheckedSource(id))
-        }
+        trace.require_sources(&self.grants)?;
         trace.derivations = self
             .operands
             .into_iter()
             .filter(|(id, _)| self.docs[id].kind == Kind::Derivation)
             .filter_map(|(id, value)| Some((id, value?)))
             .collect();
+        let allowance = self
+            .result_limit
+            .checked_sub(trace.result_nodes.unwrap_or(0))
+            .context(Limit)?
+            .min(*remaining);
+        let mut left = allowance;
         for result in trace.derivations.values().chain([&value]) {
-            if matches!(
-                result,
-                Value::Term { .. } | Value::Bytes { .. } | Value::Json { .. }
-            ) {
-                result.count_nodes(self.grants.limits.depth, remaining)?;
+            if trace.result_nodes.is_some()
+                || matches!(
+                    result,
+                    Value::Term { .. } | Value::Bytes { .. } | Value::Json { .. }
+                )
+            {
+                result.count_nodes(&self.meter.depth, &mut left)?;
             }
+        }
+        *remaining -= allowance - left;
+        if let Some(nodes) = &mut trace.result_nodes {
+            *nodes += allowance - left;
         }
         trace.unadmitted_imports = trace
             .definitions
@@ -621,7 +686,13 @@ impl<'a> Engine<'a> {
             .copied()
             .collect();
         trace.value = value;
-        Ok(trace)
+        Ok((
+            trace,
+            Requirements {
+                inspected_only: self.inspected_only,
+                limits: self.meter.used(),
+            },
+        ))
     }
 
     fn study_bindings(&mut self, doc: &'a Document) -> Result<Bindings<'a>> {
@@ -630,10 +701,67 @@ impl<'a> Engine<'a> {
         Ok(links)
     }
 
+    fn unbound_claim_fields(&mut self) -> Result<()> {
+        // An unbound numeric threshold or other structured operand must not
+        // silently become explanatory text. The score control is checked separately.
+        for (name, value) in &self.target.fields {
+            if value.is_string() || name == "score_only" && value == false {
+                continue;
+            }
+            check_record(name == "annotations" && value.is_object())?;
+            self.spend(1)?;
+        }
+        Ok(())
+    }
+
+    /// Native functions and registered checkers bind the claim, study and
+    /// named operands once. Only the latter can request signed witnesses.
+    fn apply_argument(
+        &mut self,
+        program: &program::Program,
+        argument: &Document,
+        checker: Option<&definition::Checker>,
+        mut review: impl FnMut(Id, &str, Id, &str) -> Result<Id>,
+    ) -> Result<Value> {
+        self.argument_fields(argument)?;
+        let mut links = Bindings::new(argument)?;
+        let target = links.one("claim")?;
+        let propositions = links.take(CLAIM_INPUT_ROLE);
+        let mut inputs = links.take("input");
+        if let Some(checker) = checker {
+            let profile = links.one(CHECKER_ROLE)?;
+            if let Some(id) = links.optional("release")? {
+                self.spend(1)?;
+                let release = self.document(id)?;
+                ensure!(
+                    release.kind == Kind::Occurrence
+                        && release.same_context(self.target)
+                        && release.one("plan")? == argument.one("plan")?,
+                    OutsideScope
+                );
+            }
+            let supplied = links.take("witness");
+            check_record(supplied.len() == checker.witnesses.len())?;
+            for (name, mut witness) in supplied {
+                self.spend(1)?;
+                if let Some(role) = checker.witnesses.get(name).context(Invalid)? {
+                    witness = review(profile, name, witness, role)?;
+                }
+                check_record(inputs.insert(name, witness).is_none())?;
+            }
+        } else {
+            links.one(RULE_ROLE)?;
+        }
+        self.bind_study(argument, &mut links)?;
+        links.finish()?;
+        let args = self.bind_arguments(program, inputs, Some((target, propositions)), 0)?;
+        self.run_bound(program, &args, 0)
+    }
+
     /// Study links are premises for access and notices, never program arguments.
     fn bind_study(&mut self, doc: &Document, links: &mut Bindings<'_>) -> Result<()> {
         if doc.measures() {
-            links.one(crate::profile::MEASUREMENT_PROFILE)?;
+            links.one(MEASUREMENT_PROFILE)?;
         }
         for &role in STUDY_ROLES {
             let Some(id) = links.optional(role)? else {
@@ -685,12 +813,13 @@ impl<'a> Engine<'a> {
                     depth + 1,
                 )?
             }
-            Kind::Derivation => {
+            Kind::Derivation if !links.contains("type") => {
                 self.data_fields(doc, &[])?;
                 let method = links.one("method")?;
                 let inputs = links.take("input");
                 let program = self.function(method, depth + 1)?;
-                let value = self.apply_bound(&program, inputs, None, depth + 1)?;
+                let args = self.bind_arguments(&program, inputs, None, depth + 1)?;
+                let value = self.run_bound(&program, &args, depth + 1)?;
                 check_type(program.signature.output.is_some())?;
                 value
             }
@@ -703,9 +832,14 @@ impl<'a> Engine<'a> {
                 let unit = links.one("unit")?;
                 self.normalize(unit, doc.field("value").context(Invalid)?, depth + 1)?
             }
-            Kind::Occurrence => {
+            Kind::Occurrence | Kind::Derivation => {
                 let schema = links.one("type")?;
                 match self.definition(schema, depth + 1)? {
+                    Type::Structure(fields) => {
+                        let group = self.structure(id, doc, &fields, &mut links, depth + 1)?;
+                        self.group_value(schema, id, group)
+                    }
+                    _ if doc.kind == Kind::Derivation => bail!(Incompatible),
                     kind if kind.accepts_bytes() => {
                         self.data_fields(doc, &["byte_range", "value"])?;
                         let source = self.cite(id, &mut links)?;
@@ -748,10 +882,6 @@ impl<'a> Engine<'a> {
                         self.data_fields(doc, &["value"])?;
                         self.cite(id, &mut links)?;
                         self.symbol(schema, doc.field("value").context(Invalid)?)?
-                    }
-                    Type::Structure(fields) => {
-                        let group = self.structure(id, doc, &fields, &mut links, depth + 1)?;
-                        self.group_value(schema, id, group)
                     }
                     Type::Sequence(kind) => {
                         let group = self.items(id, doc, kind, &mut links, depth + 1)?;
@@ -822,10 +952,39 @@ impl<'a> Engine<'a> {
     }
 }
 
+impl Document {
+    /// Only the published values are operands. Program imports and all work
+    /// remain subject to the selected recipient policy.
+    pub(crate) fn disclosure_proof(
+        &self,
+        horizon: &InventoryReader<'_>,
+        method: Id,
+        policy: &Document,
+        budget: usize,
+        bytes: &mut ReadBudget,
+    ) -> Result<(serde_json::Value, Calculation)> {
+        check_record(policy.is_research_policy())?;
+        let docs = load_inputs(horizon, &[method], budget, bytes)?;
+        let mut engine = Engine::new(&docs, Grants::read(policy)?, self, budget);
+        let program = engine.function(method, 0)?;
+        let fields = self.raw_field("values")?.as_object().context(Invalid)?;
+        let params = &program.signature.parameters;
+        check_record(!fields.is_empty() && fields.len() == params.len())?;
+        let inputs = params
+            .iter()
+            .map(|(name, schema)| engine.reported(*schema, fields.get(name).context(Invalid)?, 0))
+            .collect::<Result<Vec<_>>>()?;
+        let result = engine.run(&program, &inputs, 0, None)?;
+        check_type(result.closed() && result.kind().is_some())?;
+        let result = engine.finish(result)?;
+        Ok((json!({"method":method,"value":result.value}), result))
+    }
+}
+
 /// Load a bounded graph without allowing a program to name an object
 /// outside its declared inputs. A missing grant is not a partial value.
 pub(crate) fn load_inputs(
-    horizon: &crate::store::InventoryReader<'_>,
+    horizon: &InventoryReader<'_>,
     roots: &[Id],
     mut budget: usize,
     bytes: &mut ReadBudget,
@@ -834,7 +993,7 @@ pub(crate) fn load_inputs(
 }
 
 fn extend_inputs(
-    horizon: &crate::store::InventoryReader<'_>,
+    horizon: &InventoryReader<'_>,
     roots: &[Id],
     remaining: &mut usize,
     bytes: &mut ReadBudget,
@@ -888,7 +1047,7 @@ impl Archive {
         self.with_read_view(|| {
             ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
             let horizon = self.inventory_reader(head)?;
-            let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
+            let mut bytes = ReadBudget::standard();
             let policy = horizon.read_bounded(policy, &mut bytes).map_err(|e| {
                 if e.is::<InventoryBudgetExceeded>() {
                     Limit
@@ -912,7 +1071,7 @@ impl Archive {
 /// Standalone computation and byte selectors reproduce the same datum at
 /// the pinned horizon. Only the former requests a completed calculation.
 fn with_datum<T>(
-    horizon: &crate::store::InventoryReader<'_>,
+    horizon: &InventoryReader<'_>,
     grants: impl FnOnce() -> Result<Rc<Grants>>,
     input: Id,
     unit: Option<Id>,
@@ -945,6 +1104,37 @@ pub(crate) struct BoundRule<'a> {
     program: Rc<program::Program>,
     argument: &'a Document,
     id: Id,
+    checker: Option<Rc<definition::Checker>>,
+}
+
+impl Grants {
+    /// Check the application separately from resolving and running its program.
+    /// This also checks a signed issuer's declarations without running its policy.
+    pub(crate) fn application(
+        &self,
+        claim: &Document,
+        arg: &Document,
+        id: Id,
+    ) -> Result<(Id, bool)> {
+        let custom = arg.argument_method() == Some(Method::Custom);
+        let role = if custom { CHECKER_ROLE } else { RULE_ROLE };
+        let pinned = if custom {
+            claim.unqualified(role)?.is_some()
+        } else {
+            claim.has_science_rule()
+        };
+        if !pinned && !claim.report_rule() && !claim.has_role(EVIDENCE_RULE_ROLE) {
+            ensure!(self.arguments.contains(&id), UnadmittedArgument(id));
+        }
+        let rule = arg.one(role).context(Invalid)?;
+        if pinned {
+            check_record(claim.one(role).context(Invalid)? == rule)?;
+        }
+        if custom {
+            ensure!(self.checkers.contains(&rule), UnadmittedChecker(rule));
+        }
+        Ok((rule, pinned))
+    }
 }
 
 pub(crate) fn bind_rule<'a>(
@@ -958,24 +1148,24 @@ pub(crate) fn bind_rule<'a>(
         Limit
     );
     let predicate = claim.text_field("predicate").context(Invalid)?;
-    let pinned = claim.has_science_rule();
     let report = claim.optional(REPORT_ROLE).context(Invalid)?;
     let application = claim.optional(EVIDENCE_RULE_ROLE).context(Invalid)?;
-    if !pinned && report.is_none() && application.is_none() {
-        ensure!(
-            engine.grants.arguments.contains(&id),
-            UnadmittedArgument(id)
-        );
-    }
-    let rule = argument.one(RULE_ROLE).context(Invalid)?;
-    if pinned {
-        check_record(claim.one(RULE_ROLE).context(Invalid)? == rule)?;
-    }
+    let custom = argument.argument_method() == Some(Method::Custom);
+    let (rule, pinned) = engine.grants.application(claim, argument, id)?;
     check_record(label(predicate))?;
     let goal = claim.formal_goal()?;
-    let definition = engine.definition(rule, 0)?;
-    let Type::Program(program) = definition else {
-        bail!(Incompatible)
+    let (program, checker) = match engine.definition(rule, 0)? {
+        Type::Program(program) if !custom => (program, None),
+        Type::Checker(checker, program) if custom => {
+            check_record(
+                argument.text_field("method") == Some(&checker.method)
+                    && predicate == checker.predicate
+                    && goal.is_none()
+                    && report.is_none(),
+            )?;
+            (program, Some(checker))
+        }
+        _ => bail!(Incompatible),
     };
     let evidence_rule = program.signature.predicate.as_deref();
     if report.is_none() {
@@ -996,31 +1186,15 @@ pub(crate) fn bind_rule<'a>(
     if argument.calibrated() || claim.score_only() {
         check_record(evidence_rule.is_some() && report.is_none())?;
     }
-    if let Some(goal) = &goal {
+    if let Some(goal) = goal {
         check_record(evidence_rule.is_none() && report.is_none())?;
         engine.data_fields(claim, &["predicate", goal.name])?;
-    } else if let Some(rule) = evidence_rule {
-        check_record(rule.name == predicate)?;
-    } else if report.is_none() && !argument.has_role(CLAIM_INPUT_ROLE) {
-        // An unbound numeric threshold or other structured operand must not
-        // silently become explanatory text. The score control is checked separately.
-        for (name, value) in &claim.fields {
-            if value.is_string() || name == "score_only" && value == false {
-                continue;
-            }
-            check_record(name == "annotations" && value.is_object())?;
-            engine.spend(1)?;
-        }
-    }
-    if let Some(validator) = report {
-        check_record(validator == rule && !pinned && goal.is_none())?;
-    }
-    if let Some(predicate) = evidence_rule {
-        for role in &predicate.observations.recorded {
-            crate::evaluation::check_operand(claim, argument, role).context(Invalid)?;
-            let mut ids = argument.roles(role).peekable();
-            check_record(ids.peek().is_some())?;
-            for id in ids {
+    } else if let Some(bound) = evidence_rule {
+        check_record(bound.name == predicate)?;
+        for role in &bound.observations.recorded {
+            check_operand(claim, argument, role).context(Invalid)?;
+            check_record(argument.has_role(role))?;
+            for id in argument.roles(role) {
                 let doc = engine.document(id)?;
                 ensure!(
                     doc.kind == Kind::Occurrence && doc.scope == claim.scope,
@@ -1028,12 +1202,18 @@ pub(crate) fn bind_rule<'a>(
                 );
             }
         }
+    } else if report.is_none() && !argument.has_role(CLAIM_INPUT_ROLE) {
+        engine.unbound_claim_fields()?;
+    }
+    if let Some(validator) = report {
+        check_record(validator == rule && !pinned)?;
     }
     Ok(BoundRule {
         engine,
         program,
         argument,
         id,
+        checker,
     })
 }
 
@@ -1055,25 +1235,26 @@ pub(crate) fn evaluate(
     bound: BoundRule<'_>,
     reader: &mut dyn source::SourceReader,
     corrections: &[Id],
-    receipt: &mut Receipt,
-) -> Result<(Calculation, Warrants, BTreeSet<Id>)> {
+    trace: &mut Trace,
+    mut review: impl FnMut(&mut Trace, Id, &str, Id, &str) -> Result<Id>,
+) -> Result<(Calculation, Warrants, Requirements)> {
     let BoundRule {
         engine,
         program,
         argument,
         id,
+        checker,
     } = bound;
     let mut engine = engine.reading(reader);
     let claim = engine.target;
-    let goal = claim.formal_goal()?;
-    let evidence_rule = program.signature.predicate.as_deref();
     let program = program.as_ref();
     let mut reports = Vec::new();
     let mut warrants = Warrants::default();
     let result = if claim.report_rule() {
         reports = engine.reports(program, argument, id)?;
         Value::Truth { value: true }
-    } else if let Some(predicate) = evidence_rule {
+    } else if let Some(predicate) = program.signature.predicate.as_deref() {
+        let receipt = &mut trace.receipt;
         check_record(
             argument
                 .inputs
@@ -1100,7 +1281,6 @@ pub(crate) fn evaluate(
                 roles: &mut roles,
                 ranges: None,
                 score: None,
-                custody: engine.grants.custody,
             };
             let value = engine.run(program, &[], 0, Some(&mut evidence))?;
             for original in std::mem::take(&mut engine.contexts) {
@@ -1116,39 +1296,31 @@ pub(crate) fn evaluate(
             // if it was supplied in an unused role.
             if index == 0 {
                 let strict = argument.calibrated() || claim.has_role(EVIDENCE_RULE_ROLE);
-                let check = |edge: &crate::profile::Link| -> Result<()> {
-                    ensure!(
-                        evidence
-                            .roles
-                            .get(&edge.role)
-                            .is_some_and(|ids| ids.contains(&edge.target))
-                            && engine.trace.sources.contains(&(id, edge.target)),
-                        UnboundEvidence(edge.target)
-                    );
-                    Ok(())
+                let check = |edge: &Link| {
+                    let targets = evidence.roles.get(&edge.role);
+                    let source = edge.target;
+                    (targets.is_some_and(|ids| ids.contains(&source))
+                        && engine.trace.sources.contains(&(id, source)))
+                    .then_some(())
+                    .context(UnboundEvidence(source))
                 };
                 if strict {
                     let measured = claim.measures();
                     for edge in &claim.inputs {
-                        if measured && edge.role == crate::profile::MEASUREMENT_PROFILE {
-                            continue;
-                        }
-                        if !matches!(
-                            edge.role.as_str(),
-                            RULE_ROLE | EVIDENCE_RULE_ROLE | "question" | "plan"
-                        ) {
-                            check(edge)?;
+                        match edge.role.as_str() {
+                            MEASUREMENT_PROFILE if measured => (),
+                            RULE_ROLE | EVIDENCE_RULE_ROLE | "question" | "plan" => (),
+                            _ => check(edge)?,
                         }
                     }
                 }
+                let outcome = argument.outcome_test();
                 for edge in &argument.inputs {
                     if strict && !matches!(edge.role.as_str(), RULE_ROLE | "claim") {
                         ensure!(edge.qualifier.is_empty(), UnboundEvidence(edge.target));
                         check(edge)?;
                         used.push(edge.target);
-                    } else if argument.dependency_role(edge)
-                        == crate::profile::DependencyRole::Outcome
-                        || predicate.observations.recorded.contains(&edge.role)
+                    } else if outcome(edge) || predicate.observations.recorded.contains(&edge.role)
                     {
                         check(edge)?;
                     }
@@ -1158,9 +1330,8 @@ pub(crate) fn evaluate(
             warrants.include(result);
         }
         if argument.calibrated() {
-            receipt.check(
+            receipt.pass(
                 "scope and exposure",
-                crate::evaluation::Status::Pass,
                 "verified the original inputs at the declared event and mode",
                 &used,
             );
@@ -1171,16 +1342,31 @@ pub(crate) fn evaluate(
             _ => Value::Unknown,
         }
     } else {
-        engine.argument_fields(argument)?;
-        let mut bindings = engine.study_bindings(argument)?;
-        let target = bindings.one("claim")?;
-        bindings.one(RULE_ROLE)?;
-        let inputs = bindings.take("input");
-        let propositions = bindings.take(CLAIM_INPUT_ROLE);
-        bindings.finish()?;
-        engine.apply_bound(program, inputs, Some((target, propositions)), 0)?
+        engine.apply_argument(
+            program,
+            argument,
+            checker.as_deref(),
+            |profile, name, witness, role| review(trace, profile, name, witness, role),
+        )?
     };
-    if let Some(goal) = goal {
+    if checker.is_some() {
+        let output = program.signature.output.context(Incompatible)?;
+        let expected =
+            engine.reported(output, argument.raw_field("result").context(Invalid)?, 0)?;
+        ensure!(
+            result.closed() && engine.same(&result, &expected)?,
+            ConclusionMismatch
+        );
+        let trace = &engine.trace;
+        ensure!(
+            trace
+                .sources
+                .iter()
+                .any(|(_, id)| !trace.definitions.contains(id))
+                || !trace.assumptions.is_empty(),
+            UnboundEvidence(id)
+        );
+    } else if let Some(goal) = claim.formal_goal()? {
         let actual = program.signature.output.context(Incompatible)?;
         check_type(goal.schema.is_none_or(|id| id == actual))?;
         let expected = engine.literal(actual, goal.value)?;
@@ -1192,12 +1378,12 @@ pub(crate) fn evaluate(
             warrants.include(Standing::Supported);
         }
     } else if warrants.is_empty()
-        && !(receipt.judgment.is_some() && result.closed() && result.kind().is_some())
+        && !(engine.grants.interprets && result.closed() && result.kind().is_some())
     {
         warrants.include(result.standing()?);
     }
-    let inspected_only = std::mem::take(&mut engine.inspected_only);
-    let calculation = engine.finish(result)?;
-    receipt.branches.extend(reports);
-    Ok((calculation, warrants, inspected_only))
+    let mut remaining = MAX_RESULT_NODES;
+    let (calculation, requirements) = engine.finish_bounded(result, &mut remaining)?;
+    trace.receipt.branches.extend(reports);
+    Ok((calculation, warrants, requirements))
 }

@@ -1,11 +1,9 @@
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, PUBLIC, allows, link, qualified_link},
+    profile::{PUBLIC_ID, link, qualified_link},
     store::{AccessUse, Archive, ArchiveError, Inventory, ObjectAvailability},
-    wire::{Id, MAX_BYTES},
+    wire::MAX_BYTES,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -144,15 +142,12 @@ impl Archive {
         context: CaptureContext<'_>,
     ) -> Result<LinkedCapture> {
         self.write_batch(|| {
-            let mut target_access = Id::blob(PUBLIC);
-            let document = Archive::read_with(context.target, |id| {
-                let (bytes, acl) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
-                self.check_access(acl, |policy| allows(policy, "read"))?;
-                if id == context.target {
-                    target_access = acl;
-                }
-                Ok(bytes)
-            })?;
+            let (document, target_access) =
+                Archive::read_checked(context.target, &mut false, |id| {
+                    let member = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
+                    self.check_access(member.1, "read")?;
+                    Ok(member)
+                })?;
             ensure!(
                 matches!(
                     document.kind,
@@ -161,7 +156,7 @@ impl Archive {
                 ArchiveError::InvalidCaptureContext
             );
             let access = context.access.unwrap_or(target_access);
-            let public = Id::blob(PUBLIC);
+            let public = *PUBLIC_ID;
             let occurrence_access = if target_access == public {
                 access
             } else {
@@ -171,7 +166,7 @@ impl Archive {
                 );
                 target_access
             };
-            self.check_access(access, |policy| allows(policy, "read"))?;
+            self.check_access(access, "read")?;
             let descriptor = self.capture_payload(source, media, chunk_size, access)?;
             let fields = match context.note {
                 Some(note) => json!({"note":note}),
@@ -387,7 +382,7 @@ mod tests {
                 &b"firstlast"[..],
                 "application/octet-stream",
                 5,
-                Id::blob(PUBLIC),
+                Id::blob(crate::profile::PUBLIC),
             )?;
             let head = writer.snapshot_id("slow destination", Default::default())?;
             writer.db.busy_timeout(Duration::from_millis(5))?;

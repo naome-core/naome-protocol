@@ -1,16 +1,14 @@
 //! Ordered equations for agent-defined functions and proof checkers. Resolve
 //! every case before selection, including imports in branches not taken.
 use super::{
-    Engine, Id,
+    Engine,
     Problem::*,
     Value, check_record, check_type,
     definition::{Bindings, Type, label},
     program::{Code, Signature},
 };
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use crate::prelude::*;
 use serde_json::Value as Json;
-use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +17,7 @@ pub(super) struct Equations {
     cases: Vec<Equation>,
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     struct Equation {
         when: Vec<Json>,
         #[serde(default = "always")]
@@ -60,7 +58,9 @@ impl Equations {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Type> {
-        check_record((1..=engine.grants.limits.program_steps).contains(&self.cases.len()))?;
+        check_record(
+            !self.cases.is_empty() && engine.meter.program_steps.permits(self.cases.len()),
+        )?;
         let signature = Signature::bind(self.parameters, links, engine, depth)?;
         let mut compiler = Compiler {
             id,

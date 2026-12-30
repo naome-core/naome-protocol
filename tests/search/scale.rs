@@ -1,5 +1,7 @@
 //! NAOME_SEARCH_SIZE=8192 cargo test --locked --release --test search scale::measure -- --ignored --nocapture
+//! Set NAOME_SEARCH_SCAN_ROUNDS to time the same predicates before indexing.
 //! Fresh opens and warm calls are application-level measurements. The OS may cache files.
+//! Report the total serialized API pages separately, outside the timed interval.
 #[path = "series.rs"]
 mod series;
 
@@ -32,6 +34,10 @@ fn reference(db: &Archive, head: Id, methods: &[Id]) -> Result<Vec<Case>> {
         ("term", json!({"text":{"term":"specimen000019"}})),
         ("phrase", json!({"text":{"phrase":"red channel"}})),
         ("prefix", json!({"text":{"prefix":"specimen00000"}})),
+        (
+            "numeric-equality",
+            json!({"field":{"path":["measurements",0,"ms"],"test":{"eq":19}}}),
+        ),
         (
             "range",
             json!({"field":{"path":["measurements",0,"ms"],"test":{"range":{"min":16,"max":19}}}}),
@@ -68,6 +74,7 @@ fn reference(db: &Archive, head: Id, methods: &[Id]) -> Result<Vec<Case>> {
             text.contains("red channel"),
             text.split_whitespace()
                 .any(|s| s.starts_with("specimen00000")),
+            ms == 19,
             (16..=19).contains(&ms),
             has(methods[3]) && has(methods[65]),
             has(methods[3]) && has(methods[4]),
@@ -81,7 +88,13 @@ fn reference(db: &Archive, head: Id, methods: &[Id]) -> Result<Vec<Case>> {
     Ok(cases)
 }
 
-fn search_all(db: &Archive, head: Id, case: &Case, status: SearchIndex) -> Result<(usize, usize)> {
+fn search_all(
+    db: &Archive,
+    head: Id,
+    case: &Case,
+    status: SearchIndex,
+    mut bytes: Option<&mut usize>,
+) -> Result<(usize, usize)> {
     let mut cursor = None;
     let (mut examined, mut calls) = (0, 0);
     let mut result = Vec::new();
@@ -89,6 +102,9 @@ fn search_all(db: &Archive, head: Id, case: &Case, status: SearchIndex) -> Resul
         let page = db.search(head, &case.query, cursor)?;
         assert_eq!(page.index, status);
         assert!(!page.limited);
+        if let Some(size) = bytes.as_deref_mut() {
+            *size += serde_json::to_vec(&page)?.len();
+        }
         examined += page.examined;
         calls += 1;
         result.extend(page.hits.into_iter().map(|h| h.id));
@@ -100,6 +116,34 @@ fn search_all(db: &Archive, head: Id, case: &Case, status: SearchIndex) -> Resul
     }
     assert_eq!(result, case.expected, "{}", case.name);
     Ok((examined, calls))
+}
+
+fn verify(
+    path: &Path,
+    db: &Archive,
+    head: Id,
+    cases: &[Case],
+    index: SearchIndex,
+    rounds: usize,
+) -> Result<()> {
+    for case in cases {
+        let mut bytes = 0;
+        let (examined, calls) = search_all(db, head, case, index, Some(&mut bytes))?;
+        println!(
+            "{}",
+            json!({"query":case.name,"index":index,"hits":case.expected.len(),"examined":examined,"calls":calls,"api_bytes":bytes})
+        );
+        if rounds != 0 {
+            let name = match index {
+                SearchIndex::Missing => format!("scan-{}", case.name),
+                _ => case.name.to_owned(),
+            };
+            sample(path, &name, rounds, |db| {
+                search_all(db, head, case, index, None)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn sample(
@@ -149,13 +193,14 @@ fn measure() -> Result<()> {
     assert_eq!(methods.len(), PROFILES);
     println!("{}", json!({"records":size,"head":head,"bytes":bytes()}));
     let cases = reference(&db, head, &methods)?;
-    for case in &cases {
-        let (examined, calls) = search_all(&db, head, case, SearchIndex::Missing)?;
-        println!(
-            "{}",
-            json!({"scan":case.name,"hits":case.expected.len(),"examined":examined,"calls":calls})
-        );
-    }
+    verify(
+        &path,
+        &db,
+        head,
+        &cases,
+        SearchIndex::Missing,
+        parameter("NAOME_SEARCH_SCAN_ROUNDS", 0)?,
+    )?;
     sample(&path, "inventory", rounds, |db| {
         let page = db.search_records(
             head,
@@ -178,11 +223,7 @@ fn measure() -> Result<()> {
         "{}",
         json!({"build_us":us,"added_bytes":bytes()-initial,"records":built.indexed})
     );
-    for case in &cases {
-        sample(&path, case.name, rounds, |db| {
-            search_all(db, head, case, SearchIndex::Ready)
-        })?;
-    }
+    verify(&path, &db, head, &cases, SearchIndex::Ready, rounds)?;
     let next = append(&db, Some(head), &mut methods, size..size + MEMBERS)?;
     let pre = bytes();
     let start = Instant::now();

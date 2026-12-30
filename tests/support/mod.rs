@@ -144,30 +144,38 @@ pub mod cli;
 #[cfg(feature = "cli")]
 pub use cli::run_json;
 
-pub fn review_case(feature: Id, receipt: Id, partition: &str) -> naome_protocol::review::Case {
+pub fn review_case(input: Id, receipt: Id, group: &str) -> naome_protocol::review::Case {
     naome_protocol::review::Case {
-        features: vec![feature],
+        inputs: vec![input],
         receipt,
         origin: "synthetic".into(),
         condition: None,
         origin_attestations: Default::default(),
-        partition: Some(partition.into()),
+        group: Some(group.into()),
+    }
+}
+
+pub fn commitment(cutoff: Id, plan: Option<Id>) -> naome_protocol::review::Commitment {
+    naome_protocol::review::Commitment {
+        cutoff,
+        plan,
+        bindings: Vec::new(),
+        concealed_roles: Default::default(),
     }
 }
 
 pub fn review_request(
-    feature_cutoff: Id,
+    cutoff: Id,
     horizon: Id,
     policy: Id,
     cases: Vec<naome_protocol::review::Case>,
 ) -> ReviewRequest {
     ReviewRequest {
-        feature_cutoff: Some(feature_cutoff),
+        commitment: Some(commitment(cutoff, None)),
         horizon,
         policy,
         cases,
         standing: Default::default(),
-        forecast_plan: None,
         independent_roles: Default::default(),
     }
 }

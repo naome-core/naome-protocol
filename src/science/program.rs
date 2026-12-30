@@ -1,19 +1,15 @@
 //! Programs, recursive evaluators and machines share a typed call boundary.
 //! Calls resolve through explicit bindings and cannot invoke host code.
 use super::{
-    Engine, Fraction, Id,
+    Engine, Fraction,
     Problem::*,
     Value, check_record, check_type,
     definition::{Bindings, Named, Type, label},
     evaluator::Clause,
     evidence::{Evidence, ObservationRoles, Predicate, Ranges, RecordInput, Test},
 };
-use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use crate::prelude::*;
+use std::rc::Rc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,9 +19,9 @@ pub(super) struct Body {
     steps: Vec<Op>,
     #[serde(default)]
     requires: Vec<usize>,
-    #[serde(default, deserialize_with = "crate::profile::unique_json::set")]
+    #[serde(default, deserialize_with = "unique_json::set")]
     recorded: BTreeSet<String>,
-    #[serde(default, deserialize_with = "crate::profile::unique_json::set")]
+    #[serde(default, deserialize_with = "unique_json::set")]
     unmeasured: BTreeSet<String>,
 }
 
@@ -36,80 +32,59 @@ struct Binary {
     right: usize,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Op {
-    Observe(Box<Test>),
-    Read(Box<RecordInput>),
-    Ranges(Box<Ranges>),
-    Score {
-        input: usize,
-    },
-    Decide {
-        when: usize,
-        support: usize,
-        refute: usize,
-    },
-    Open {
-        condition: usize,
-        yes: String,
-        no: Option<String>,
-    },
-    Input {
+vocabulary! {
+    enum Op, "op", INSTRUCTIONS;
+    "observe" => Observe(Box<Test>),
+    "read" => Read(Box<RecordInput>),
+    "ranges" => Ranges(Box<Ranges>),
+    "score" => Score { input: usize },
+    "decide" => Decide { when: usize, support: usize, refute: usize },
+    "open" => Open { condition: usize, yes: String, no: Option<String> },
+    "input" => Input {
         name: String,
         #[serde(skip)]
         position: usize,
     },
-    Constant {
+    "constant" => Constant {
         #[serde(deserialize_with = "Fraction::buffered")]
         value: Fraction,
     },
-    Symbol {
-        term: String,
-    },
-    Field {
-        record: usize,
-        name: String,
-    },
-    At {
-        sequence: usize,
-        index: usize,
-    },
-    Length {
-        sequence: usize,
-    },
-    Add(Binary),
-    Subtract(Binary),
-    Multiply(Binary),
-    Divide(Binary),
-    Equal(Binary),
-    Greater(Binary),
-    And(Binary),
-    Or(Binary),
-    IsInteger {
-        input: usize,
-    },
-    Not {
-        input: usize,
-    },
-    Choose {
-        condition: usize,
-        yes: usize,
-        no: usize,
-    },
-    Call {
-        args: Vec<usize>,
-    },
-    Fold {
-        sequence: usize,
-        initial: usize,
-        #[serde(default)]
-        aligned: Vec<usize>,
-        #[serde(default)]
-        args: Vec<usize>,
-    },
+    "symbol" => Symbol { term: String },
+    "field" => Field { record: usize, name: String },
+    "at" => At { sequence: usize, index: usize },
+    "length" => Length { sequence: usize },
+    "add" => Add(Binary),
+    "subtract" => Subtract(Binary),
+    "multiply" => Multiply(Binary),
+    "divide" => Divide(Binary),
+    "equal" => Equal(Binary),
+    "greater" => Greater(Binary),
+    "and" => And(Binary),
+    "or" => Or(Binary),
+    "is_integer" => IsInteger { input: usize },
+    "not" => Not { input: usize },
+    "choose" => Choose { condition: usize, yes: usize, no: usize },
+    "call" => Call { args: Vec<usize> },
+    "fold" => Fold(FoldArgs),
 }
 use Op::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FoldArgs {
+    sequence: usize,
+    initial: usize,
+    #[serde(default)]
+    aligned: Vec<usize>,
+    #[serde(default)]
+    args: Vec<usize>,
+}
+
+impl FoldArgs {
+    fn columns(&self) -> impl Iterator<Item = &usize> {
+        std::iter::once(&self.sequence).chain(&self.aligned)
+    }
+}
 
 pub(crate) const MACHINE_OPERATIONS: [&str; 4] = ["initialize", "halt", "step", "output"];
 
@@ -123,7 +98,7 @@ pub(super) enum Register {
 use Register::{Known, Pending};
 
 impl Register {
-    fn truth(test: Option<bool>) -> Self {
+    pub(super) fn truth(test: Option<bool>) -> Self {
         test.map_or(Pending(None), |value| Known(Value::Truth { value }))
     }
 
@@ -131,6 +106,13 @@ impl Register {
         match self {
             Known(value) => value.kind(),
             Pending(kind) => *kind,
+        }
+    }
+
+    fn value(&self) -> Option<&Value> {
+        match self {
+            Known(value) => Some(value),
+            Pending(_) => None,
         }
     }
 
@@ -209,15 +191,13 @@ impl Signature {
         depth: usize,
     ) -> Result<Self> {
         check_record(
-            names.len() <= engine.grants.limits.arity
+            engine.meter.arity.permits(names.len())
                 && (!names.is_empty() || links.contains("result-type")),
         )?;
         let mut parameters = Vec::with_capacity(names.len());
         for name in names {
-            check_record(label(&name))?;
             let kind = links.named("parameter", &name)?;
-            engine.definition(kind, depth)?.data_type()?;
-            parameters.push((name, kind));
+            parameters.push(engine.slot(name, kind, depth)?);
         }
         let output = links.optional("result-type")?;
         if let Some(kind) = output {
@@ -244,48 +224,46 @@ impl Signature {
 }
 
 impl Body {
-    fn observations(&self) -> impl Iterator<Item = &Test> {
-        self.steps.iter().filter_map(|op| match op {
-            Observe(test) => Some(test.as_ref()),
-            _ => None,
-        })
-    }
-
-    pub(super) fn relation_roles(&self) -> impl Iterator<Item = &str> {
-        self.observations()
-            .flat_map(|test| match test {
-                Test::Related { from, to } => Some([from.as_str(), to.as_str()]),
-                _ => None,
-            })
-            .flatten()
+    pub(super) fn extend_relation_roles(self, roles: &mut BTreeSet<String>) {
+        for step in self.steps {
+            if let Observe(test) = step
+                && let Test::Related { from, to } = *test
+            {
+                roles.extend([from, to]);
+            }
+        }
     }
 
     /// Keep a single description of which instructions actually read records
     /// for binding, scoped notices, impact and review of signed arguments.
-    pub(super) fn take_roles(&mut self, arity: usize) -> Result<ObservationRoles> {
+    pub(super) fn take_roles(
+        &mut self,
+        arity: &super::policy::Ceiling,
+    ) -> Result<ObservationRoles> {
         let mut roles = ObservationRoles {
             recorded: std::mem::take(&mut self.recorded),
             unmeasured: std::mem::take(&mut self.unmeasured),
             ..ObservationRoles::default()
         };
-        check_record(roles.recorded.len() <= arity && roles.unmeasured.len() <= arity)?;
-        // Each class admits only the reads allowed by that declaration.
-        let mut reads = Test::validate(self.observations(), arity, &roles.recorded)?;
-        reads.extend(self.steps.iter().filter_map(|step| match step {
-            Read(input) => input.field_operand(),
-            _ => None,
-        }));
-        check_record(roles.recorded.iter().all(|role| reads.contains(role)))?;
+        check_record(arity.permits(roles.recorded.len().max(roles.unmeasured.len())))?;
+        // A distinctness guard needs an actual field read in the same rule.
+        let mut reads = BTreeSet::new();
+        let mut required = BTreeSet::new();
         for step in &self.steps {
-            match step {
-                Read(input) => reads.extend(input.occurrence()),
+            reads.extend(match step {
+                Read(input) => input.field_operand(&mut roles)?,
+                Observe(test) => test.field_operand(arity, &roles.recorded, &mut required)?,
                 Ranges(input) => {
                     roles.ranges.insert(input.role.clone());
-                    reads.insert(&input.role);
+                    roles.records.insert(input.role.clone());
+                    None
                 }
-                _ => {}
-            }
+                _ => None,
+            });
         }
+        check_record(
+            required.is_subset(&reads) && roles.recorded.iter().all(|r| reads.contains(r)),
+        )?;
         roles.records.extend(reads.into_iter().cloned());
         check_record(
             roles
@@ -303,18 +281,20 @@ impl Body {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Type> {
-        let limits = engine.grants.limits;
         check_record(
-            (1..=limits.program_steps).contains(&self.steps.len())
-                && self.requires.len() <= limits.program_steps
-                && self.parameters.len() <= limits.arity
+            !self.steps.is_empty()
+                && engine
+                    .meter
+                    .program_steps
+                    .permits(self.steps.len().max(self.requires.len()))
+                && engine.meter.arity.permits(self.parameters.len())
                 && method == links.contains("result-type"),
         )?;
         let mut predicate = if let Some(name) = self.predicate.take() {
             check_record(!method && label(&name) && self.parameters.is_empty())?;
             Some(Box::new(Predicate {
                 name,
-                observations: self.take_roles(limits.arity)?,
+                observations: self.take_roles(&engine.meter.arity)?,
                 ..Predicate::default()
             }))
         } else {
@@ -387,23 +367,22 @@ impl Body {
                     mark(&pair.right)?;
                 }
                 Call { args } => {
-                    check_record(args.len() <= limits.arity)?;
+                    check_record(engine.meter.arity.permits(args.len()))?;
                     args.iter().try_for_each(mark)?;
                 }
-                Fold {
-                    sequence,
-                    initial,
-                    aligned,
-                    args,
-                } => {
+                Fold(fold) => {
+                    let arity = &engine.meter.arity;
+                    let count = fold.args.len();
                     check_record(
-                        args.len() <= limits.arity
-                            && (aligned.is_empty()
-                                || 2 + aligned.len() + args.len() <= limits.arity),
+                        arity.permits(count)
+                            && (fold.aligned.is_empty()
+                                || arity.permits(2 + fold.aligned.len() + count)),
                     )?;
-                    args.iter().chain(aligned.iter()).try_for_each(&mut mark)?;
-                    mark(sequence)?;
-                    mark(initial)?;
+                    fold.args
+                        .iter()
+                        .chain(fold.columns())
+                        .try_for_each(&mut mark)?;
+                    mark(&fold.initial)?;
                 }
             }
             // The score is a separate output. It supplies no operand or premise.
@@ -437,9 +416,15 @@ impl Body {
             };
             // Only checks that depend on register values wait for execution.
             match &op {
-                Observe(test) if matches!(test.as_ref(), Test::Related { .. }) => {
-                    bind("relation")?.relation()?;
-                }
+                Observe(test) => match test.as_ref() {
+                    Test::Related { .. } => {
+                        bind("relation")?.relation()?;
+                    }
+                    Test::Difference { compare: None, .. } => {
+                        bind("result-kind")?.unit()?;
+                    }
+                    _ => {}
+                },
                 Constant { .. } => {
                     bind("unit")?.unit()?;
                 }
@@ -452,14 +437,14 @@ impl Body {
                     bind("result-kind")?.item()?;
                 }
                 Multiply(_) | Divide(_) => check_type(bind("result-kind")?.scalar()?.1.is_none())?,
-                Call { args } | Fold { args, .. } => {
+                Call { args } | Fold(FoldArgs { args, .. }) => {
                     // Inspect the import now. A call requires its own admission.
                     let id = links.named("function", &index.to_string())?;
                     let program = engine.import_function(id, depth)?;
                     let mut count = args.len();
-                    if let Fold { aligned, .. } = &op {
+                    if let Fold(fold) = &op {
                         check_type(program.signature.output.is_some())?;
-                        count += 2 + aligned.len();
+                        count += 2 + fold.aligned.len();
                     }
                     check_type(program.signature.parameters.len() == count)?;
                     reference = Some(id);
@@ -488,13 +473,13 @@ impl Engine<'_> {
 
     /// Bind each parameter once in signature order. Only an argument can
     /// supply the proposition itself, and only under its exact target ID.
-    pub(super) fn apply_bound(
+    pub(super) fn bind_arguments(
         &mut self,
         program: &Program,
         mut inputs: Named<'_>,
         mut claim: Option<(Id, Named<'_>)>,
         depth: usize,
-    ) -> Result<Value> {
+    ) -> Result<Vec<Value>> {
         let mut args = Vec::with_capacity(program.signature.parameters.len());
         for (name, kind) in &program.signature.parameters {
             if let Some((target, fields)) = &mut claim
@@ -518,7 +503,7 @@ impl Engine<'_> {
             }
         }
         check_record(inputs.is_empty() && claim.is_none_or(|(_, fields)| fields.is_empty()))?;
-        self.run_bound(program, &args, depth)
+        Ok(args)
     }
 
     /// Only after checking all parameter types, including pending data,
@@ -597,27 +582,19 @@ impl Engine<'_> {
                 // Nested calls take a different buffer. Sibling calls can share storage.
                 let mut registers = std::mem::take(&mut self.registers);
                 registers.reserve(steps.len());
-                for (op, reference) in steps {
+                for step in steps {
                     self.charge(depth)?;
-                    let value = self.execute(
-                        op,
-                        *reference,
-                        args,
-                        &registers,
-                        depth,
-                        evidence.as_deref_mut(),
-                    )?;
+                    let value =
+                        self.execute(step, args, &registers, depth, evidence.as_deref_mut())?;
                     registers.push(value);
                 }
                 // Check every type before returning an unmet prerequisite.
                 let mut pending = false;
                 let mut unmet = false;
                 for &i in requires {
-                    match registers[i].condition()? {
-                        Some(true) => {}
-                        Some(false) => unmet = true,
-                        None => pending = true,
-                    }
+                    let value = registers[i].condition()?;
+                    pending |= value.is_none();
+                    unmet |= value == Some(false);
                 }
                 ensure!(!unmet, Prerequisite);
                 if pending
@@ -642,14 +619,14 @@ impl Engine<'_> {
 
     fn execute(
         &mut self,
-        op: &Op,
-        reference: Option<Id>,
+        (op, reference): &(Op, Option<Id>),
         inputs: &[Value],
         registers: &[Register],
         depth: usize,
         evidence: Option<&mut Evidence<'_>>,
     ) -> Result<Register> {
         // Flow validation has already ruled out forward or absent operands.
+        let reference = *reference;
         let binding = || reference.context(Invalid);
         let pair = |b: &Binary| (&registers[b.left], &registers[b.right]);
         let value = match op {
@@ -658,11 +635,9 @@ impl Engine<'_> {
                 let args = spec
                     .args
                     .iter()
-                    .map(|&i| match &registers[i] {
-                        Known(value) => Ok(value.clone()),
-                        Pending(_) => Err(Prerequisite),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|&i| registers[i].value().cloned())
+                    .collect::<Option<_>>()
+                    .context(Prerequisite)?;
                 evidence
                     .context(Invalid)?
                     .ranges(self, spec, binding()?, args)?
@@ -688,11 +663,7 @@ impl Engine<'_> {
                     _ => None,
                 }));
             }
-            Observe(test) => {
-                return Ok(Register::truth(
-                    evidence.context(Invalid)?.inspect(test, reference, self)?,
-                ));
-            }
+            Observe(test) => return evidence.context(Invalid)?.inspect(test, reference, self),
             Open { condition, yes, no } => {
                 let code = match registers[*condition].condition()? {
                     Some(true) => Some(yes),
@@ -711,24 +682,22 @@ impl Engine<'_> {
             Input { position, .. } => inputs[*position].clone(),
             Constant { value } => self.normalize(binding()?, *value, depth + 1)?,
             Symbol { term } => self.symbol(binding()?, term)?,
-            Field { record, name } => {
-                let record = &registers[*record];
-                let Type::Structure(fields) = self.register_type(record)? else {
-                    bail!(Incompatible)
+            Field { record, .. }
+            | At {
+                sequence: record, ..
+            } => {
+                let group = &registers[*record];
+                let (index, kind) = match (op, self.register_type(group)?) {
+                    (Field { name, .. }, Type::Structure(structure)) => {
+                        structure.field(name).context(Invalid)?
+                    }
+                    (At { index, .. }, ty) => (*index, ty.item()?),
+                    _ => bail!(Incompatible),
                 };
-                let &(index, kind) = fields.get(name).context(Invalid)?;
-                let Known(value) = record else {
+                let Known(value) = group else {
                     return Ok(Pending(Some(kind)));
                 };
                 self.group(value)?.get(index).context(Invalid)?.clone()
-            }
-            At { sequence, index } => {
-                let sequence = &registers[*sequence];
-                let kind = self.register_type(sequence)?.item()?;
-                let Known(value) = sequence else {
-                    return Ok(Pending(Some(kind)));
-                };
-                self.group(value)?.get(*index).context(Invalid)?.clone()
             }
             Length { sequence } => {
                 let quantity = binding()?;
@@ -797,28 +766,21 @@ impl Engine<'_> {
                     None => Pending(a.kind()),
                 });
             }
-            Call { args } | Fold { args, .. } => {
+            Call { args } | Fold(FoldArgs { args, .. }) => {
                 let function = binding()?;
-                let extras = args.iter().map(|&i| &registers[i]);
                 let mut columns = Vec::new();
                 let mut prefix = Vec::new();
-                let mut pending = extras.clone().any(|arg| matches!(arg, Pending(_)));
-                let initial = if let Fold {
-                    sequence,
-                    initial,
-                    aligned,
-                    ..
-                } = op
-                {
-                    let state = &registers[*initial];
-                    pending |= matches!(state, Pending(_));
+                let mut params = Vec::with_capacity(args.len());
+                let initial = if let Fold(fold) = op {
+                    let state = &registers[fold.initial];
                     prefix.push(state.kind());
-                    for &index in std::iter::once(sequence).chain(aligned) {
+                    params.extend(state.value().cloned());
+                    for &index in fold.columns() {
                         let group = &registers[index];
                         prefix.push(Some(self.register_type(group)?.item()?));
-                        match group {
-                            Known(value) => columns.push(self.group(value)?.clone()),
-                            Pending(_) => pending = true,
+                        if let Known(value) = group {
+                            columns.push(self.group(value)?.clone());
+                            params.push(Value::Unknown);
                         }
                     }
                     check_type(columns.iter().all(|c| c.len() == columns[0].len()))?;
@@ -826,53 +788,42 @@ impl Engine<'_> {
                 } else {
                     None
                 };
-                if pending || columns.first().is_some_and(|c| c.is_empty()) {
+                let extras = args.iter().map(|&i| &registers[i]);
+                params.extend(extras.clone().filter_map(Register::value).cloned());
+                // Every operand has a type. Only known operands supply a slot.
+                let pending = params.len() != prefix.len() + args.len();
+                let rows = columns.first().map_or(1, |c| c.len());
+                if pending || rows == 0 {
                     // Neither case executes the body. An empty fold needs only the
                     // already bound signature. A pending call requests it as usual.
-                    let definition = if pending {
-                        self.inspect_import(function, depth + 1)?
+                    let p = if pending {
+                        self.import_function(function, depth + 1)?
                     } else {
-                        self.types[&function].clone()
+                        self.types[&function].clone().function()?
                     };
-                    let p = definition.function()?;
                     p.signature
                         .check_inputs(prefix.into_iter().chain(extras.map(Register::kind)))?;
-                    if let Some(state) = initial {
-                        check_type(p.signature.output == state.kind())?;
-                        if !pending {
-                            return Ok(state.clone());
-                        }
+                    check_type(initial.is_none_or(|s| p.signature.output == s.kind()))?;
+                    if pending {
+                        return Ok(Pending(p.signature.output));
                     }
-                    return Ok(Pending(p.signature.output));
-                }
-                let mut params = vec![Value::Unknown; prefix.len()];
-                for arg in extras {
-                    let Known(value) = arg else {
-                        bail!(Incompatible)
-                    };
-                    params.push(value.clone());
                 }
                 // A direct call and each fold step propagate an unknown with
                 // the declared output type, including a non-Boolean state.
-                let mut invoke = |params: &[Value]| -> Result<Register> {
-                    let program = self.function(function, depth + 1)?;
-                    Ok(match self.run(&program, params, depth + 1, None)? {
-                        Value::Unknown => Pending(program.signature.output),
-                        value => Known(value),
-                    })
-                };
-                let Some(Known(state)) = initial else {
-                    return invoke(&params);
-                };
-                params[0] = state.clone();
-                for index in 0..columns[0].len() {
-                    for (arg, column) in params[1..].iter_mut().zip(&columns) {
-                        *arg = column[index].clone();
+                for row in 0..rows {
+                    for (arg, column) in params.iter_mut().skip(1).zip(&columns) {
+                        *arg = column[row].clone();
                     }
-                    let next = invoke(&params)?;
-                    check_type(next.kind() == state.kind())?;
-                    let Known(value) = next else { return Ok(next) };
-                    params[0] = value;
+                    let program = self.function(function, depth + 1)?;
+                    let next = self.run(&program, &params, depth + 1, None)?;
+                    check_type(initial.is_none_or(|s| program.signature.output == s.kind()))?;
+                    if next == Value::Unknown {
+                        return Ok(Pending(program.signature.output));
+                    }
+                    if initial.is_none() {
+                        return Ok(Known(next));
+                    }
+                    params[0] = next;
                 }
                 params.swap_remove(0)
             }

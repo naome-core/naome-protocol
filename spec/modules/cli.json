@@ -2077,6 +2077,14 @@
             "type": "array",
             "uniqueItems": true
           },
+          "checkers": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
           "interpretations": {
             "default": [],
             "items": {

@@ -25,7 +25,6 @@ mod replay;
 mod reviewed_warrant;
 
 mod science;
-use crate::science::IntervalTest;
 use argument_evidence::CaseWarrant;
 pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 pub(crate) use argument_evidence::{Method, Warrants, check_operand};
@@ -45,23 +44,22 @@ pub use question::{
 pub use replay::{
     AssessmentScope, InvalidReceipt, Reassessment, ReassessmentLimits, ReceiptReplay,
 };
-pub(crate) use replay::{native_assessment_query, rebuild_receipt};
+pub(crate) use replay::{RebuiltReceipt, native_assessment_query, rebuild_receipt};
 pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
+use std::{
+    cell::{LazyCell, OnceCell},
+    rc::Rc,
+};
 
 pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
 
+use crate::prelude::*;
 use crate::{
-    profile::{
-        Document, Kind, Link, PublicKey, RoleKeys, link, qualified_link, unique_json::UniqueSet,
-    },
-    store::{Archive, InventoryReader, ReadBudget, Snapshot},
-    wire::Id,
+    profile::{PublicKey, RoleKeys, link, qualified_link, unique_json::UniqueSet},
+    science::{BoundRule, Grants, IntervalTest, Judgment, Problem},
+    store::{Archive, Closure, InventoryReader, ReadBudget, Snapshot},
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
 
 const WITHDRAWAL_APPLICABILITY: &str = "withdrawal applicability";
 
@@ -129,7 +127,7 @@ pub(crate) fn validate_query(query: &Query) -> Result<()> {
     }
     Ok(())
 }
-crate::profile::unique_json::json_object! {
+json_object! {
     #[derive(PartialEq, Debug)]
     pub struct Check {
         pub test: String,
@@ -138,7 +136,7 @@ crate::profile::unique_json::json_object! {
         pub inputs: Vec<Id>,
     }
 }
-crate::profile::unique_json::json_object! {
+json_object! {
     #[derive(PartialEq, Debug, Default)]
     pub struct Receipt {
         pub checks: Vec<Check>,
@@ -147,30 +145,30 @@ crate::profile::unique_json::json_object! {
         pub result: Option<Standing>,
         /// The primary result for an explicitly selected judgment method.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub judgment: Option<crate::science::Judgment>,
+        pub judgment: Option<Judgment>,
         /// Recipient-selected interpretation of the checked arguments, when requested and available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub synthesis: Option<crate::science::Synthesis>,
         /// Named, non-voting interpretations. An open method never inherits a sibling's result.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
-        pub interpretations: BTreeMap<String, crate::science::Judgment>,
+        #[serde(deserialize_with = "unique_json::named")]
+        pub interpretations: BTreeMap<String, Judgment>,
         /// Gaps found only while checking secondary methods alongside a primary judgment.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-        pub synthesis_frontier: BTreeMap<Id, BTreeSet<Id>>,
+        #[serde(deserialize_with = "unique_json::sets")]
+        pub synthesis_frontier: BTreeMap<Id, IdSet>,
         pub horizon_complete: bool,
         pub branches: Vec<ReceiptBranch>,
         pub argument_evidence: Vec<ArgumentEvidence>,
         pub open_tasks: OpenTasks,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub dependencies: BTreeSet<Id>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub visible_notices: BTreeSet<Id>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub applicable_notices: BTreeSet<Id>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub frontier: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub dependencies: IdSet,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub visible_notices: IdSet,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub applicable_notices: IdSet,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub frontier: IdSet,
         /// First inclusive record in the unexamined suffix at the receipt's pinned horizon.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unscanned_records_from: Option<Id>,
@@ -179,24 +177,22 @@ crate::profile::unique_json::json_object! {
         pub notice_search: Option<NoticeSearch>,
     }
 }
-crate::profile::unique_json::json_object! {
+json_object! {
     #[derive(PartialEq, Debug, Default)]
     pub struct NoticeSearch {
         pub complete: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(deserialize_with = "classifications")]
         pub classified_records: Option<BTreeMap<Id, Id>>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub unresolved_records: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub unresolved_records: IdSet,
     }
 }
 fn classifications<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<Option<BTreeMap<Id, Id>>, D::Error> {
     #[derive(Deserialize)]
-    struct Records(
-        #[serde(deserialize_with = "crate::profile::unique_json::named")] BTreeMap<Id, Id>,
-    );
+    struct Records(#[serde(deserialize_with = "unique_json::named")] BTreeMap<Id, Id>);
     Ok(Option::<Records>::deserialize(input)?.map(|v| v.0))
 }
 
@@ -218,6 +214,10 @@ impl Receipt {
             inputs: ids.into(),
         });
     }
+    pub(crate) fn pass(&mut self, name: &str, basis: &str, ids: &[Id]) {
+        self.check(name, Status::Pass, basis, ids);
+    }
+
     pub(crate) fn unknown(&mut self, name: &str, reason: &str, ids: &[Id]) {
         self.check(name, Status::Unknown, reason, ids);
         self.open(
@@ -228,13 +228,13 @@ impl Receipt {
 }
 pub type Evaluation<'a> = EvaluationContext<'a, 'a>;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     struct SignedTestRule {
         predicate: String,
         polarity: String,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         required: BTreeSet<String>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         scientific: BTreeSet<String>,
         exemptions: BTreeMap<String, String>,
         role: String,
@@ -242,9 +242,9 @@ crate::profile::unique_json::json_object! {
 }
 
 pub struct EvaluationContext<'a, 'db> {
-    keys: std::cell::OnceCell<Result<RoleKeys>>,
-    grants: std::cell::OnceCell<Result<std::rc::Rc<crate::science::Grants>>>,
-    rules: std::cell::OnceCell<Result<BTreeMap<String, SignedTestRule>>>,
+    keys: OnceCell<Result<RoleKeys>>,
+    grants: OnceCell<Result<Rc<Grants>>>,
+    rules: OnceCell<Result<BTreeMap<String, SignedTestRule>>>,
     evidence: EvidenceView<'a, 'db>,
     policy: Document,
     query: &'a Query,
@@ -254,11 +254,13 @@ pub struct EvaluationContext<'a, 'db> {
     input_corrections: Vec<AdmittedCorrection<'a>>,
 }
 impl<'db> EvaluationContext<'_, 'db> {
+    fn documents(&self) -> &Documents {
+        &self.evidence.inventory.documents
+    }
+
     fn doc(&self, id: Id, kind: Kind) -> Result<&Document> {
         let d = self
-            .evidence
-            .inventory
-            .documents
+            .documents()
             .get(&id)
             .context("missing, opaque or restricted record")?;
         ensure!(d.kind == kind, "wrong input kind");
@@ -272,25 +274,22 @@ impl<'db> EvaluationContext<'_, 'db> {
     // Keep typed scientific failures for the receipt's open task and coverage.
     fn policy_part<'a, T>(
         &'a self,
-        part: &'a std::cell::OnceCell<Result<T>>,
+        part: &'a OnceCell<Result<T>>,
         read: impl FnOnce(&Document) -> Result<T>,
     ) -> Result<&'a T> {
         part.get_or_init(|| read(&self.policy))
             .as_ref()
-            .map_err(
-                |error| match error.downcast_ref::<crate::science::Problem>() {
-                    Some(problem) => (*problem).into(),
-                    None => anyhow::anyhow!("{error}"),
-                },
-            )
+            .map_err(|error| match error.downcast_ref::<Problem>() {
+                Some(problem) => (*problem).into(),
+                None => anyhow::anyhow!("{error}"),
+            })
     }
 
     fn role_keys(&self) -> Result<&RoleKeys> {
         self.policy_part(&self.keys, Document::role_keys)
     }
-    fn science_grants(&self) -> Result<std::rc::Rc<crate::science::Grants>> {
-        self.policy_part(&self.grants, crate::science::Grants::read)
-            .cloned()
+    fn science_grants(&self) -> Result<Rc<Grants>> {
+        self.policy_part(&self.grants, Grants::read).cloned()
     }
     fn trusted(&self, role: &str) -> Result<&BTreeSet<PublicKey>> {
         self.role_keys()?
@@ -301,7 +300,8 @@ impl<'db> EvaluationContext<'_, 'db> {
     fn signed(&self, id: Id, scope: &str, role: &str) -> Result<Id> {
         let trusted = self.trusted(role)?;
         self.evidence
-            .signature(id, scope, role, trusted)
+            .signatures(id, scope, role, trusted)
+            .next()
             .with_context(|| format!("no admissible {role} signature"))
     }
     fn warrant_signature(
@@ -354,16 +354,15 @@ impl<'db> EvaluationContext<'_, 'db> {
     fn challenged<'m, M: IntoIterator<Item = MeasurementUse<'m>>>(
         &self,
         scope: &str,
-        premises: &BTreeSet<Id>,
+        premises: &IdSet,
         measurement: impl Fn(Id) -> M,
         trace: &mut Trace,
     ) -> Result<bool> {
         let mut open = false;
-        let roots = std::cell::LazyCell::new(|| self.imported_roots(premises));
+        let roots = LazyCell::new(|| self.imported_roots(premises));
         let mut imports = BTreeMap::new();
         let mut remaining = self.query.budget;
-        for (id, mut targets) in self.evidence.inventory.matching_notices(premises) {
-            let notice = &self.evidence.inventory.documents[&id];
+        for (id, notice, mut targets) in self.evidence.inventory.matching_notices(premises) {
             if DependencyCorrection::is_correction(notice) {
                 continue;
             }
@@ -385,7 +384,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                     continue;
                 }
             }
-            open |= self.check_notice(id, &targets, scope, &measurement, trace)?;
+            open |= self.check_notice(id, notice, &targets, scope, &measurement, trace)?;
         }
         Ok(open)
     }
@@ -393,12 +392,12 @@ impl<'db> EvaluationContext<'_, 'db> {
     fn check_notice<'m, M: IntoIterator<Item = MeasurementUse<'m>>>(
         &self,
         id: Id,
+        n: &Document,
         targets: &[Id],
         use_scope: &str,
         measurement: impl Fn(Id) -> M,
         trace: &mut Trace,
     ) -> Result<bool> {
-        let n = &self.evidence.inventory.documents[&id];
         let notice = Notice(n);
         let scope = n.scope.as_str();
         let uses = |target| {
@@ -452,7 +451,7 @@ impl<'db> EvaluationContext<'_, 'db> {
             }
         }
         if uncertain && !matches!(applicability, WithdrawalApplicability::Applies) {
-            anyhow::bail!("required notice applicability unknown");
+            bail!("required notice applicability unknown");
         }
         let out = &mut trace.receipt;
         let Some(signature) = selected else {
@@ -488,11 +487,8 @@ impl<'db> EvaluationContext<'_, 'db> {
             }
         }
         out.applicable_notices.insert(id);
-        out.check("scoped notice", Status::Pass, reason, &[id, signature]);
-        ensure!(
-            matches!(action, "withdraw" | "challenge" | "replace"),
-            "unrecognised notice action"
-        );
+        out.pass("scoped notice", reason, &[id, signature]);
+        ensure!(notice.action().is_some(), "unrecognised notice action");
         out.open_named(
             &format!("notice-{action}"),
             &[id],
@@ -512,26 +508,20 @@ impl<'db> EvaluationContext<'_, 'db> {
         let sources: Vec<&str> = self.policy.field("required_sources")?;
         ensure!(!sources.is_empty(), "no current authority named");
         let scope = crate::profile::FRESHNESS_SCOPE;
-        let required: BTreeSet<_> = self
-            .query
-            .required_notices
-            .iter()
-            .copied()
-            .filter(|id| {
-                inventory.notices.contains(id)
-                    && !trace.receipt.applicable_notices.contains(id)
-                    && inventory.documents[id].scope == scope
-                    && matches!(
-                        Notice(&inventory.documents[id]).action(),
-                        Some("withdraw" | "replace" | "challenge")
-                    )
-            })
-            .collect();
-        let targets: BTreeSet<_> = required
-            .iter()
-            .flat_map(|id| inventory.documents[id].roles("target"))
-            .collect();
-        let mut eligible = BTreeMap::<Id, BTreeSet<Id>>::new();
+        let docs = &inventory.documents;
+        let mut required = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        for &id in &self.query.required_notices {
+            if inventory.notices.contains(&id)
+                && !trace.receipt.applicable_notices.contains(&id)
+                && docs[&id].scope == scope
+                && Notice(&docs[&id]).action().is_some()
+            {
+                required.insert(id);
+                targets.extend(docs[&id].roles("target"));
+            }
+        }
+        let mut eligible = BTreeMap::<Id, IdSet>::new();
         // Keep the prescribed authority order and the inventory's record order
         // without scanning unrelated documents again for each authority.
         let mut candidates: BTreeMap<_, Vec<_>> =
@@ -548,6 +538,7 @@ impl<'db> EvaluationContext<'_, 'db> {
             }
         }
         let mut all_fresh = true;
+        let usage = MeasurementUse::default();
         for source in sources {
             let mut fresh = false;
             let mut rejected = Trace::default();
@@ -565,37 +556,28 @@ impl<'db> EvaluationContext<'_, 'db> {
                 if cut.source != source || !evidence.horizon.covers(&cut)? {
                     continue;
                 }
-                let Ok(keys) = self.trusted("horizon") else {
-                    continue;
-                };
-                let mut signatures = evidence.signatures(id, scope, "horizon", keys).peekable();
+                // A required notice may address an admitted signer other than
+                // the one whose warrant establishes freshness.
+                let mut signatures = evidence
+                    .signatures(id, scope, "horizon", self.trusted("horizon").ok())
+                    .inspect(|&sig| {
+                        if signed_target && targets.contains(&sig) {
+                            eligible.entry(sig).or_default().extend([id, h, sig]);
+                        }
+                    })
+                    .peekable();
                 let Some(&admitted) = signatures.peek() else {
                     continue;
                 };
-                for target in [id, h].into_iter().filter(|id| targets.contains(id)) {
-                    eligible
-                        .entry(target)
-                        .or_default()
-                        .extend([id, h, admitted]);
-                }
-                // An explicit notice can target any valid signer, including a
-                // different one from the witness ultimately used for freshness.
-                let mut signatures = signatures.inspect(|&sig| {
-                    if signed_target && targets.contains(&sig) {
-                        eligible.entry(sig).or_default().extend([id, h, sig]);
-                    }
-                });
                 if !fresh {
-                    let usage = MeasurementUse::default();
                     if matches!(
                         self.challenged(scope, &[id, h].into(), |_| [usage], &mut rejected),
                         Ok(false)
                     ) && let Ok(Some(sig)) =
                         self.intact_witness(&mut signatures, scope, usage, &mut rejected)
                     {
-                        trace.receipt.check(
+                        trace.receipt.pass(
                             "notice freshness",
-                            Status::Pass,
                             "signed, available authority inventory within permitted age",
                             &[id, h, sig],
                         );
@@ -613,6 +595,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                 }
                 if signed_target {
                     signatures.for_each(drop);
+                }
+                for target in [id, h].into_iter().filter(|id| targets.contains(id)) {
+                    eligible
+                        .entry(target)
+                        .or_default()
+                        .extend([id, h, admitted]);
                 }
             }
             if fresh {
@@ -637,24 +625,16 @@ impl<'db> EvaluationContext<'_, 'db> {
         // A replacement may establish freshness before or after a retired
         // witness in record order. Resolve explicit notices independently.
         for id in required {
-            if trace.receipt.applicable_notices.contains(&id) {
-                continue;
-            }
-            let targets: Vec<_> = inventory.documents[&id]
+            let targets: Vec<_> = docs[&id]
                 .roles("target")
-                .filter(|id| eligible.contains_key(id))
+                .filter(|target| eligible.contains_key(target))
                 .collect();
-            if targets.is_empty() {
+            if targets.is_empty() || trace.receipt.applicable_notices.contains(&id) {
                 continue;
             }
             let mut trial = Trace::default();
-            let checked = self.check_notice(
-                id,
-                &targets,
-                scope,
-                |_| [MeasurementUse::default()],
-                &mut trial,
-            );
+            let checked =
+                self.check_notice(id, &docs[&id], &targets, scope, |_| [usage], &mut trial);
             trace.include_notices(trial);
             checked?;
             if trace.receipt.applicable_notices.contains(&id) {
@@ -664,9 +644,8 @@ impl<'db> EvaluationContext<'_, 'db> {
                     .copied()
                     .chain([id])
                     .collect();
-                trace.receipt.check(
+                trace.receipt.pass(
                     "required freshness notice applicability",
-                    Status::Pass,
                     "notice addresses an otherwise eligible authority inventory",
                     &inputs.into_iter().collect::<Vec<_>>(),
                 );
@@ -757,19 +736,17 @@ impl<'db> EvaluationContext<'_, 'db> {
         let doc = argument.as_ref().ok().copied();
         let inventory = self.evidence.inventory;
         let binding = doc
-            .filter(|a| a.argument_method() == Some(Method::DefinedRule))
+            .filter(|a| a.uses_program())
             .map(|a| self.bind_rule(a, id, self.query.budget));
         let bound = binding.as_ref().and_then(|b| b.as_ref().ok());
         let (walk, recorded_premises) = self.premise_walk(id, doc, bound, None)?;
-        let evidence = &walk;
-        out.dependencies.extend(&evidence.visited);
+        out.dependencies.extend(&walk.visited);
         let mut proof = ArgumentEvidence::new(id, doc, self.source_required, out);
         proof.result = (!self.claim.score_only()).then_some(Standing::Unresolved);
-        let premises = recorded_premises.as_ref().unwrap_or(evidence);
+        let premises = recorded_premises.as_ref().unwrap_or(&walk);
         if recorded_premises.is_some() && premises.frontier.is_empty() {
-            let inactive = evidence.visited.difference(&premises.visited);
-            for (id, targets) in inventory.matching_notices(inactive) {
-                let notice = &inventory.documents[&id];
+            let inactive = walk.visited.difference(&premises.visited);
+            for (id, notice, targets) in inventory.matching_notices(inactive) {
                 if notice.scope == self.claim.scope
                     && notice.text_field("reason").is_some_and(|s| !s.is_empty())
                     && inventory
@@ -794,22 +771,13 @@ impl<'db> EvaluationContext<'_, 'db> {
             proof.finish(out, earlier_tasks);
             return Ok(());
         }
-        let result = argument
-            .and_then(|a| {
-                self.warrant(
-                    a,
-                    evidence,
-                    &premises.visited,
-                    &mut proof,
-                    assessment,
-                    binding,
-                )
-            })
-            .and_then(|warrant| {
-                proof.require_source()?;
-                assessment.checked_arguments.insert(id);
-                Ok(warrant)
-            });
+        let result = argument.and_then(|a| {
+            let warrant =
+                self.warrant(a, &walk, &premises.visited, &mut proof, assessment, binding)?;
+            proof.require_source()?;
+            assessment.checked_arguments.insert(id);
+            Ok(warrant)
+        });
         let out = &mut assessment.trace.receipt;
         match result {
             Ok(warrant) if proof.result.is_some() => {
@@ -834,18 +802,14 @@ impl<'db> EvaluationContext<'_, 'db> {
         &self,
         id: Id,
         a: &Document,
-        evidence: &crate::store::Closure,
+        evidence: &Closure,
         assessment: &mut Assessment,
-    ) -> Result<(
-        BTreeSet<Id>,
-        Option<dependency_correction::ForwardedCorrections>,
-    )> {
+    ) -> Result<(IdSet, Option<dependency_correction::ForwardedCorrections>)> {
         let trace = &mut assessment.trace;
         let mut pending_cases = BTreeSet::new();
-        let forwarded = std::cell::OnceCell::new();
-        let alternatives = std::cell::LazyCell::new(|| {
-            ReviewDependencies::from_argument(id, a, &self.evidence.inventory.documents)
-        });
+        let forwarded = OnceCell::new();
+        let alternatives =
+            LazyCell::new(|| ReviewDependencies::from_argument(id, a, self.documents()));
         let mut pending = false;
         for entry in &self.input_corrections {
             let impact = entry.correction.exposure(&self.evidence, &[id], evidence)?;
@@ -863,9 +827,8 @@ impl<'db> EvaluationContext<'_, 'db> {
                 && previous.covers(entry, &self.evidence, id, evidence)?
             {
                 trace.receipt.applicable_notices.insert(entry.id);
-                trace.receipt.check(
+                trace.receipt.pass(
                     "input correction applicability",
-                    Status::Pass,
                     "signed assessment already evaluated this correction under the selected policy",
                     &[entry.id, entry.signature, id, previous.receipt],
                 );
@@ -883,26 +846,26 @@ impl<'db> EvaluationContext<'_, 'db> {
     fn warrant(
         &self,
         a: &Document,
-        evidence: &crate::store::Closure,
-        premises: &BTreeSet<Id>,
+        evidence: &Closure,
+        premises: &IdSet,
         proof: &mut ArgumentEvidence,
         assessment: &mut Assessment,
-        binding: Option<Result<crate::science::BoundRule<'_>>>,
+        binding: Option<Result<BoundRule<'_>>>,
     ) -> Result<CaseWarrant> {
         ensure!(self.targets_claim(a)?, "argument targets a different claim");
         let id = proof.argument;
         let (pending_cases, forwarded) = self.check_corrections(id, a, evidence, assessment)?;
         let trace = &mut assessment.trace;
-        let docs = &self.evidence.inventory.documents;
+        let docs = self.documents();
         let lookup = |id| docs.get(&id);
         let inputs = binding
             .as_ref()
             .and_then(|b| b.as_ref().ok())
-            .and_then(crate::science::BoundRule::observations)
+            .and_then(BoundRule::observations)
             .map(|roles| roles.inputs(a))
             .unwrap_or_else(|| MeasurementUse::coordinate_inputs(a, lookup));
         let measurement = MeasurementUse::for_inputs(a, inputs, lookup).unwrap_or_default();
-        let reports = std::cell::LazyCell::new(|| {
+        let reports = LazyCell::new(|| {
             MeasurementUse::reports(a, |id| docs.get(&id).filter(|_| premises.contains(&id)))
         });
         ensure!(
@@ -974,23 +937,14 @@ impl<'db> EvaluationContext<'_, 'db> {
             }
             Method::Delegated => {
                 let (original, r) = self.delegated_assessment(a)?;
-                let sig = self.warrant_signature(
-                    original,
-                    &c.scope,
-                    "assessor",
-                    MeasurementUse::for_argument(a, |id| {
-                        self.evidence.inventory.documents.get(&id)
-                    })
-                    .unwrap_or_default(),
-                    trace,
-                )?;
+                let sig =
+                    self.warrant_signature(original, &c.scope, "assessor", measurement, trace)?;
                 let transcript = match forwarded {
                     Some(prior) if prior.receipt == original => Some(prior.transcript),
                     _ => replay::delegated_transcript(r)?,
                 };
-                trace.receipt.check(
+                trace.receipt.pass(
                     "delegated result",
-                    Status::Pass,
                     "accepted signed assessment under local role policy",
                     &[id, original, sig],
                 );
@@ -1037,17 +991,21 @@ impl<'db> EvaluationContext<'_, 'db> {
                 cases.forward(original, proof, out)?;
                 Ok(warrant)
             }
-            Method::Unregistered => anyhow::bail!("unknown predicate or scientific evaluator"),
-            Method::DefinedRule => self
+            Method::DefinedRule | Method::Custom => self
                 .defined_rule(
                     a,
-                    binding.context(crate::science::Problem::Invalid)?,
+                    binding.context(Problem::Invalid)?,
                     proof,
                     trace,
                     &mut assessment.read_budget,
                     None,
                 )
-                .map(|(warrant, _)| warrant),
+                .map(|(warrant, requirements)| {
+                    if let Some(usage) = &mut assessment.requirements {
+                        usage.insert(id, requirements);
+                    }
+                    warrant
+                }),
         }
     }
 }
@@ -1074,25 +1032,25 @@ pub fn assess_with_coverage(
 pub struct AssessmentCoverage {
     /// Unscanned records, unfinished dependencies or arguments over their step limit.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub step_budget: BTreeSet<Id>,
+    pub step_budget: IdSet,
     /// Evidence dependencies or programs beyond their nesting limit.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub depth_limit: BTreeSet<Id>,
+    pub depth_limit: IdSet,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub byte_budget: BTreeSet<Id>,
+    pub byte_budget: IdSet,
     /// Absent, restricted or opaque records still needed for notice discovery.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub unavailable_record: BTreeSet<Id>,
+    pub unavailable_record: IdSet,
     /// Query inputs or evidence dependencies unavailable at the requested horizon.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub unavailable_input: BTreeSet<Id>,
+    pub unavailable_input: IdSet,
     /// Required, directly targeted or linked notices with undetermined applicability.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub unresolved_notice: BTreeSet<Id>,
+    pub unresolved_notice: IdSet,
 }
 
 impl Trace {
-    fn record_gaps(&mut self, walk: &crate::store::Closure) -> Option<Id> {
+    fn record_gaps(&mut self, walk: &Closure) -> Option<Id> {
         let first = *walk.frontier.keys().next()?;
         self.receipt.frontier.extend(walk.frontier.keys());
         self.coverage.include_premises(walk);
@@ -1111,7 +1069,7 @@ impl AssessmentCoverage {
         })
     }
 
-    fn include_premises(&mut self, walk: &crate::store::Closure) {
+    fn include_premises(&mut self, walk: &Closure) {
         use crate::store::DependencyGap;
         for (&id, reasons) in &walk.frontier {
             for reason in reasons {
@@ -1140,7 +1098,8 @@ pub struct AssessmentReport {
 struct Assessment {
     trace: Trace,
     read_budget: ReadBudget,
-    checked_arguments: BTreeSet<Id>,
+    checked_arguments: IdSet,
+    requirements: Option<BTreeMap<Id, crate::science::Requirements>>,
     fresh_authorities: BTreeSet<String>,
     exclusions: BTreeMap<Id, usize>,
 }
@@ -1164,6 +1123,7 @@ fn assess_in(
         trace: Trace::default(),
         read_budget: ReadBudget::new(q.byte_limit),
         checked_arguments: BTreeSet::new(),
+        requirements: None,
         fresh_authorities: BTreeSet::new(),
         exclusions: BTreeMap::new(),
     };
@@ -1181,14 +1141,14 @@ fn assess_in(
         let primary = policy.roles(crate::science::JUDGMENT_ROLE).next();
         if let Some(derivation) = primary {
             out.result = None;
-            out.judgment = Some(crate::science::Judgment::Open { derivation });
+            out.judgment = Some(Judgment::Open { derivation });
         }
-        let mut selections = policy.interpretations()?;
+        let selections = policy.interpretations()?;
         let multiple = selections.len() > 1;
         for (slot, &derivation) in &selections {
             if let crate::science::Interpretation::Named(name) = slot {
                 out.interpretations
-                    .insert(name.clone(), crate::science::Judgment::Open { derivation });
+                    .insert(name.clone(), Judgment::Open { derivation });
             }
         }
         // Even a missing target leaves an admitted primary judgment open.
@@ -1203,8 +1163,9 @@ fn assess_in(
             !score || primary.is_none(),
             "score-only request cannot issue a judgment"
         );
-        let source_required = if policy.fields.contains_key("source_required_for") {
-            let UniqueSet(predicates): UniqueSet<String> = policy.field("source_required_for")?;
+        let source_required = if let Some(UniqueSet(predicates)) =
+            policy.optional_field::<UniqueSet<String>>("source_required_for")?
+        {
             ensure!(
                 predicates.iter().all(|p| !p.trim().is_empty()),
                 "empty source policy predicate"
@@ -1249,9 +1210,8 @@ fn assess_in(
             input_corrections,
         };
         for entry in &view.input_corrections {
-            assessment.trace.receipt.check(
+            assessment.trace.receipt.pass(
                 "input correction authority",
-                Status::Pass,
                 "verified signature for the exact source version and correction scope",
                 &[entry.id, entry.signature],
             );
@@ -1268,12 +1228,27 @@ fn assess_in(
                 );
             }
         }
+        // Only a signed interpretation needs the local usage of earlier
+        // computations. Ordinary assessments can drop it after each argument.
+        if selections.values().any(|id| {
+            view.documents()
+                .get(id)
+                .is_some_and(|d| d.has_role("receipt"))
+        }) {
+            assessment.requirements = Some(BTreeMap::new());
+        }
         for &arg in q.arguments.iter() {
             view.assess_argument(arg, &mut assessment)?;
         }
         // Check the primary first, before optional premises add their own gaps.
         // All selections participate in required notice coverage.
-        selections.retain(|slot, id| view.check_interpretation(slot, *id, &mut assessment));
+        let selections: Vec<_> = selections
+            .into_iter()
+            .filter_map(|(slot, id)| {
+                view.check_interpretation(&slot, id, &mut assessment)
+                    .map(|chain| (slot, id, chain))
+            })
+            .collect();
         let trace = &mut assessment.trace;
         // A report or interpretation may depend on the source outside every argument.
         let correction_exclusions = &mut assessment.exclusions;
@@ -1297,12 +1272,12 @@ fn assess_in(
             None => true,
         };
         let mut requirements_met = true;
-        for &notice in &q.required_notices {
-            let applies = trace.receipt.applicable_notices.contains(&notice);
+        for &id in &q.required_notices {
+            let applies = trace.receipt.applicable_notices.contains(&id);
             let excluded = trace.receipt.frontier.is_empty()
-                && (trace.excludes_notice(notice) || correction_exclusions.contains_key(&notice));
+                && (trace.excludes_notice(id) || correction_exclusions.contains_key(&id));
             if !(applies || excluded) {
-                trace.coverage.unresolved_notice.insert(notice);
+                trace.coverage.unresolved_notice.insert(id);
                 requirements_met = false;
             }
         }
@@ -1312,12 +1287,9 @@ fn assess_in(
             return Ok(());
         }
         out.horizon_complete = true;
-        if !score && primary.is_none() {
-            let result = out.claim_standing(None)?;
-            out.result = Some(result);
-            if result == Standing::Unresolved {
-                out.open_named("establish-warrant", &[], "no decisive admitted argument");
-            }
+        out.result = out.primary_standing(&view.claim)?;
+        if out.result == Some(Standing::Unresolved) {
+            out.open_named("establish-warrant", &[], "no decisive admitted argument");
         }
         if out.result == Some(Standing::Contested)
             || (multiple && primary.is_some() && out.conflicting_arguments())
@@ -1346,6 +1318,16 @@ fn assess_in(
     }
     assessment
 }
+impl Receipt {
+    /// Only the ordinary profile aggregates votes. The signed result request
+    /// also governs validation of a reported assessment before delegation.
+    fn primary_standing(&self, request: &Document) -> Result<Option<Standing>> {
+        (self.judgment.is_none() && !request.score_only())
+            .then(|| self.claim_standing(None))
+            .transpose()
+    }
+}
+
 impl Archive {
     /// Assess the selected head using bounded inventory pages and store its receipt atomically.
     pub fn assess_and_deposit(&self, head: Id, query: &Query) -> Result<(Id, Receipt)> {

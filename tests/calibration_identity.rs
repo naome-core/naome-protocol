@@ -195,6 +195,17 @@ impl Scenario {
                 link("recipient-calibration", target),
             ],
         )?;
+        self.attest_identity(claim, evidence, coverage, status, signer)
+    }
+
+    fn attest_identity(
+        &self,
+        claim: Id,
+        evidence: Id,
+        coverage: &str,
+        status: Status,
+        signer: u8,
+    ) -> Result<Id> {
         let assessment = record(
             &self.archive,
             Kind::Assessment,
@@ -266,6 +277,41 @@ fn exportable_notice(archive: &Archive, calibration: Id, signer: u8, bias: i64) 
     )?;
     fixture::sign(archive, notice, FOREIGN, "calibration", signer)?;
     Ok(notice)
+}
+
+#[test]
+fn a_registered_checker_label_cannot_activate_a_native_calibration_correction() -> Result<()> {
+    let trial = Scenario::new()?;
+    let db = &trial.archive;
+    let profile = record(
+        db,
+        Kind::Profile,
+        LOCAL,
+        json!({"method":"equivalence"}),
+        vec![],
+    )?;
+    let claim = record(
+        db,
+        Kind::Claim,
+        LOCAL,
+        json!({"predicate":TEST,"granularity":"execution"}),
+        vec![
+            link("source-calibration", trial.source_calibration),
+            link("recipient-calibration", trial.local_calibration),
+            link("checker", profile),
+        ],
+    )?;
+    trial.attest_identity(claim, trial.local_original, "complete", Status::Pass, 8)?;
+    let head = trial.head()?;
+    let mut query = trial.measured.clone();
+    query.required_notices = vec![trial.correction];
+    let receipt = assess(db, &head, &query)?;
+    assert!(receipt.applicable_notices.is_empty());
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert!(trial.impact(&head)?.is_empty());
+    trial.confirm_local_execution()?;
+    assert_eq!(trial.impact(&trial.head()?)?, [query.arguments[0]].into());
+    Ok(())
 }
 
 #[test]

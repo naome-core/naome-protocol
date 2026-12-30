@@ -498,8 +498,8 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     }
     let review = |db: &Archive, head, receipt, standing| -> Result<_> {
         let request: ReviewRequest = serde_json::from_value(json!({
-            "horizon":head,"feature_cutoff":before,"policy":policy,"standing":standing,
-            "independent_roles":[],"cases":[{"features":[study.source],"partition":"one",
+            "horizon":head,"commitment":{"cutoff":before},"policy":policy,"standing":standing,
+            "independent_roles":[],"cases":[{"inputs":[study.source],"group":"one",
                 "receipt":receipt,"origin":"observed"}]
         }))?;
         Ok(db.review_evidence(&request)?.rows[0]

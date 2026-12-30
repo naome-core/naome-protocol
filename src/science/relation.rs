@@ -1,22 +1,17 @@
 //! A relation interprets an existing directed edge. Matching it never creates
 //! an edge, an authority, a scientific warrant or a new access grant.
 use super::{
-    Bindings, Document, Documents, Engine, Fraction, Id, Kind, Problem::*, Type, Value,
-    check_record, check_type, label,
+    Bindings, Documents, Engine, Fraction, Problem::*, Type, Value, check_record, check_type, label,
 };
-use crate::profile::Link;
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
+use crate::store::{InventoryReader, ReadBudget};
 use serde_json::Value as Json;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::rc::Rc;
 
 impl Document {
     /// Only explicit imports carry the other study's notices into a
     /// calculation. An unrelated edge on the same record is not an import.
-    pub(crate) fn study_imports(&self, docs: &Documents, roots: &mut BTreeSet<Id>) {
+    pub(crate) fn study_imports(&self, docs: &Documents, roots: &mut IdSet) {
         if !matches!(
             self.kind,
             Kind::Argument | Kind::Occurrence | Kind::Derivation | Kind::Mapping
@@ -38,15 +33,15 @@ impl Document {
             && let Ok(super::definition::Definition::Rule(rule)) =
                 profile.structured_field("definition")
         {
-            roles.extend(rule.relation_roles().map(str::to_owned));
+            rule.extend_relation_roles(&mut roles);
         }
-        if !roles.is_empty() {
-            roots.extend(
-                self.inputs
-                    .iter()
-                    .filter(|edge| roles.contains(edge.role.as_str()))
-                    .map(|edge| edge.target),
-            );
+        if roles.is_empty() {
+            return;
+        }
+        for edge in &self.inputs {
+            if roles.contains(&edge.role) {
+                roots.insert(edge.target);
+            }
         }
     }
 }
@@ -54,7 +49,7 @@ impl Document {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Relation {
-    role: String,
+    pub(super) role: String,
     from: Kind,
     to: Kind,
     meaning: String,
@@ -72,6 +67,8 @@ enum Operand {
     ToField(String),
 }
 
+type UnitSource<'a, 'db> = (&'a InventoryReader<'db>, &'a mut ReadBudget);
+
 impl Relation {
     pub fn bind(
         mut self,
@@ -82,7 +79,7 @@ impl Relation {
         check_record(
             label(&self.role)
                 && label(&self.meaning)
-                && self.arguments.len() <= engine.grants.limits.arity,
+                && engine.meter.arity.permits(self.arguments.len()),
         )?;
         if !self.arguments.is_empty() {
             let id = links.one("when")?;
@@ -107,20 +104,7 @@ impl Relation {
         role: &str,
         qualifier: &str,
         to: &Document,
-    ) -> Result<bool> {
-        self.matches_with_units(engine, from, role, qualifier, to, |engine, id, n| {
-            engine.normalize(id, n, 0)
-        })
-    }
-
-    fn matches_with_units(
-        &self,
-        engine: &mut Engine<'_>,
-        from: &Document,
-        role: &str,
-        qualifier: &str,
-        to: &Document,
-        mut normalize: impl FnMut(&mut Engine<'_>, Id, Fraction) -> Result<Value>,
+        mut source: Option<UnitSource<'_, '_>>,
     ) -> Result<bool> {
         engine.spend(1)?;
         if self.role != role || self.from != from.kind || self.to != to.kind {
@@ -146,7 +130,7 @@ impl Relation {
                         engine.spend(1)?;
                         let unit = doc.one("unit").context(Invalid)?;
                         let number = doc.field("value").context(Invalid)?;
-                        let value = normalize(engine, unit, number)?;
+                        let value = engine.relation_value(unit, number, source.as_mut())?;
                         check_type(value.kind() == Some(*kind))?;
                         args.push(value);
                         continue;
@@ -175,6 +159,42 @@ impl Type {
 }
 
 impl Engine<'_> {
+    /// Question navigation loads a unit on first use. Admitted programs
+    /// already have their complete operand graph at the selected horizon.
+    fn relation_value(
+        &mut self,
+        id: Id,
+        number: Fraction,
+        source: Option<&mut UnitSource<'_, '_>>,
+    ) -> Result<Value> {
+        let Some((view, bytes)) = source.filter(|_| {
+            self.remaining() > 0
+                && !self.types.contains_key(&id)
+                && !self.docs.contains_key(&id)
+                && self.grants.definitions.contains(&id)
+        }) else {
+            return self.normalize(id, number, 0);
+        };
+        let docs = match super::load_inputs(view, &[id], self.budget, bytes) {
+            Ok(docs) => docs,
+            Err(error) => {
+                self.spend(1)?;
+                return Err(error);
+            }
+        };
+        let mut reader = Engine::new(&docs, self.grants.clone(), self.target, self.budget);
+        // Only the borrowed source graph changes. Reuse successful
+        // bindings and keep the counters even on a failed candidate.
+        reader.types = std::mem::take(&mut self.types);
+        reader.inspected_only = std::mem::take(&mut self.inspected_only);
+        std::mem::swap(&mut self.trace, &mut reader.trace);
+        let result = reader.normalize(id, number, 0);
+        self.types = reader.types;
+        self.inspected_only = reader.inspected_only;
+        self.trace = reader.trace;
+        result
+    }
+
     /// Strictly typed records can name an additional relation by definition.
     /// Ordinary computational operands retain their original meaning.
     pub(super) fn bind_relations(
@@ -182,7 +202,8 @@ impl Engine<'_> {
         doc: &Document,
         links: &mut Bindings<'_>,
     ) -> Result<()> {
-        for (role, id) in links.take("relation-type") {
+        let declarations = links.take("relation-type");
+        for (&role, &id) in &declarations {
             check_record(!matches!(
                 role,
                 "input"
@@ -203,18 +224,19 @@ impl Engine<'_> {
                     | "relation-type"
                     | super::RULE_ROLE
             ))?;
-            check_record(doc.links(role).all(|e| doc.is_premise(e)))?;
+            check_record(!links.contains(role) || doc.is_premise(role))?;
             let relation = self.definition(id, 0)?.relation()?;
             let edges = links.take(role);
             check_record(!edges.is_empty())?;
             for (qualifier, target) in edges {
                 let to = self.document(target)?;
                 ensure!(
-                    relation.matches(self, doc, role, qualifier, to)?,
+                    relation.matches(self, doc, role, qualifier, to, None)?,
                     Prerequisite
                 );
             }
         }
+        links.relations = declarations;
         Ok(())
     }
 
@@ -233,24 +255,13 @@ impl Engine<'_> {
             .iter()
             .filter(|e| e.target == target && e.role == relation.role)
         {
-            match relation.matches(self, from, &edge.role, &edge.qualifier, to) {
+            match relation.matches(self, from, &edge.role, &edge.qualifier, to, None) {
                 Ok(true) => return Ok(true),
                 Ok(false) => (),
-                // A failed candidate is inconclusive. An exhausted allowance
-                // invalidates this entire calculation, including later edges.
                 Err(error)
-                    if matches!(
-                        error.downcast_ref::<super::Problem>(),
-                        Some(
-                            Budget
-                                | ByteBudget(_)
-                                | MachineLimit(_)
-                                | ModuleLimit(_)
-                                | ModuleMemory(_)
-                                | Depth
-                                | Limit
-                        )
-                    ) =>
+                    if error
+                        .downcast_ref::<super::Problem>()
+                        .is_some_and(|p| p.kind().is_limit()) =>
                 {
                     return Err(error);
                 }
@@ -313,50 +324,17 @@ impl<'a> Relations<'a> {
         from: &Document,
         edge: &Link,
         to: &Document,
-        mut load: impl FnMut(Id, usize) -> Result<Documents>,
+        source: UnitSource<'_, '_>,
         mut emit: impl FnMut(Result<RelationMatch>),
     ) {
-        // A question starts with just the relation definitions. Resolve a
-        // candidate's own unit only when a condition reads its value. Do not
-        // make unrelated definitions in the policy required inputs.
-        let mut normalize = |engine: &mut Engine<'_>, id: Id, number| {
-            if engine.remaining() == 0
-                || engine.types.contains_key(&id)
-                || engine.docs.contains_key(&id)
-                || !engine.grants.definitions.contains(&id)
-            {
-                return engine.normalize(id, number, 0);
-            }
-            // Bound the premise walk separately from the shared interpreter.
-            // A failed read still costs one definition request.
-            let docs = match load(id, engine.budget) {
-                Ok(docs) => docs,
-                Err(error) => {
-                    engine.spend(1)?;
-                    return Err(error);
-                }
-            };
-            let mut reader =
-                Engine::new(&docs, engine.grants.clone(), engine.target, engine.budget);
-            // Only the borrowed source graph changes. Reuse successful
-            // bindings and keep the counters even on a failed candidate.
-            reader.types = std::mem::take(&mut engine.types);
-            reader.inspected_only = std::mem::take(&mut engine.inspected_only);
-            std::mem::swap(&mut engine.trace, &mut reader.trace);
-            let result = reader.normalize(id, number, 0);
-            engine.types = reader.types;
-            engine.inspected_only = reader.inspected_only;
-            engine.trace = reader.trace;
-            result
-        };
         for (definition, relation) in self.by_role.get(&edge.role).into_iter().flatten() {
-            let matched = relation.matches_with_units(
+            let matched = relation.matches(
                 &mut self.engine,
                 from,
                 &edge.role,
                 &edge.qualifier,
                 to,
-                &mut normalize,
+                Some((source.0, source.1)),
             );
             match matched {
                 Err(error) => {

@@ -1,16 +1,14 @@
 //! Admission of evidence that two calibration records describe the same physical event.
 use super::{
     Status,
-    correction::{LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability},
+    correction::{MeasurementUse, Notice, WithdrawalApplicability},
     inventory::EvidenceView,
 };
+use crate::prelude::*;
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RoleKeys},
+    profile::{CALIBRATION_EVENT_IDENTITY, RoleKeys},
     store::Closure,
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
 
 impl EvidenceView<'_, '_> {
     fn calibration(&self, id: Id) -> Result<&Document> {
@@ -55,19 +53,19 @@ pub(super) struct AdmittedIdentity {
     pub source_scope: String,
     pub recipient: Id,
     pub mode: String,
-    pub inputs: BTreeSet<Id>,
+    pub inputs: IdSet,
 }
 
 #[derive(Default)]
 pub(super) struct LinkedUses<'a> {
     pub(super) witnesses: BTreeMap<Id, (Id, &'a AdmittedIdentity)>,
-    affected: BTreeSet<Id>,
-    pub(super) unknown: BTreeSet<Id>,
+    affected: IdSet,
+    pub(super) unknown: IdSet,
     pub(super) evidence: Closure,
 }
 
 impl LinkedUses<'_> {
-    pub(super) fn collect_into(self, frontier: &mut BTreeSet<Id>) -> BTreeSet<Id> {
+    pub(super) fn collect_into(self, frontier: &mut IdSet) -> IdSet {
         frontier.extend(self.evidence.frontier.into_keys());
         frontier.extend(self.unknown);
         self.affected
@@ -83,7 +81,7 @@ impl CalibrationIdentities {
         let Some(foreign_keys) = policy.fields.get("foreign_calibration_keys") else {
             return Ok(Self::default());
         };
-        let foreign_keys: RoleKeys = crate::profile::unique_json::sets(foreign_keys)?;
+        let foreign_keys: RoleKeys = unique_json::sets(foreign_keys)?;
         let keys = policy.role_keys()?;
         let mut result = Self {
             foreign_keys,
@@ -109,15 +107,12 @@ impl CalibrationIdentities {
                 continue;
             }
             let endpoints = [source, recipient];
-            let challenged = |inputs: &BTreeSet<Id>| {
+            let challenged = |inputs: &IdSet| {
                 evidence
                     .inventory
                     .challenged(inputs, &keys, |notice, targets| {
                         (notice.scope == from.scope || notice.scope == assertion.scope)
-                            && matches!(
-                                notice.text_field("action"),
-                                Some("withdraw" | "challenge" | "replace")
-                            )
+                            && Notice(notice).action().is_some()
                             && targets.iter().any(|target| !endpoints.contains(target))
                     })
             };
@@ -179,22 +174,21 @@ impl CalibrationIdentities {
         notice: &Document,
         candidates: impl IntoIterator<Item = Id>,
         budget: usize,
-        previous: Option<&BTreeSet<Id>>,
+        previous: Option<&IdSet>,
     ) -> Result<LinkedUses<'_>> {
         let mut uses = LinkedUses::default();
-        let Some(linked) = LinkedCalibrationNotice::parse(notice) else {
+        let linked = Notice(notice);
+        let Some(source) = linked.calibration_source() else {
             return Ok(uses);
         };
-        let Some(recipients) = self.by_source.get(&linked.source) else {
+        let Some(recipients) = self.by_source.get(&source) else {
             return Ok(uses);
         };
-        let mut signatures = self
-            .foreign_keys
-            .get(&notice.scope)
-            .into_iter()
-            .flat_map(|keys| {
-                evidence.signatures(notice_id, &notice.scope, linked.signature_role(), keys)
-            })
+        let Some(keys) = self.foreign_keys.get(&notice.scope) else {
+            return Ok(uses);
+        };
+        let mut signatures = evidence
+            .signatures(notice_id, &notice.scope, linked.signature_role(), keys)
             .peekable();
         let Some(&first) = signatures.peek() else {
             return Ok(uses);
@@ -232,25 +226,19 @@ impl CalibrationIdentities {
                 continue;
             }
             uses.witnesses.insert(proof.recipient, (signature, proof));
-            if coordinates.is_err() {
-                uses.unknown.insert(id);
-            } else {
-                match linked.applicability(measurement) {
-                    WithdrawalApplicability::Applies => {
-                        uses.affected.insert(id);
-                    }
-                    WithdrawalApplicability::Unknown(_) => {
-                        uses.unknown.insert(id);
-                    }
-                    WithdrawalApplicability::Excluded => continue,
-                }
-            }
+            let targets =
+                match coordinates.map(|_| linked.calibration_use(&notice.scope, measurement)) {
+                    Ok(WithdrawalApplicability::Applies) => &mut uses.affected,
+                    Ok(WithdrawalApplicability::Excluded) => continue,
+                    _ => &mut uses.unknown,
+                };
+            targets.insert(id);
             measurements.push(measurement);
         }
         if uses.affected.is_empty() && uses.unknown.is_empty() {
             return Ok(uses);
         }
-        linked.verify_evidence(measurements, |id| {
+        linked.calibration_evidence(measurements.into_iter().map(|m| (source, m)), |id| {
             docs.get(&id).context("notice evidence unavailable")
         })?;
         uses.evidence = evidence

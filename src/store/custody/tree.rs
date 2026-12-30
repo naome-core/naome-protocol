@@ -1,13 +1,8 @@
 //! Immutable B+ tree pages keyed by ASCII protocol keys. Admission batches are sorted once.
+use crate::prelude::*;
 use crate::store::scalar;
-use crate::wire::Id;
-use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    rc::Rc,
-};
+use std::{collections::VecDeque, rc::Rc};
 mod packing;
 
 pub(in crate::store) const FANOUT: usize = 32;

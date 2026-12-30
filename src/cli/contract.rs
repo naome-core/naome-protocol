@@ -1,14 +1,13 @@
 //! Attach semantics to the same parser nodes that accept each invocation.
-use super::{CommandFailure, Id, MAX_BYTES, PublicKey, session};
-use anyhow::{Context, Result};
+use super::{CommandFailure, MAX_BYTES, PublicKey, session};
+use crate::prelude::*;
 use clap::{
     Arg, ArgAction, ArgMatches, Command,
     builder::{ArgExt, CommandExt},
     parser::ValueSource,
 };
-use serde::Serialize;
-use serde_json::{Value, json};
-use std::{any::TypeId, collections::BTreeMap};
+use serde_json::Value;
+use std::any::TypeId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,13 +109,17 @@ impl Contract {
         Self::new(ArchiveAccess::Write, effect, Retry::RepeatIdentical, output)
     }
 
-    pub fn deposit(output: &'static str) -> Self {
+    pub fn update(effect: Effect, output: &'static str) -> Self {
         Self::new(
             ArchiveAccess::CreateOrWrite,
-            Effect::Deposited,
+            effect,
             Retry::RepeatIdentical,
             output,
         )
+    }
+
+    pub fn deposit(output: &'static str) -> Self {
+        Self::update(Effect::Deposited, output)
     }
 
     pub fn publish(output: &'static str) -> Self {
@@ -362,8 +365,8 @@ struct ArgumentInfo {
     minimum_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unit: Option<&'static str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    independent_limits: Vec<&'static str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    independent_limits: &'static [&'static str],
     #[serde(skip_serializing_if = "Option::is_none")]
     minimum: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -428,7 +431,7 @@ fn children(cmd: &Command) -> Vec<String> {
 fn visit(cmd: &Command, path: &mut Vec<String>, tree: &mut CommandTree) -> Result<()> {
     let children = children(cmd);
     let contract = cmd.get::<Contract>();
-    anyhow::ensure!(
+    ensure!(
         children.is_empty() == contract.is_some(),
         "unclassified command {path:?}"
     );
@@ -488,12 +491,12 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
     let value_type = value_type(arg)?;
     let spelling = name(arg);
     let quantity = arg.get::<Quantity>();
-    anyhow::ensure!(
+    ensure!(
         quantity.is_some() == matches!(value_type, ArgumentType::Single("u64" | "usize")),
         "unclassified numeric argument {spelling}"
     );
     let file = arg.get::<FileRole>().cloned();
-    anyhow::ensure!(
+    ensure!(
         file.is_some()
             == matches!(
                 value_type,
@@ -520,11 +523,8 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
         ),
         _ => arg.get::<ByteRange>().copied().unwrap_or_default(),
     };
-    let ids = |ids: &[&str]| {
-        ids.iter()
-            .map(|id| key(cmd, id))
-            .collect::<Result<Vec<_>>>()
-    };
+    let required = arg.get::<Requires>().map(|r| key(cmd, r.0)).transpose()?;
+    let unless = arg.get::<Unless>().map_or(&[][..], |r| r.0);
     Ok(ArgumentInfo {
         position: arg.get_index(),
         short: arg.get_short().map(|c| format!("-{c}")),
@@ -555,20 +555,18 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
             .into_iter()
             .map(name)
             .collect(),
-        requires: arg
-            .get::<Requires>()
-            .map(|r| key(cmd, r.0))
-            .transpose()?
-            .into_iter()
-            .collect(),
-        required_unless: ids(arg.get::<Unless>().map_or(&[], |r| r.0))?,
+        requires: required.into_iter().collect(),
+        required_unless: unless
+            .iter()
+            .map(|id| key(cmd, id))
+            .collect::<Result<_>>()?,
         stdin,
         limit_argument,
         maximum_bytes,
         minimum_bytes,
         file,
         unit: quantity.map(|q| q.0),
-        independent_limits: arg.get::<Charges>().map_or_else(Vec::new, |v| v.0.to_vec()),
+        independent_limits: arg.get::<Charges>().map_or(&[], |v| v.0),
         minimum: quantity.and_then(|q| q.1),
         maximum: quantity.and_then(|q| q.2),
         implicit: arg.get::<Implicit>().map(|v| v.0.clone()),
@@ -599,5 +597,5 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
         Id=>"id",String=>"string",std::path::PathBuf=>"path",u64=>"u64",usize=>"usize",
         PublicKey=>"public_key",crate::store::RecordCursor=>"record_cursor",
     );
-    anyhow::bail!("unclassified parser type for {}", arg.get_id())
+    bail!("unclassified parser type for {}", arg.get_id())
 }

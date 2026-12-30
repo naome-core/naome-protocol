@@ -615,6 +615,65 @@ fn selected_records_can_be_transferred_before_their_access_descriptor() -> Resul
 }
 
 #[test]
+fn point_admission_preserves_selection_and_rolls_back_a_late_limit() -> Result<()> {
+    use naome_protocol::store::{ArchiveFailure, ArchiveInput};
+    let source = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let selected = [
+        source.blob(b"one", public)?.id,
+        source.blob(b"two", public)?.id,
+    ];
+    let extra = source.blob(b"unrequested", public)?.id;
+    let head = source.snapshot_id("only these members", Default::default())?;
+    let exact = Archive::memory()?
+        .merge_points(&source, head, selected.into(), Default::default())?
+        .used;
+    let dest = Archive::memory()?;
+    for (members, limits, failure) in [
+        (BTreeSet::new(), exact, ArchiveFailure::InvalidSelection),
+        (
+            selected.into(),
+            ArchiveLimits {
+                bytes: exact.bytes - 1,
+                ..exact
+            },
+            ArchiveFailure::ByteLimit,
+        ),
+        (
+            selected.into(),
+            ArchiveLimits {
+                steps: exact.steps - 1,
+                ..exact
+            },
+            ArchiveFailure::StepLimit,
+        ),
+    ] {
+        let error = dest
+            .merge_points(&source, head, members, limits)
+            .unwrap_err();
+        let input = error.downcast_ref::<ArchiveInput>().unwrap();
+        assert_eq!((input.source_index, input.expected_head), (0, head));
+        assert_eq!(
+            error.downcast_ref::<ArchiveFailure>().unwrap().to_string(),
+            failure.to_string()
+        );
+        assert!(dest.custody_head(head).is_err());
+        assert!(
+            selected
+                .iter()
+                .all(|&id| dest.resolve(head, id, "read").is_err())
+        );
+    }
+    for _ in 0..2 {
+        let report = dest.merge_points(&source, head, selected.into(), exact)?;
+        assert!(report.point_read && !report.complete);
+        assert_eq!(dest.resolve(head, selected[1], "read")?, b"two");
+        assert!(dest.resolve(head, extra, "read").is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn points_never_grant_custom_access_relay_or_a_different_horizon() -> Result<()> {
     use profile::{Document, Kind, link};
     let dir = tempfile::tempdir()?;

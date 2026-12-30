@@ -16,17 +16,17 @@ pub(crate) use error::NextAction;
 pub use error::error_report;
 use report::Decision;
 
+use crate::prelude::*;
 use crate::{
+    conformance::SuiteDirectory,
     evaluation, kit,
-    profile::{self, Document, PUBLIC, PublicKey},
+    profile::{self, PUBLIC_ID, PublicKey},
     store::{Archive, ArchiveLimits, HeadRef, RecordRef, Selection},
-    wire::{Id, MAX_BYTES, Record},
+    wire::{MAX_BYTES, Record},
 };
-use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde::de::DeserializeOwned;
 use std::{
     fs::File,
     io::{BufReader, Read, Write},
@@ -114,18 +114,14 @@ struct ConformanceLimits {
 }
 
 impl ConformanceLimits {
-    fn suite_file(
-        &self,
-        directory: &crate::conformance::SuiteDirectory,
-        name: &str,
-    ) -> Result<Vec<u8>> {
+    fn suite_file(&self, directory: &SuiteDirectory, name: &str) -> Result<Vec<u8>> {
         read_limited(directory.file(name)?, self.max_bytes)
             .with_context(|| format!("reading {name} with --max-bytes {}", self.max_bytes))
     }
 
     fn identified<T: DeserializeOwned>(
         &self,
-        directory: &crate::conformance::SuiteDirectory,
+        directory: &SuiteDirectory,
         name: &str,
     ) -> Result<(T, Id)> {
         let bytes = self.suite_file(directory, name)?;
@@ -136,42 +132,23 @@ impl ConformanceLimits {
 #[derive(Subcommand)]
 #[command(defer = true)]
 enum CaptureMode {
-    /// Capture a complete file atomically. Use its descriptor for recover file or as
-    /// source-input with an optional byte_range on a scientific occurrence.
+    /// Capture a complete file atomically for recover file or a scientific source-input.
     #[command(add = Contract::deposit("Id")
         .when("context", Contract::write(Effect::Deposited, "LinkedCapture")))]
     File(research::CaptureArguments),
-    /// Capture a file in committed batches. Retry with the same file, parent and offset.
-    /// length and sha256 describe the input file. start_offset and end_offset locate its bytes.
+    /// Append file batches to a stream. Retry with the same file, parent and offset.
     #[command(add = Contract::new(
         ArchiveAccess::Write, Effect::StreamAppended, Retry::UseOriginalParent, "StreamCapture"
     ))]
-    Stream {
-        #[arg(add = ByteRange::SOURCE)]
-        source: String,
-        stream: Id,
-        #[arg(add = FileRole::Bytes)]
-        file: PathBuf,
-        #[arg(long)]
-        parent: HeadRef,
-        /// Continue at this exact byte offset. Without it, the stream must be empty at the parent.
-        #[arg(long, add = Quantity::BYTES, implicit = 0)]
-        append_at: Option<u64>,
-        /// Block access policy. Defaults to the stream descriptor’s policy at the parent head.
-        #[arg(long, implicit = "stream_policy")]
-        access: Option<Id>,
-    },
+    Stream(custody::StreamArguments),
 }
 
 #[derive(Subcommand)]
 #[command(defer = true)]
 enum RecoverMode {
-    /// Verify and recover a complete chunked payload into a new file.
+    /// Verify a complete chunked payload and recover it into a new file.
     ///
-    /// Payload and output_exists errors identify the head, descriptor and next_action. payload_budget_exhausted
-    /// reports budget_bytes and required_bytes. payload_input_unavailable identifies
-    /// the unreadable input. Check invalid_payload_descriptor or payload_integrity_mismatch
-    /// before retrying. On output_exists, select a new path.
+    /// On failure follow next_action. Compare required_bytes with budget_bytes before retrying.
     #[command(add = Contract::publish("u64"))]
     File {
         head: HeadRef,
@@ -201,30 +178,16 @@ enum ArchiveCommand {
     /// Append measurements and trace dependencies in pinned laboratory lineages.
     #[command(subcommand)]
     Custody(custody::Command),
-    /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
-    /// For proofs bind the Claim's goal-type link to the result type. Its qualifier
-    /// selects a field (default goal). With a fixed checker the predicate derivable
-    /// can use its result type directly. Other goals can be descriptive text.
-    /// Rules can compare recorded fields, count distinct identities, trace shared
-    /// parents and compare projected sequences on decimal or exact rational grids.
-    /// Name each difference operand with role. In a predicate rule, list operands
-    /// in recorded only when the claim concerns the fields as documented.
-    /// A calibrated rule may list auxiliary observation roles in unmeasured.
-    /// This keeps their metadata independent of the measurement while retaining
-    /// concealment and any explicit measurement or calibration on the record.
-    /// To declare measurement coordinates on ordinary observations and reports,
-    /// add the exact capabilities.science.measurement_profile link. Free-form
-    /// report explanations remain separate from the checked values.
-    /// Use distinct with roles to check named difference inputs by record ID or key.
-    /// Link a question, plan or context directly to typed data and rule applications.
-    /// Admit the rule and any units by ID.
+    /// Admit scientific definitions, compute typed values or verify a disclosure.
+    ///
+    /// Create profiles with put. Use describe --capabilities for supported instructions,
+    /// measurement_profile and limits. Read the science specification for typed fields,
+    /// goal-type, recorded and unmeasured operands, distinct identities and projections.
     #[command(subcommand)]
     Science(science::Command),
-    /// Verify a signed observation against a recipient-admitted plan and its artifacts.
-    /// Choose a policy that admits this plan, its procedure signer and its readback signer.
-    /// The signature identifies the readback attestation. Only observed supplies output.
-    /// Failed, aborted, interrupted and partial attempts require a trace. A not-executed
-    /// report has zero spending and no trace.
+    /// Verify a signed observation against its plan, procedure and artifacts.
+    ///
+    /// The policy must admit the plan and both signers. Only observed supplies output.
     #[command(add = Contract::read("ExecutionEvidence"))]
     VerifyExecution {
         head: HeadRef,
@@ -232,12 +195,10 @@ enum ArchiveCommand {
         plan: Id,
         signature: RecordRef,
     },
-    /// Return the executable command tree, or the branch at a path such as custody append.
-    /// Use the argument names as argv tokens, the positions for operands and the
-    /// resolved specification's schema definitions for typed requests and results.
+    /// Describe all commands or one path, such as custody append.
     ///
-    /// Match specification_id to the pinned index. Resolve string arguments
-    /// in shared, then fill missing fields from metadata_defaults.
+    /// Match specification_id to the pinned index. Resolve string arguments in shared,
+    /// apply metadata_defaults and use positions for operands. See specification --resolve for schemas.
     #[command(add = Contract::independent("CommandTree").when("capabilities", Contract::independent("Capabilities")))]
     Describe {
         /// Command names in order after nao. Omit to inspect the complete parser.
@@ -286,12 +247,10 @@ enum ArchiveCommand {
         #[command(flatten)]
         limits: ConformanceLimits,
     },
-    /// Compare receipts with adjudicated evidence, including the full typed judgment when present.
-    /// Use the published schema. Keep explicit null results and supply each set member once.
-    /// Inspect differences and evidence_failures separately. Each failed case has a typed
-    /// evidence_failures entry when the evidence comparison fails, even on a matching verdict.
+    /// Grade verdicts and evidence independently against a pinned suite.
     ///
-    /// On conformance_disagreement, read the grade from data in the diagnostic on stderr.
+    /// Keep explicit null results. Inspect differences and evidence_failures, including
+    /// the grade in stderr data on conformance_disagreement.
     #[command(add = Contract::independent("GradeReport"))]
     Grade {
         /// Directory containing the cases and their expected evidence.
@@ -307,9 +266,7 @@ enum ArchiveCommand {
         limits: ConformanceLimits,
     },
     /// Create a working archive or validate the existing one.
-    #[command(add = Contract::new(
-        ArchiveAccess::CreateOrWrite, Effect::ArchiveReady, Retry::RepeatIdentical, "Bootstrap"
-    ))]
+    #[command(add = Contract::update(Effect::ArchiveReady, "Bootstrap"))]
     Init,
     /// Show the active archive, full snapshot and count of deposited objects awaiting a snapshot.
     #[command(add = Contract::new(
@@ -322,10 +279,9 @@ enum ArchiveCommand {
     /// Recover a complete file or an exact stream range into a new file.
     #[command(subcommand)]
     Recover(RecoverMode),
-    /// Generate new plans without executing them. Supply question, generator, optional
-    /// named inputs, proposal limit and operation budget as JSON. A question pins its
-    /// objective as research JSON. Select integer-estimates on the question only
-    /// when actions and objectives are labels and costs count whole units.
+    /// Generate plans from a question, a generator and optional inputs without executing them.
+    ///
+    /// Supply an operation budget and proposal limit. Use integer-estimates for whole costs and labels.
     #[command(add = Contract::write(Effect::Deposited, "GeneratedPlans"))]
     Propose {
         head: HeadRef,
@@ -382,22 +338,18 @@ enum ArchiveCommand {
         #[arg(long, needs = "root", add = Quantity::STEPS, implicit = ArchiveLimits::default().steps)]
         max_steps: Option<u64>,
     },
-    /// Search readable research records at one snapshot using a SearchQuery JSON object.
-    /// For example {"filter":{"text":{"phrase":"mass balance"}},"limit":10}.
-    /// Combine all, any, not, kind, subject, scope, id, text, field and link.
-    /// For a field use {"field":{"path":["samples",0,"mass"],"test":{"range":{"min":1}}}}.
-    /// For navigation use {"link":{"direction":"out","role":"method","filter":{"subject":"control"}}}.
-    /// Hits are structural candidates. Check limited and finish all pages before
-    /// drawing conclusions about coverage. Use index for repeated searches.
+    /// Find structural candidates at a snapshot or page through its inventory.
     ///
-    /// For an inventory page use --inventory COUNT instead of QUERY, optionally
-    /// with --filter FILE. Count every record position and report unreadable ones
-    /// separately. Accumulate excluded across all pages, including empty ones.
+    /// Pass SearchQuery as JSON, e.g. {"filter":{"text":{"phrase":"mass balance"}},"limit":10}.
+    /// Combine all, any, not, kind, subject, scope, id, text, field and link. For example
+    /// {"field":{"path":["samples",0,"mass"],"test":{"range":{"min":1}}}} or
+    /// {"link":{"direction":"out","role":"method","filter":{"subject":"control"}}}.
+    /// Use index for repeated searches. Check limited and follow every cursor.
+    /// For --inventory COUNT omit QUERY, optionally supply --filter FILE and sum excluded across all pages.
     #[command(add = Contract::read("SearchPage").when("inventory", Contract::read("RecordPage")))]
     Search(search::SearchArguments),
-    /// Build a local search index for one snapshot, reusing verified append batches.
-    /// An incomplete disclosure stays limited. No search data travels with exchange.
-    #[command(add = Contract::new(ArchiveAccess::Write, Effect::Indexed, Retry::RepeatIdentical, "SearchIndexReport"))]
+    /// Build or extend a local index of readable records for repeated searches.
+    #[command(add = Contract::write(Effect::Indexed, "SearchIndexReport"))]
     Index {
         /// Full snapshot ID, unique digest prefix, @ or @SOURCE.
         #[arg(long, default_value = "@")]
@@ -406,9 +358,9 @@ enum ArchiveCommand {
         #[arg(long)]
         rebuild: bool,
     },
-    /// Browse registered snapshots in ID order, including branches and declared parents.
-    /// Use a full record ID or resolve its prefix against --head. Readable reports
-    /// present access separately at each listed snapshot. It implies no scientific standing.
+    /// List snapshots, branch parents and current record visibility in ID order.
+    ///
+    /// Resolve --record prefixes at --head. Use --tips SOURCE for the current tips of one source.
     #[command(add = Contract::read("HistoryPage").when("tips", Contract::read("IdList")))]
     History {
         /// List only the private, mutable branch tips of this source for local recovery.
@@ -424,8 +376,7 @@ enum ArchiveCommand {
         #[arg(long, default_value_t = 100, add = Quantity::HEADS)]
         limit: usize,
     },
-    /// Inspect typed research fields at a fixed snapshot.
-    /// Use a full ID or a lowercase digest prefix. @ selects the sole working tip.
+    /// Inspect fields by ID or lowercase prefix. Use @ for the sole working tip.
     #[command(add = Contract::read("Document").when("output", Contract::publish("Empty")))]
     Show {
         head: HeadRef,
@@ -436,28 +387,16 @@ enum ArchiveCommand {
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// Inspect a question and its linked plans, evidence, execution reports, claims and assessments.
-    /// Keep authored_text separate from each structured proposition in text.
+    /// Follow a question to plans, observations, arguments, signed reports and assessments.
     ///
-    /// Readback attestations identify signatures valid under the named key. The recipient decides
-    /// which signers to trust. The view follows verified signatures on reported observations and calibration corrections
-    /// and notices targeting those signatures. Use assess to check their effect under a policy.
-    /// Links preserve roles and qualifiers for visible records and verified evidence blobs
-    /// checked within the budget. Chunk availability reports read access at this snapshot within the
-    /// scan budget. Materialize the file to verify its complete contents.
-    /// assessment_status distinguishes external, native and invalid_native assessment reports.
-    /// Native status describes a readable report. Use replay to verify it.
-    /// coverage_reasons reports candidate_budget, record_budget or dependency_budget when
-    /// --budget limits the result, byte_budget at the fixed byte limit, and
-    /// unavailable_record or unavailable_input when data cannot be read.
-    /// For relation_unknown inspect relation_problems and the charged relation_operations.
+    /// Separate authored_text from the structured proposition. Check coverage_reasons
+    /// and relation_problems. Verify native reports with replay and judge notices with assess.
+    /// Signer trust is local. Use recover file to verify the contents of readable chunks.
     #[command(add = Contract::read("QuestionView"))]
     Question(research::QuestionArguments),
-    /// Trace required input edges and the unresolved frontier.
-    /// Combine notice_targets across pages before matching against visited dependencies.
-    /// dependencies.frontier maps IDs to step_budget, depth_limit or unavailable_input
-    /// reason arrays. Increase the indicated limits or obtain readable inputs.
-    /// Candidate notices identify possible uses. Use assess to establish applicability.
+    /// Trace required inputs and the unresolved frontier at a snapshot.
+    ///
+    /// Combine notice_targets across pages, inspect dependencies.frontier and run assess for applicability.
     #[command(add = Contract::read("ArgumentGraph"))]
     Explain {
         head: HeadRef,
@@ -472,29 +411,16 @@ enum ArchiveCommand {
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// Save an assessment receipt with checked query limits.
+    /// Check arguments under a recipient policy and save a replayable receipt.
     ///
-    /// The query accepts a step budget up to 100,000. The combined byte_limit for scans,
-    /// origin lookups and source-permission checks defaults to 64 MiB and accepts up to 128 MiB.
-    /// List each argument once, in evaluation order. Repeated IDs return duplicate_argument.
-    /// The evaluator applies that step budget separately to notice discovery, each argument
-    /// and any primary judgment, synthesis and named interpretations.
+    /// List each argument once, in evaluation order. The step budget allows up to 100,000.
+    /// The shared byte_limit defaults to 64 MiB and accepts up to 128 MiB.
+    /// Inspect coverage_reasons and unscanned_records_from. byte_budget_exhausted leaves no receipt.
     ///
-    /// To compute with original evidence, link the same admitted rule from the claim
-    /// (evidence-rule) and the defined-rule argument (science-rule). A calibration
-    /// operand selects all applicable replacements under the receiving policy.
-    /// Their evaluations share the argument budget. Use score_only on the claim
-    /// for a forecast without a scientific verdict. Inspect each branch's score
-    /// and condition separately from the claim result. The score instruction
-    /// provides no operand for a later step or prerequisite. Bind original
-    /// observations as inputs. A context link alone supplies no checked value.
-    ///
-    /// coverage_reasons groups record IDs by step_budget, byte_budget, unavailable_record,
-    /// unavailable_input, depth_limit or unresolved_notice. A budget stop at unscanned_records_from
-    /// covers the remaining suffix. Unavailable records may be absent, restricted or opaque.
-    ///
-    /// A limit above the maximum returns assessment_limit_exceeded. If the remaining bytes
-    /// cannot cover required permission checks, byte_budget_exhausted leaves no receipt.
+    /// For evidence, pin the same rule as evidence-rule on the claim and science-rule on the argument.
+    /// Use score_only for a forecast. Read each score under its condition. A checker contributes
+    /// a typed value without voting. Bind a consumed condition to compare like readings.
+    /// See the assessment specification for corrections, grants and resource accounting.
     #[command(add = Contract::write(Effect::ReceiptSaved, "AssessmentReport")
         .when("explain_warrants", Contract::write(Effect::ReceiptSaved, "WarrantReport")))]
     Assess {
@@ -507,25 +433,20 @@ enum ArchiveCommand {
         #[arg(long)]
         explain_warrants: bool,
     },
-    /// Assess JSON lines containing head and query using one open archive.
-    /// Each request returns one result with the assessment in data or a failure diagnostic.
-    /// Reuses verified record decoding while applying the same limits and checks as assess.
-    /// Invalid JSON or UTF-8 returns invalid_json for that line. A request over
-    /// 64 KiB including the newline ends the session with session_request_too_large on stderr.
+    /// Assess JSON lines of head and query in one archive with the limits of assess.
+    ///
+    /// Read one result or diagnostic per line. A line over 64 KiB including newline ends the session.
     #[command(add = Contract::new(
         ArchiveAccess::Write, Effect::ReceiptSaved, Retry::InspectFrames, "AssessmentReport"
     ).lines("SessionRequest"))]
     AssessSession,
-    /// Compare the receipt with a replay on its historical horizon. Use reassess to evaluate a later snapshot.
-    /// coverage_reasons describes this replay using the saved query limits.
+    /// Check a receipt at its historical horizon with the saved limits. Use reassess for later evidence.
     #[command(add = Contract::read("ReceiptReplay"))]
     Replay(research::ReplayArguments),
-    /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
-    /// Inherit each limit unless overridden. Returns coverage_reasons as in assess.
+    /// Re-evaluate a query at a new pin, inheriting unspecified limits, and save a linked successor.
     #[command(add = Contract::write(Effect::ReceiptSaved, "Reassessment"))]
     Reassess(research::ReassessArguments),
-    /// Verify a .nao against an independently known snapshot, rebuilding evidence in isolation.
-    /// A complete inventory does not imply full scientific disclosure or signer admission.
+    /// Verify a .nao at an independent pin in isolation. Signer admission remains separate.
     #[command(add = Contract::read("ArchiveReport"))]
     Open {
         head: Id,
@@ -553,12 +474,10 @@ enum ArchiveCommand {
         #[command(flatten)]
         limits: ArchiveLimits,
     },
-    /// Merge pinned .nao archives in one transaction. Retry the same request after interruption.
-    /// Use one --source FILE EXPECTED_HEAD pair per archive, in input order.
-    /// On source failure, source_index is zero-based and expected_head identifies the requested pin.
-    #[command(add = Contract::new(
-        ArchiveAccess::CreateOrWrite, Effect::Merged, Retry::RepeatIdentical, "ArchiveReports"
-    ))]
+    /// Merge pinned archives atomically. Retry the same request after interruption.
+    ///
+    /// Repeat --source FILE EXPECTED_HEAD in order. source_index is zero-based.
+    #[command(add = Contract::update(Effect::Merged, "ArchiveReports"))]
     Merge {
         /// The snapshot ID must come from an independent source.
         #[arg(long, required = true, num_args = 2, value_names = ["FILE", "EXPECTED_HEAD"], add = FileRole::Archive)]
@@ -577,11 +496,9 @@ enum ArchiveCommand {
         #[command(flatten)]
         limits: ArchiveLimits,
     },
-    /// Sign a disclosure from a replayed receipt and write a fresh .nao.
-    /// Use --select for named values. Otherwise disclose a registered scoring hull.
-    /// Verify the returned attestation under an independently admitted public key.
-    /// Retry the same request and path after interruption. Writers coordinate through
-    /// the empty .nao-project.lock file in the output directory.
+    /// Sign a registered scoring hull or selected values from a replayed receipt in a new .nao.
+    ///
+    /// Verify the attestation under an independently admitted key. Retry the same request and path.
     #[command(add = Contract::write(Effect::ProjectionPublished, "DisclosureReport"))]
     Project {
         head: Id,
@@ -594,6 +511,8 @@ enum ArchiveCommand {
         /// subject, scope and named values from receipt, claim or a replay dependency.
         /// Each path selects a whole value, including any nested data. The signature
         /// role is selected-fields. No score or scientific judgment is inferred.
+        /// Optional preserves binds an issued interpretation and a method.
+        /// Publish the method ID and its matching result, keeping the interpretation ID private.
         #[arg(long, add = FileRole::Json { schema: "DisclosureSelection" })]
         select: Option<PathBuf>,
         /// Access descriptor signed into the disclosure. Defaults to read only.
@@ -612,11 +531,11 @@ enum ArchiveCommand {
         #[arg(long, default_value_t = 10000, add = Quantity::STEPS)]
         budget: usize,
     },
-    /// Run a registered method over signed evidence under a recipient policy.
-    /// A defined-study requires a trial-controller signature and protected tasks.
-    /// Bind the whole study with a study-check or use scheduled sequences by arm.
-    /// An evidence-comparison takes named input links from a signed Occurrence
-    /// and returns the calculation without a claim about exposure or equal costs.
+    /// Run a registered comparison on signed evidence under a recipient policy.
+    ///
+    /// Use defined-study for protected tasks signed by a trial-controller. Use evidence-comparison
+    /// for named inputs without exposure or resource guarantees. Both accept study-check
+    /// and criterion. Inspect calculation and criterion_met on the returned Derivation.
     #[command(add = Contract::write(Effect::Deposited, "Id"))]
     Compare {
         head: HeadRef,
@@ -632,17 +551,13 @@ enum ArchiveCommand {
         #[arg(long)]
         policy: Id,
     },
-    /// Review receipt provenance, independence, timing and corrections without writing records.
-    /// Use custody trace to route structural matches across a federation.
-    /// Supply horizon, policy and cases with receipt. Each argument, including delegated
-    /// evidence, needs a signed origin label. Read argument_origins or pin origin as
-    /// one label for all arguments or an exact argument ID to label map.
-    /// Cases may name a condition and distinct origin_attestations. Request independent_roles
-    /// to check specific dependencies. For partition checks label every case.
-    /// Extra features require feature_cutoff. Add forecast_plan with cutoff and features
-    /// to check controlled release and prior exposure. Defaults are current
-    /// standing and ordinary read access. Use historical to replay under present permissions.
-    /// Inspect rejection on each row.
+    /// Review receipt provenance, independence, timing and corrections. Use custody trace for links.
+    ///
+    /// Supply horizon, policy and cases. Each argument needs a signed origin. Pin origin by label
+    /// or argument map, or inspect argument_origins. Use group and independent_roles for independence.
+    /// Pin inputs at commitment.cutoff and exact links in bindings. Add plan for controlled release
+    /// and concealed_roles for extra outcomes. Pin claim and checker for shared-context metadata.
+    /// Current standing is the default. Historical checks require present access. Inspect each rejection.
     #[command(add = Contract::read("Review"))]
     Review {
         /// JSON request file, or - for standard input.
@@ -781,6 +696,10 @@ fn capabilities(public: Id) -> serde_json::Value {
 }
 
 impl Archive {
+    fn resolve_heads(&self, heads: &[HeadRef]) -> Result<IdSet> {
+        self.with_read_view(|| heads.iter().map(|h| self.resolve_head_ref(h)).collect())
+    }
+
     /// Resolve both selectors and run the caller's operation within one read view.
     fn at_record<T>(
         &self,
@@ -802,7 +721,7 @@ fn dispatch(
     parser: &mut clap::Command,
 ) -> Result<()> {
     use ArchiveCommand::*;
-    let public = Id::blob(PUBLIC);
+    let public = *PUBLIC_ID;
     let writer = || Archive::open_existing(&db_path);
     let reader = || Archive::open_for_read(&db_path);
     match command {
@@ -867,7 +786,7 @@ fn dispatch(
                 .context(CommandFailure::InvalidKit)?;
             effect.checked(
                 &cases,
-                Decision::complete(),
+                Decision::Complete,
                 cases
                     .iter()
                     .any(|c| !c.matches)
@@ -880,7 +799,7 @@ fn dispatch(
             limits,
             work,
         } => {
-            let directory = crate::conformance::SuiteDirectory::open(&directory)?;
+            let directory = SuiteDirectory::open(&directory)?;
             let cases = serde_json::from_slice(&limits.suite_file(&directory, "cases.json")?)?;
             let report = crate::conformance::report(
                 &directory,
@@ -897,7 +816,7 @@ fn dispatch(
             expected_suite,
             limits,
         } => {
-            let directory = crate::conformance::SuiteDirectory::open(&directory)
+            let directory = SuiteDirectory::open(&directory)
                 .context("expected a conformance suite directory")?;
             let (cases, cases_id) = limits.identified(&directory, "cases.json")?;
             let (expected, evidence_id) = limits.identified(&directory, "evidence.json")?;
@@ -936,7 +855,7 @@ fn dispatch(
                     suite_id,
                     grade: &grade,
                 },
-                Decision::complete(),
+                Decision::Complete,
                 (grade.correct != grade.total).then_some(CommandFailure::ConformanceDisagreement),
             )
         }
@@ -977,19 +896,8 @@ fn dispatch(
                 })?)
             }
         }
-        Capture(CaptureMode::Stream {
-            source,
-            parent,
-            stream,
-            file,
-            access,
-            append_at,
-        }) => {
-            let db = writer()?;
-            let parent = db.resolve_head_ref(&parent)?;
-            effect.print(custody::capture_stream(
-                &db, &source, parent, stream, &file, access, append_at,
-            )?)
+        Capture(CaptureMode::Stream(args)) => {
+            effect.print(custody::capture_stream(&writer()?, args)?)
         }
         Recover(RecoverMode::Stream {
             head,
@@ -1048,9 +956,9 @@ fn dispatch(
                 .to_str()
                 .context(CommandFailure::InvalidArchivePathEncoding)?;
             let (archive, decision) = if absolute.try_exists()? {
-                (Some(reader()?.status()?), Decision::complete())
+                (Some(reader()?.status()?), Decision::Complete)
             } else {
-                (None, Decision::open(NextAction::InitializeArchive))
+                (None, Decision::Open(NextAction::InitializeArchive))
             };
             effect.send(&WorkingArchive { path, archive }, decision)
         }
@@ -1061,7 +969,7 @@ fn dispatch(
             match deposit.availability {
                 crate::store::ObjectAvailability::Withdrawn => Effect::None.send(
                     &deposit,
-                    Decision::open(NextAction::ObtainIndependentAccess),
+                    Decision::Open(NextAction::ObtainIndependentAccess),
                 ),
                 crate::store::ObjectAvailability::Available => effect.print(deposit),
             }
@@ -1102,24 +1010,22 @@ fn dispatch(
             } else {
                 let source = source.as_deref().context("snapshot source is required")?;
                 Archive::update(&db_path, |db| {
-                    let parents = db.with_read_view(|| {
-                        parent
+                    let (parents, roots) = db.with_read_view(|| {
+                        let parents = db.resolve_heads(&parent)?;
+                        let roots = root
                             .iter()
-                            .map(|r| db.resolve_head_ref(r))
-                            .collect::<Result<_>>()
+                            .map(|r| db.local_record_ref(r))
+                            .collect::<Result<BTreeSet<_>>>()?;
+                        Ok((parents, roots))
                     })?;
-                    if root.is_empty() {
+                    if roots.is_empty() {
                         return db.snapshot_id(source, parents);
                     }
                     let defaults = ArchiveLimits::default();
                     db.selected_snapshot_with_limits(
                         source,
                         parents,
-                        db.with_read_view(|| {
-                            root.iter()
-                                .map(|r| db.local_record_ref(r))
-                                .collect::<Result<_>>()
-                        })?,
+                        roots,
                         ArchiveLimits {
                             bytes: max_bytes.unwrap_or(defaults.bytes),
                             steps: max_steps.unwrap_or(defaults.steps),
@@ -1135,12 +1041,7 @@ fn dispatch(
             let db = writer()?;
             let report =
                 db.with_writer(|| db.index_search(db.resolve_head_ref(&head)?, rebuild))?;
-            let decision = if report.limited {
-                Decision::partial(NextAction::ObtainReadableInput)
-            } else {
-                Decision::complete()
-            };
-            effect.send(&report, decision)
+            effect.send(&report, Decision::coverage(report.limited))
         }
         History {
             tips,
@@ -1361,18 +1262,8 @@ fn dispatch(
                 opened.push((db, expected_head));
             }
             let inputs: Vec<_> = opened.iter().map(|(db, pin)| (db, *pin)).collect();
-            let merge = |db: &Archive| {
-                if member.is_empty() {
-                    return db.merge(&inputs, limits);
-                }
-                let (source, head) = inputs[0];
-                Ok(vec![db.merge_points(
-                    source,
-                    head,
-                    member.into_iter().collect(),
-                    limits,
-                )?])
-            };
+            let members = (!member.is_empty()).then(|| member.into_iter().collect());
+            let merge = |db: &Archive| db.merge_selected(&inputs, members, limits);
             let results = if db_path.try_exists()? {
                 merge(&writer()?)?
             } else {
@@ -1382,13 +1273,7 @@ fn dispatch(
         }
         Join { heads, limits } => {
             let db = writer()?;
-            let heads = db.with_read_view(|| {
-                heads
-                    .iter()
-                    .map(|r| db.resolve_head_ref(r))
-                    .collect::<Result<_>>()
-            })?;
-            effect.print(db.joint_snapshot_with_limits(heads, limits)?)
+            effect.print(db.joint_snapshot_with_limits(db.resolve_heads(&heads)?, limits)?)
         }
         Project {
             head,
@@ -1467,7 +1352,7 @@ fn dispatch(
             let signed = if matches!(role.as_str(), "procedure" | "readback") {
                 crate::store::InventoryReader::materialized(&db, &snapshot).deposit_derived(
                     &attestation,
-                    &mut crate::store::ReadBudget::new(evaluation::default_byte_limit()),
+                    &mut crate::store::ReadBudget::standard(),
                     None,
                 )?
             } else {

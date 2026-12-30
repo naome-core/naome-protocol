@@ -4,14 +4,8 @@ use super::{
 };
 #[cfg(feature = "cli")]
 use crate::cli::{ArgumentRules, Quantity};
-use crate::{
-    profile::{Document, Kind},
-    store::{Archive, ArchiveError, InventoryReader, Snapshot},
-    wire::Id,
-};
-use anyhow::{Result, ensure};
-use serde::Serialize;
-use std::collections::BTreeSet;
+use crate::prelude::*;
+use crate::store::{Archive, ArchiveError, InventoryReader, Snapshot};
 
 /// Evidence and argument selection for this judgement. Later snapshots require a new assessment.
 #[derive(Serialize)]
@@ -282,13 +276,7 @@ impl ReportedAssessment {
             "invalid receipt score request"
         );
         transcript.validate_interpretations()?;
-        let expected = if transcript.judgment.is_some() || document.score_only() {
-            None
-        } else if transcript.horizon_complete {
-            Some(transcript.claim_standing(None)?)
-        } else {
-            Some(Standing::Unresolved)
-        };
+        let expected = transcript.primary_standing(document)?;
         ensure!(
             transcript.result == expected
                 && document.field::<Option<Standing>>("result")? == expected,
@@ -299,19 +287,12 @@ impl ReportedAssessment {
         // A signed report can have other premises. They remain subject to
         // access and correction checks, but cannot replace a receipt link.
         let mut actual = document.inputs.iter().filter(|edge| {
-            matches!(
-                edge.role.as_str(),
-                "claim"
-                    | "policy"
-                    | "snapshot"
-                    | "argument"
-                    | "source-witness"
-                    | "dependency"
-                    | "visible-notice"
-                    | "previous-receipt"
-                    | "reassessed-from"
-                    | "required-notice"
-            )
+            document.receipt_context(&edge.role)
+                || document.historical(edge)
+                || matches!(
+                    edge.role.as_str(),
+                    "claim" | "policy" | "snapshot" | "argument" | "source-witness"
+                )
         });
         ensure!(
             super::receipt_links(head, &query, &transcript, previous)
@@ -384,7 +365,7 @@ impl Archive {
         &self,
         mut view: Option<InventoryReader<'_>>,
         id: Id,
-    ) -> Result<(Document, Snapshot, RebuiltReceipt)> {
+    ) -> Result<(Document, Snapshot, RebuiltReceipt, Documents)> {
         debug_assert!(!self.db.is_autocommit());
         let recorded = match view.as_mut() {
             Some(view) => view.read(id)?,
@@ -399,15 +380,9 @@ impl Archive {
             Some(view) => view.receipt_horizon(head)?,
             None => self.local_receipt_horizon(head)?,
         };
-        let replay = rebuild_receipt(
-            self,
-            &historical,
-            head,
-            query,
-            &recorded,
-            &mut ReadInventory::default(),
-        )?;
-        Ok((recorded, historical, replay))
+        let mut inventory = ReadInventory::default();
+        let replay = rebuild_receipt(self, &historical, head, query, &recorded, &mut inventory)?;
+        Ok((recorded, historical, replay, inventory.documents))
     }
 
     /// Rebuild a source receipt in the selected custody view before issuing a derivative.
@@ -415,7 +390,7 @@ impl Archive {
         &self,
         view: &Snapshot,
         id: Id,
-    ) -> Result<(Document, Snapshot, RebuiltReceipt)> {
+    ) -> Result<(Document, Snapshot, RebuiltReceipt, Documents)> {
         let checked = self.rebuild_in_view(Some(InventoryReader::materialized(self, view)), id)?;
         ensure!(
             checked.2.identity == id,
@@ -436,7 +411,7 @@ impl Archive {
 
     fn replay_receipt(&self, view: Option<InventoryReader<'_>>, id: Id) -> Result<ReceiptReplay> {
         self.with_read_view(|| {
-            let (recorded, _, replay) = self.rebuild_in_view(view, id)?;
+            let (recorded, _, replay, _) = self.rebuild_in_view(view, id)?;
             let head = replay.head;
             Ok(ReceiptReplay {
                 id,

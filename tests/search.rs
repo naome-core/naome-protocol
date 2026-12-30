@@ -83,7 +83,7 @@ fn independent_full_reference_and_pages_agree_on_typed_filters() -> Result<()> {
             label,
             json!({
                 "nested/a.b":[{"0":n-305, "": n%2==0}, {"v":null}],
-                "line":text, "id":format!("row{n}"), "note":"separate words",
+                "line":text, "id":format!("row{n}"), "note":"separate words ΟΣ low17",
             }),
             vec![],
         )?;
@@ -110,6 +110,8 @@ fn independent_full_reference_and_pages_agree_on_typed_filters() -> Result<()> {
         }),
         (json!({"text":{"phrase":"signal separate"}}), |_| false),
         (json!({"text":{"term":"caf"}}), |_| false),
+        (json!({"text":{"phrase":"words οσ low17"}}), |_| true),
+        (json!({"text":{"term":"ος"}}), |_| false),
         (
             json!({"field":{"path":["line"],"test":{"text":{"prefix":"row"}}}}),
             |_| false,
@@ -360,7 +362,10 @@ fn exact_decimal_boundaries_do_not_round_or_expand_exponents() -> Result<()> {
                 expected[from..].iter().copied().collect(),
                 "{number}"
             );
-            let q = query(&format!(r#"{{"eq":{number}}}"#))?;
+            let mut q = query(&format!(r#"{{"eq":{number}}}"#))?;
+            // Equal magnitudes and long decimal prefixes can share an index key.
+            // A false positive on the first page must not hide a later exact hit.
+            q.budget = 1;
             assert_eq!(ids(&collect(&db, head, &q, status)?), [expected[i]].into());
         }
     }
@@ -860,7 +865,7 @@ fn exchange_omissions_point_reads_and_supplements_do_not_share_indexes_or_grants
 fn reconstructed_backlinks_do_not_widen_a_partially_admitted_parent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = Archive::memory()?;
-    let method = record(&source, Kind::Profile, "method", json!({}), vec![])?;
+    let method = record(&source, Kind::Question, "method", json!({}), vec![])?;
     let mut plans = BTreeSet::new();
     for i in 0..5 {
         plans.insert(record(
@@ -868,7 +873,7 @@ fn reconstructed_backlinks_do_not_widen_a_partially_admitted_parent() -> Result<
             Kind::Plan,
             &format!("plan {i}"),
             json!({}),
-            vec![link("uses", method)],
+            vec![link("uses", method), link("question", method)],
         )?);
     }
     let head = source.snapshot_id("data", Default::default())?;
@@ -884,10 +889,21 @@ fn reconstructed_backlinks_do_not_widen_a_partially_admitted_parent() -> Result<
     )?;
     let db = Archive::memory()?;
     db.merge_head(&Archive::open_for_read(&file)?, head)?;
+    let inquiry = |budget| {
+        serde_json::to_value(db.question(head, method, budget, None)?).map_err(anyhow::Error::from)
+    };
+    let before = [1, 3, 10].map(inquiry);
     db.merge_head(&source, child)?;
     // The full child reconstructed the parent's immutable graph. Its
     // admission still does not supply the parent's missing owners.
     assert_eq!(db.custody_head(head)?.opaque, 0);
+    for (budget, prior) in [1, 3, 10].into_iter().zip(before) {
+        assert_eq!(
+            inquiry(budget)?,
+            prior?,
+            "changed question at budget {budget}"
+        );
+    }
     for &plan in &plans {
         assert!(db.read(head, plan, "read").is_err());
         db.read(child, plan, "read")?;
@@ -973,6 +989,62 @@ fn incomplete_or_damaged_postings_do_not_certify_an_empty_result() -> Result<()>
         ids(&collect(&db, other, &query, SearchIndex::Ready)?),
         [id].into()
     );
+    Ok(())
+}
+
+#[test]
+fn corrupt_originals_abort_search_and_publication_until_repaired() -> Result<()> {
+    use naome_protocol::store::ArchiveError::ArchiveReadFailed;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("evidence.nao");
+    let db = Archive::open(&path)?;
+    let grant = db
+        .blob(
+            br#"{"purposes":["read","lab"],"version":1}"#,
+            Id::blob(PUBLIC),
+        )?
+        .id;
+    let observation = db.document(
+        &Document::new(Kind::Occurrence, "station", "s", json!({}), vec![])?,
+        grant,
+    )?;
+    let head = db.snapshot_id("fieldwork", Default::default())?;
+    let query = request(json!({"subject":"station"}))?;
+    let sql = rusqlite::Connection::open(&path)?;
+    for original in [observation, grant] {
+        let bytes = db.resolve(head, original, "read")?;
+        sql.execute("UPDATE objects SET data=x'00' WHERE id=?", [original])?;
+        let before = std::fs::read(&path)?;
+        for error in [
+            db.search(head, &query, None).unwrap_err(),
+            db.index_search(head, false).unwrap_err(),
+        ] {
+            assert_eq!(error.downcast_ref(), Some(&ArchiveReadFailed));
+        }
+        #[cfg(feature = "cli")]
+        {
+            let cli = cli::Cli(&path, dir.path());
+            for output in [
+                cli.stdin(&["search", "-"], &serde_json::to_vec(&query)?)?,
+                cli.invoke(&["index", "--head", "@"])?,
+            ] {
+                let issue = cli::failure(&output)?;
+                assert_eq!(issue["code"], "archive_read_failed");
+                assert_eq!(issue["next_action"], "verify_source_archive");
+                assert!(!issue.to_string().contains(&original.to_string()));
+            }
+        }
+        assert_eq!(before, std::fs::read(&path)?);
+        sql.execute(
+            "UPDATE objects SET data=? WHERE id=?",
+            rusqlite::params![bytes, original],
+        )?;
+        db.index_search(head, false)?;
+        assert_eq!(
+            ids(&db.search(head, &query, None)?.hits),
+            [observation].into()
+        );
+    }
     Ok(())
 }
 

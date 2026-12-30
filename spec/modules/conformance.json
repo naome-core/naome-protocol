@@ -1,6 +1,7 @@
 {
   "rules": {
     "conformance": {
+      "arguments": "Compare method and basis exactly to the corresponding ArgumentEvidence. Require both fields in the key, including explicit null for an absent method or an argument without an established basis. A null value never matches a named method or an established basis.",
       "checks": "Within each argument's check range, match every required entry to a distinct check with the same test and status and all listed input IDs. Accept any complete assignment regardless of order, even for overlapping input sets. Decode each expected and submitted branch as ReceiptBranch. Compare their typed values and preserve multiplicity across branches. Reject extra or contradictory instances, including checks outside their argument. A signed-tests assessment can use a protocol test name. Match a local check to its adjudicated entry within the argument. Its first input identifies the signed assessment or the claim awaiting a check. A visible notice as first input still requires a notice witness. Other tests may supplement the evidence. Include argument IDs, check inputs and each citation's record and source in dependencies.",
       "disagreements": "For an evidence mismatch report the first failed comparison per case in evidence_failures, independently of verdict differences. Each EvidenceFailure has a code. A check index counts from zero in the submitted receipt. A null branch-count argument denotes the total across all arguments. Missing and unexpected tasks use their complete OpenTaskKey, without display messages.",
       "documents": {
@@ -223,7 +224,14 @@
             "type": "array"
           },
           "basis": {
-            "$ref": "#/$defs/WarrantBasis"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WarrantBasis"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "case_attribution_missing": {
             "type": "boolean"
@@ -235,7 +243,7 @@
             "$ref": "#/$defs/Id"
           },
           "method": {
-            "type": "string"
+            "$ref": "#/$defs/NullableString"
           },
           "qualitative_only": {
             "type": "boolean"

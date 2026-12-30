@@ -1,0 +1,4 @@
+kind: change
+body: Registered interpretations can use a checked score from each argument. Disagreement across corrections returns unknown. A score-only claim still carries no scientific verdict.
+custom:
+  area: Scientific interpretations

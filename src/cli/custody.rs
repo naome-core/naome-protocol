@@ -1,8 +1,7 @@
 //! Bounded custody commands for independently pinned lab lineages.
 use super::*;
+use crate::prelude::*;
 use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Position};
-use anyhow::Context;
-use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const JSON_LIMIT: usize = 64 * 1024;
 
@@ -44,11 +43,11 @@ pub(super) enum Command {
         #[arg(long)]
         manifest: bool,
     },
-    /// Trace structural dependencies or corrections across pinned archives [{head,db}].
-    /// Use review for the scientific assessment of a receipt.
-    /// An open result gives a reason code. source_errors identifies heads whose archive could not be opened.
+    /// Trace links or corrections across pinned archives. Use review to assess a receipt.
+    ///
+    /// Supply [{head,db}]. Inspect the reason for open results and source_errors for inaccessible archives.
     #[command(add = Contract::independent("CustodyReview")
-        .when("receipt", Contract::new(ArchiveAccess::CreateOrWrite, Effect::ReceiptSaved, Retry::RepeatIdentical, "SavedCustodyReview")))]
+        .when("receipt", Contract::update(Effect::ReceiptSaved, "SavedCustodyReview")))]
     Trace {
         /// JSON federation file, or - for standard input.
         #[arg(add = FileRole::Json { schema: "CustodySources" })]
@@ -66,7 +65,7 @@ pub(super) enum Command {
     },
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     struct Input {
         id: Id,
         access: Id,
@@ -74,7 +73,7 @@ crate::profile::unique_json::json_object! {
         file: PathBuf,
     }
 }
-crate::profile::unique_json::json_object! {
+json_object! {
     struct Locator {
         head: Id,
         db: PathBuf,
@@ -110,20 +109,30 @@ pub(super) struct StreamProgress {
     end_offset: u64,
 }
 
-pub(super) fn capture_stream(
-    db: &Archive,
-    source: &str,
-    initial: Id,
+#[derive(clap::Args)]
+pub(super) struct StreamArguments {
+    #[arg(add = ByteRange::SOURCE)]
+    source: String,
     stream: Id,
-    file: &Path,
-    access: Option<Id>,
+    #[arg(add = FileRole::Bytes)]
+    file: PathBuf,
+    #[arg(long)]
+    parent: HeadRef,
+    /// Continue at this exact byte offset. Without it, the stream must be empty at the parent.
+    #[arg(long, add = Quantity::BYTES, implicit = 0)]
     append_at: Option<u64>,
-) -> Result<StreamCapture> {
+    /// Block access policy. Defaults to the stream descriptor’s policy at the parent head.
+    #[arg(long, implicit = "stream_policy")]
+    access: Option<Id>,
+}
+
+pub(super) fn capture_stream(db: &Archive, args: StreamArguments) -> Result<StreamCapture> {
+    let initial = db.resolve_head_ref(&args.parent)?;
+    let stream = args.stream;
     let mut parent = initial;
-    let stream_access = db.custody_stream_access(initial, stream)?;
-    let access = access.unwrap_or(stream_access);
-    let start = db.custody_stream_end(initial, stream)?;
-    let expected = append_at.unwrap_or(0);
+    let (stream_access, start, prefix) = db.stream_tail(initial, stream)?;
+    let access = args.access.unwrap_or(stream_access);
+    let expected = args.append_at.unwrap_or(0);
     ensure!(
         expected == start,
         CommandFailure::StreamOffsetMismatch {
@@ -131,13 +140,7 @@ pub(super) fn capture_stream(
             end_offset: start
         }
     );
-    let reader = BufReader::new(File::open(file)?);
-    let partial = (start % BLOCK as u64) as usize;
-    let prefix = if partial == 0 {
-        Vec::new()
-    } else {
-        db.custody_range(initial, stream, start - partial as u64, partial)?
-    };
+    let reader = BufReader::new(File::open(args.file)?);
     let mut committed = start;
     let result = (|| {
         let mut items = Vec::new();
@@ -152,7 +155,7 @@ pub(super) fn capture_stream(
                 items.push(item);
                 block += 1;
                 if items.len() == BATCH_BYTES / BLOCK {
-                    parent = db.custody_append(source, Some(parent), &items)?.head;
+                    parent = db.custody_append(&args.source, Some(parent), &items)?.head;
                     committed = end;
                     items.clear();
                 }
@@ -160,7 +163,7 @@ pub(super) fn capture_stream(
             })?;
         ensure!(length > 0, CommandFailure::EmptyStream);
         if !items.is_empty() {
-            parent = db.custody_append(source, Some(parent), &items)?.head;
+            parent = db.custody_append(&args.source, Some(parent), &items)?.head;
         }
         Ok(StreamCapture {
             head: parent,
@@ -195,43 +198,26 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
             budget,
         } => {
             let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, JSON_LIMIT)?)?;
+            let federation = Federation::new(locators.iter().map(|l| l.head).collect())
+                .context(CommandFailure::InvalidFederation)?;
             ensure!(
-                (1..=Federation::MAX_HEADS).contains(&locators.len()),
+                federation.heads.len() == locators.len(),
                 CommandFailure::InvalidFederation
             );
-            let heads: BTreeSet<_> = locators.iter().map(|l| l.head).collect();
-            ensure!(
-                heads.len() == locators.len(),
-                CommandFailure::InvalidFederation
-            );
-            let federation = Federation::new(heads)?;
             let mut stores = Vec::new();
             let mut source_errors = BTreeMap::new();
             for loc in locators {
                 match Archive::open_verified(&loc.db, loc.head, Default::default()) {
                     Ok((db, _)) => stores.push((db, loc.head)),
                     Err(error) => {
-                        let code = if let Some(condition) =
-                            error.downcast_ref::<crate::store::ArchiveError>()
-                        {
-                            json!(condition)
-                        } else if let Some(reason) =
-                            error.downcast_ref::<crate::store::ArchiveFailure>()
-                        {
-                            json!(reason)
-                        } else {
-                            json!("archive_open_failed")
-                        };
+                        let code = error::archive_issue(&error)
+                            .map_or_else(|| json!("archive_open_failed"), |(code, _)| code);
                         source_errors.insert(loc.head, code);
                     }
                 }
             }
             let pins: Vec<_> = stores.iter().map(|(a, id)| (a, *id)).collect();
-            let report = if corrections {
-                federation.corrections(&pins, target, budget)?
-            } else {
-                federation.review(&pins, target, budget)?
-            };
+            let report = federation.trace(&pins, target, budget, corrections)?;
             let decision = Decision::routing(report.outcome, report.budget);
             let response = ReviewResponse {
                 report: &report,
@@ -292,7 +278,7 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
                         );
                         (Id::record(&bytes), decoded.access, None)
                     }
-                    None => (Id::blob(&bytes), access.unwrap_or(Id::blob(PUBLIC)), None),
+                    None => (Id::blob(&bytes), access.unwrap_or(*PUBLIC_ID), None),
                 };
                 if let Some(expected) = expected {
                     ensure!(
@@ -318,7 +304,7 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
         Command::Receipt { id } => {
             use serde::Deserialize;
             let bytes = reader()?.custody_receipt(id)?;
-            let data = crate::profile::unique_json::from_slice(&bytes)?;
+            let data = unique_json::from_slice(&bytes)?;
             let outcome = crate::store::custody::ReviewOutcome::deserialize(&data)?;
             let budget = usize::deserialize(&data["budget"])?;
             effect.send(&data, Decision::routing(outcome, budget))
@@ -329,16 +315,7 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
                 effect.print(db.at_head(&head, |head| db.snapshot_manifest(head))?)
             } else {
                 let descriptor = db.at_head(&head, |head| db.custody_head(head))?;
-                let decision = if descriptor.missing > 0
-                    || !descriptor.unresolved.is_empty()
-                    || descriptor.opaque > 0
-                    || descriptor.restricted
-                {
-                    Decision::partial(NextAction::ObtainReadableInput)
-                } else {
-                    Decision::complete()
-                };
-                effect.send(&descriptor, decision)
+                effect.send(&descriptor, Decision::coverage(descriptor.limited()))
             }
         }
     }

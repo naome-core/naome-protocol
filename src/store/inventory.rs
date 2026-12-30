@@ -1,8 +1,6 @@
 //! Snapshot commitment and authenticated inventory traversal.
-use crate::wire::Id;
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use super::ArchiveError::{InvalidSnapshotParent, InvalidSourceName, TooManyParents};
+use crate::prelude::*;
 
 pub const MAX_MANIFEST_PARENTS: usize = 64;
 /// UTF-8 bytes in the source label of a custody lineage or snapshot.
@@ -11,28 +9,25 @@ pub const MAX_SOURCE_BYTES: usize = 256;
 pub(super) fn validate_source(source: &str) -> Result<()> {
     ensure!(
         (1..=MAX_SOURCE_BYTES).contains(&source.len()),
-        super::ArchiveError::InvalidSourceName
+        InvalidSourceName
     );
     Ok(())
 }
 
-pub(super) fn validate_parents(parents: &BTreeSet<Id>) -> Result<()> {
-    ensure!(
-        parents.len() <= MAX_MANIFEST_PARENTS,
-        super::ArchiveError::TooManyParents
-    );
+pub(super) fn validate_parents(parents: &IdSet) -> Result<()> {
+    ensure!(parents.len() <= MAX_MANIFEST_PARENTS, TooManyParents);
     ensure!(
         parents.iter().all(|id| id.blob_digest().is_some()),
-        super::ArchiveError::InvalidSnapshotParent
+        InvalidSnapshotParent
     );
     Ok(())
 }
 
 /// Seal groups of declared parents until they fit in one manifest.
 pub(super) fn bound_parents(
-    mut parents: BTreeSet<Id>,
-    mut seal_group: impl FnMut(BTreeSet<Id>) -> Result<Id>,
-) -> Result<BTreeSet<Id>> {
+    mut parents: IdSet,
+    mut seal_group: impl FnMut(IdSet) -> Result<Id>,
+) -> Result<IdSet> {
     while parents.len() > MAX_MANIFEST_PARENTS {
         let layer: Vec<_> = parents.into_iter().collect();
         parents = BTreeSet::new();
@@ -51,7 +46,7 @@ pub(super) fn bound_parents(
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub source: String,
-    pub parents: BTreeSet<Id>,
+    pub parents: IdSet,
     pub inventory: Id,
     pub count: u64,
     pub custody: Id,

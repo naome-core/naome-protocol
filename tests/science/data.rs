@@ -394,3 +394,84 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
     unresolved(&study.db, head, &too_deep, Problem::Depth)?;
     Ok(())
 }
+
+#[test]
+fn an_agent_defined_echo_span_requires_ordered_boundaries_and_a_score_reference() -> Result<()> {
+    let (mut study, ticks, unit) = Study::with_unit([1, 2])?;
+    let later = study.program(
+        &[("echo", ticks), ("onset", ticks)],
+        json!({"type":"rule","steps":[{"op":"input","name":"echo"},
+            {"op":"input","name":"onset"},{"op":"greater","left":0,"right":1}]}),
+        vec![],
+    )?;
+    let part = study.define(
+        json!({"type":"relation","role":"in-score",
+        "from":"derivation","to":"plan","meaning":"locates an echo in a performance"}),
+        vec![],
+    )?;
+    let score = study.put(Kind::Plan, json!({"title":"Canon for three bells"}), vec![])?;
+    let span = study.define(
+        json!({"type":"structure"}),
+        vec![
+            named("field-type", "onset", ticks),
+            named("field-type", "echo", ticks),
+            link("validator", later),
+            named("relation-type", "in-score", part),
+        ],
+    )?;
+    let delay = study.program(
+        &[("span", span)],
+        json!({"type":"method","steps":[
+            {"op":"input","name":"span"},{"op":"field","record":0,"name":"echo"},
+            {"op":"field","record":0,"name":"onset"},{"op":"subtract","left":1,"right":2}
+        ]}),
+        vec![link("result-type", ticks)],
+    )?;
+    let make = |echo, target| {
+        let mut edges = vec![
+            link("type", span),
+            named("field", "onset", study.number(unit, 4)?),
+            named("field", "echo", study.number(unit, echo)?),
+        ];
+        if let Some(id) = target {
+            edges.extend([
+                named("relation-type", "in-score", part),
+                link("in-score", id),
+            ]);
+        }
+        let object = study.put(Kind::Derivation, json!({}), edges)?;
+        study.derive(delay, &[("span", object)])
+    };
+    let valid = make(9, Some(score))?;
+    let equal = make(4, Some(score))?;
+    let missing = make(5, None)?;
+    let unrelated = make(5, Some(study.number(unit, 2)?))?;
+    let admitted = study.policy(None)?;
+    let denied = study.policy(Some(later))?;
+    let head = study.db.snapshot_id("new object", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, head)?;
+    let run = |input, budget| peer.compute(head, admitted, input, None, budget);
+    let result = run(valid, 1000)?;
+    assert_eq!(json!(result.value)["value"], json!([5, 2]));
+    assert_eq!(result.sources.len(), 2);
+    assert!(
+        [span, delay, later, part]
+            .iter()
+            .all(|id| result.definitions.contains(id))
+    );
+    assert_eq!(
+        study
+            .db
+            .compute(head, admitted, valid, None, result.operations)?,
+        result
+    );
+    rejects(run(valid, result.operations - 1), Problem::Budget)?;
+    rejects(run(equal, 1000), Problem::Prerequisite)?;
+    rejects(run(unrelated, 1000), Problem::Prerequisite)?;
+    rejects(run(missing, 1000), Problem::Invalid)?;
+    rejects(
+        peer.compute(head, denied, valid, None, 1000),
+        Problem::Unadmitted(later),
+    )
+}

@@ -1,12 +1,9 @@
 use super::{AssessmentReport, MAX_EVALUATION_BYTE_LIMIT, Query, ReadInventory, Receipt};
+use crate::prelude::*;
 use crate::{
-    profile::{Document, PROFILE, PROFILE_ID},
+    profile::{PROFILE, PROFILE_ID},
     store::{Archive, InventoryReader},
-    wire::Id,
 };
-use anyhow::Result;
-use serde::Serialize;
-use std::collections::BTreeMap;
 
 /// Successful decodes and reused records in notice discovery. These counters do
 /// not include inventory witnesses, permission checks or later evidence reads.
@@ -64,7 +61,7 @@ struct CachedRecord {
 #[derive(Default)]
 pub(super) struct CoverageCache {
     records: BTreeMap<Id, CachedRecord>,
-    profile_verified: Option<bool>,
+    profile_verified: bool,
     work: NoticeScanWork,
     revision: Option<(i64, i64, i64)>,
 }
@@ -86,7 +83,7 @@ impl CoverageCache {
             self.records.retain(|_, entry| entry.document.is_some());
         }
         self.revision = Some((data, deposits, withdrawn));
-        self.profile_verified = None;
+        self.profile_verified = false;
         self.work = NoticeScanWork::default();
         Ok(())
     }
@@ -110,18 +107,19 @@ impl CoverageCache {
             && horizon
                 .readable(id)
                 .is_ok_and(|access| access == entry.access)
-            && *self.profile_verified.get_or_insert_with(|| {
-                horizon
+            && (self.profile_verified
+                || horizon
                     .resolve(*PROFILE_ID)
-                    .is_ok_and(|(raw, _)| raw == PROFILE)
-            })
+                    .is_ok_and(|(raw, _)| raw == PROFILE))
         {
+            self.profile_verified = true;
             self.work.reused_records += 1;
             self.work.reused_record_bytes += bytes;
             return Ok(document);
         }
 
-        let (document, access) = horizon.read_with_binding(id)?;
+        let (document, access) =
+            Archive::read_checked(id, &mut self.profile_verified, |key| horizon.resolve(key))?;
         self.records.insert(
             id,
             CachedRecord {

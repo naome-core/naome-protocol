@@ -1,10 +1,9 @@
 //! Closed, deterministic functions on the same typed boundary as native programs.
 //! Each invocation gets fresh memory, no host imports and a shared fuel allowance.
 use super::{
-    Engine, Fraction, Id, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Problem::*, Type, Value, check_record,
+    Engine, Fraction, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Problem::*, Type, Value, check_record,
 };
-use crate::profile::unique_json;
-use anyhow::{Context, Result, bail, ensure};
+use crate::prelude::*;
 use std::sync::Arc;
 use wasmi::{
     CompilationMode, Config, EnforcedLimits, ExternType, Instance, Store, StoreLimitsBuilder,
@@ -185,9 +184,7 @@ impl Module {
             space: grant.pages * PAGE,
             steps: engine.remaining(),
         };
-        let framed = args
-            .iter()
-            .try_for_each(|arg| input.frame(engine, arg, engine.grants.limits.depth));
+        let framed = args.iter().try_for_each(|arg| input.frame(engine, arg, 0));
         engine.spend(engine.remaining() - input.steps)?;
         framed?;
         let usage = engine.trace.wasm.entry(id).or_insert(super::WasmUse {
@@ -279,7 +276,7 @@ impl Module {
             Type::Vocabulary(_) => engine
                 .symbol(schema, std::str::from_utf8(data).context(bad)?)
                 .context(bad),
-            Type::Quantity { .. } => {
+            Type::Quantity(..) => {
                 ensure!(data.len() == 16, bad);
                 let n = i64::from_le_bytes(data[..8].try_into()?);
                 let d = i64::from_le_bytes(data[8..].try_into()?);
@@ -337,6 +334,7 @@ impl Frames {
     }
 
     fn frame(&mut self, engine: &Engine<'_>, value: &Value, depth: usize) -> Result<()> {
+        ensure!(engine.meter.depth.permits(depth), Depth);
         let start = self.data.len();
         self.append(&[0; 4])?;
         match value {
@@ -356,12 +354,12 @@ impl Frames {
                 self.append(&(constructor.len() as u32).to_le_bytes())?;
                 self.append(constructor.as_bytes())?;
                 for child in args.iter() {
-                    self.frame(engine, child, depth.checked_sub(1).context(Depth)?)?;
+                    self.frame(engine, child, depth + 1)?;
                 }
             }
             Value::Group { .. } => {
                 for item in engine.group(value)?.iter() {
-                    self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
+                    self.frame(engine, item, depth + 1)?;
                 }
             }
             _ => bail!(Incompatible),

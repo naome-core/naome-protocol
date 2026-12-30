@@ -1,12 +1,10 @@
 //! Handle one assessment per JSON line on a single open archive.
 use super::{Decision, Effect, report::write_line};
+use crate::prelude::*;
 use crate::{
     evaluation::{AssessmentSession, Query, QueryInput},
     store::Archive,
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use std::io::{BufRead, Read, Write};
 
 pub(super) const LINE_LIMIT: u64 = 64 * 1024;
@@ -15,7 +13,7 @@ pub(super) const LINE_LIMIT: u64 = 64 * 1024;
 #[error("session request exceeds {LINE_LIMIT} bytes")]
 pub(super) struct RequestTooLarge;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     struct SessionRequest {
         head: Id,
         query: QueryInput,

@@ -1,9 +1,8 @@
 //! Offline access to the indexed edition. Names never select filesystem paths.
-use crate::{SPECIFICATION, wire::Id};
-use anyhow::{Context, Result, ensure};
+use crate::SPECIFICATION;
+use crate::prelude::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 
 macro_rules! modules {
     ($($name:literal),+ $(,)?) => {
@@ -48,7 +47,7 @@ fn verify(data: &[u8], pin: &Value) -> Result<()> {
 
 fn merge(target: &mut Value, part: Value) -> Result<()> {
     let (Value::Object(target), Value::Object(part)) = (target, part) else {
-        anyhow::bail!("conflicting specification definitions")
+        bail!("conflicting specification definitions")
     };
     for (key, value) in part {
         if let Some(old) = target.get_mut(&key) {

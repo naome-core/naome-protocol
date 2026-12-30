@@ -110,9 +110,8 @@ fn shape(file: &str, ty: &Type) -> Value {
         "Position" if matches!(file, "store/custody" | "cli/custody") => {
             reference("StreamPosition")
         }
-        "Resources" if file == "comparison" => reference("Costs"),
         "K" => reference("OpenTaskKey"),
-        "A" | "SelectedArguments" => {
+        "A" | "SelectedArguments" | "IdSet" => {
             json!({"type":"array","uniqueItems":true,"items":reference("Id")})
         }
         "Option" => json!({"anyOf":[elem(),{"type":"null"}]}),
@@ -157,7 +156,7 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
         let optional = ty.get("anyOf").is_some();
         let decode = attrs.get("deserialize_with").map(String::as_str);
         match decode {
-            Some("identity_field") => ty = ty["anyOf"][0].take(),
+            Some("present_field") => ty = ty["anyOf"][0].take(),
             Some("tokens") => {
                 ty = json!({"type":"object","minProperties":1,"additionalProperties":reference("Hex")})
             }
@@ -170,11 +169,11 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
                 | "Fraction::optional"
                 | "classifications"
                 | "present_reports"
-                | "crate::profile::unique_json::buffered"
-                | "crate::profile::unique_json::named"
-                | "crate::profile::unique_json::set"
-                | "crate::profile::unique_json::sets"
-                | "crate::profile::unique_json::value",
+                | "unique_json::buffered"
+                | "unique_json::named"
+                | "unique_json::set"
+                | "unique_json::sets"
+                | "unique_json::value",
             )
             | None => (),
             _ => panic!("unhandled decoder {decode:?}"),
@@ -212,7 +211,7 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
     json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
 }
 
-// The two vocabulary! declarations supply their exact wire tags before each variant.
+// The vocabulary! declarations supply their exact wire tags before each variant.
 type Vocabulary = (String, String, Vec<(String, Variant)>);
 fn vocabulary(input: ParseStream<'_>) -> syn::Result<Vocabulary> {
     input.parse::<syn::Visibility>()?;
@@ -344,7 +343,7 @@ fn variants(
 fn share_shapes(defs: &mut Value, owners: &mut BTreeMap<&'static str, &'static str>) {
     let common = [
         ("encoding", "IdList", syn::parse_quote!(Vec<Id>)),
-        ("encoding", "IdSet", syn::parse_quote!(BTreeSet<Id>)),
+        ("encoding", "IdSet", syn::parse_quote!(IdSet)),
         ("encoding", "StringList", syn::parse_quote!(Vec<String>)),
         ("encoding", "StringSet", syn::parse_quote!(BTreeSet<String>)),
         ("encoding", "IndexList", syn::parse_quote!(Vec<usize>)),
@@ -526,7 +525,7 @@ pub fn generate(
         (
             "assessment",
             "projection",
-            "DisclosureSelection DisclosureField DisclosureSource",
+            "DisclosureSelection DisclosureField DisclosureSource Preservation",
         ),
         (
             "cli",
@@ -608,8 +607,8 @@ pub fn generate(
             "science/evidence",
             "EmbeddingTest Identities Comparison Boundary Position Projection Test RecordInput Ranges",
         ),
-        ("science", "science/program", "Body Binary Op"),
-        ("science", "science/definition", "Definition"),
+        ("science", "science/program", "Body Binary FoldArgs Op"),
+        ("science", "science/definition", "Checker Definition"),
         (
             "science",
             "execution",
@@ -634,7 +633,7 @@ pub fn generate(
         (
             "science",
             "review",
-            "ReviewRequest Case OriginExpectation ReviewStanding Review ReviewRow Rejection RejectionCode",
+            "ReviewRequest Commitment Case OriginExpectation ReviewStanding Review ReviewRow Rejection RejectionCode",
         ),
     ] {
         let src = std::fs::read_to_string(format!("src/{file}.rs")).unwrap();

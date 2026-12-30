@@ -1,18 +1,18 @@
 //! Root-scoped dependency routing. Scientific adjudication requires its own profile and evidence.
 use super::*;
 use crate::evaluation::{correction::Notice, dependency_correction::DependencyCorrection};
-use crate::store::scalar;
-use std::collections::VecDeque;
+use crate::store::BreadthFirst;
+use ReviewOpenReason::*;
 
 #[derive(Serialize, Deserialize)]
 pub struct Federation {
-    pub heads: BTreeSet<Id>,
+    pub heads: IdSet,
 }
 impl Federation {
     pub const MAX_HEADS: usize = 64;
     pub const BUDGET: std::ops::RangeInclusive<usize> = 1..=100_000;
 
-    pub fn new(heads: BTreeSet<Id>) -> Result<Self> {
+    pub fn new(heads: IdSet) -> Result<Self> {
         ensure!(
             (1..=Self::MAX_HEADS).contains(&heads.len()),
             "invalid federation size"
@@ -53,22 +53,22 @@ pub enum ReviewOpenReason {
 #[derive(Serialize)]
 pub struct Review {
     pub correction_search: bool,
-    pub notices: BTreeSet<Id>,
+    pub notices: IdSet,
     pub view: Id,
-    pub heads: BTreeSet<Id>,
+    pub heads: IdSet,
     pub evaluator: &'static str,
     pub target: Id,
     pub budget: usize,
     #[serde(flatten)]
     pub outcome: ReviewOutcome,
-    pub dependents: BTreeSet<Id>,
+    pub dependents: IdSet,
     pub io: PageIo,
 }
 
 // The index includes evidence edges for candidate lookup. Only declared endpoints
 // route a known correction; a calibrated use also relies on the correction and its signing evidence.
 struct NoticeRoute {
-    endpoints: Option<BTreeSet<Id>>,
+    endpoints: Option<IdSet>,
     calibration: Option<(Id, String)>,
 }
 
@@ -84,7 +84,7 @@ impl NoticeRoute {
             let mut endpoints = notice.target_endpoints();
             endpoints.insert(source);
             Some(endpoints)
-        } else if matches!(notice.action(), Some("withdraw" | "replace" | "challenge")) {
+        } else if notice.action().is_some() {
             let endpoints = notice.target_endpoints();
             ensure!(!endpoints.is_empty(), "missing notice target");
             Some(endpoints)
@@ -98,58 +98,47 @@ impl NoticeRoute {
     }
 }
 
-impl Archive {
-    fn calibration_attestations(
-        &self,
-        h: &Head,
-        tree: &mut Tree<'_>,
-        correction: Id,
-        scope: &str,
-        remaining: &mut usize,
-    ) -> Result<Vec<Id>> {
-        ensure!(*remaining > 0, ReviewOpenReason::BudgetExhausted);
-        *remaining -= 1;
-        let candidates = tree
-            .complete_links(h.tree, "r", correction, remaining)?
-            .context(ReviewOpenReason::BudgetExhausted)?;
-        let mut signatures = Vec::new();
-        for candidate in candidates.into_iter().filter(|id| id.is_record()) {
-            let (bytes, _) = self.read_member(tree, h, candidate, "read")?;
-            let doc = Document::decode(&crate::wire::Record::decode(&bytes)?)?;
-            if doc
-                .attested_by(correction, scope, "calibration", None)
-                .is_ok()
-            {
-                signatures.push(candidate);
-            }
-        }
-        Ok(signatures)
+// Keep each authenticated tree, descriptor and payload reader on the same pin.
+struct Source<'a> {
+    archive: &'a Archive,
+    head: Head,
+    tree: Tree<'a>,
+}
+
+fn step(remaining: &mut usize) -> Result<()> {
+    *remaining = remaining.checked_sub(1).context(BudgetExhausted)?;
+    Ok(())
+}
+
+impl Source<'_> {
+    fn contains(&mut self, id: Id, remaining: &mut usize) -> Result<bool> {
+        step(remaining)?;
+        Ok(self.tree.get(self.head.tree, &object(id))?.is_some())
     }
 
-    pub(super) fn check_withdrawals(
-        &self,
-        h: &Head,
-        tree: &mut Tree<'_>,
-        budget: usize,
-    ) -> Result<usize> {
+    fn document(&mut self, id: Id) -> Result<Document> {
+        let (bytes, _) = self
+            .archive
+            .read_member(&mut self.tree, &self.head, id, "read")?;
+        Document::decode(&crate::wire::Record::decode(&bytes)?)
+    }
+
+    fn links(&mut self, direction: &str, id: Id, remaining: &mut usize) -> Result<Vec<Id>> {
+        self.tree
+            .complete_links(self.head.tree, direction, id, remaining)?
+            .context(BudgetExhausted)
+    }
+
+    fn check_withdrawals(&mut self, remaining: &mut usize) -> Result<()> {
         // Custody is live: a pinned inventory alone does not prove continued availability.
         let sql =
             "SELECT object FROM custody_withdrawal_log WHERE serial>0 ORDER BY serial LIMIT ?";
-        let mut statement = self.db.prepare_cached(sql)?;
-        let mut rows = statement.query(params![
-            budget.saturating_add(1).min(i64::MAX as usize) as i64
-        ])?;
-        let mut checked = 0;
-        while let Some(row) = rows.next()? {
-            checked += 1;
-            let id: Id = row.get::<_, Id>(0)?;
-            ensure!(checked <= budget, ReviewOpenReason::BudgetExhausted);
-            ensure!(
-                tree.get(h.tree, &object(id))?.is_none(),
-                ReviewOpenReason::WithdrawnMember
-            );
+        let mut statement = self.archive.db.prepare_cached(sql)?;
+        let limit = i64::try_from(*remaining)? + 1;
+        for id in statement.query_map([limit], |row| row.get(0))? {
+            ensure!(!self.contains(id?, remaining)?, WithdrawnMember);
         }
-        Ok(budget - checked)
+        Ok(())
     }
 }
 impl Federation {
@@ -166,7 +155,7 @@ impl Federation {
     ) -> Result<Review> {
         self.trace(stores, target, budget, true)
     }
-    fn trace(
+    pub(crate) fn trace(
         &self,
         stores: &[(&Archive, Id)],
         target: Id,
@@ -177,24 +166,16 @@ impl Federation {
         let mut notices = BTreeSet::new();
         let mut dependents = BTreeSet::new();
         ensure!(stores.len() <= Self::MAX_HEADS, "too many sources");
+        let guards = Archive::read_sources(stores)?;
         let mut ordered = stores.to_vec();
         ordered.sort_by_key(|(_, id)| *id);
         let stores = ordered.as_slice();
-        // Acquire one SQLite read transaction per distinct connection. A vector of pinned local cuts
-        // is meaningful across independent labs; a simultaneous distributed wall clock is unnecessary.
-        let mut guards = Vec::new();
-        for &(archive, _) in stores {
-            if archive.db.is_autocommit() {
-                guards.push(archive.db.unchecked_transaction()?);
-            }
-        }
         let mut inventories = Vec::new();
         let result = (|| -> Result<()> {
             ensure!(
                 (1..=Self::MAX_HEADS).contains(&self.heads.len())
-                    && stores.len() == self.heads.len()
-                    && stores.iter().map(|(_, id)| *id).collect::<BTreeSet<_>>() == self.heads,
-                ReviewOpenReason::MissingPinnedSource
+                    && stores.iter().map(|(_, id)| id).eq(&self.heads),
+                MissingPinnedSource
             );
 
             let mut remaining = budget;
@@ -203,63 +184,51 @@ impl Federation {
             for &(store, id) in stores {
                 let h = store
                     .custody_head_if_present(id)?
-                    .ok_or(ReviewOpenReason::MissingPinnedSource)?;
-                inventories.push((store, h, Tree::new(&store.db)));
-                let (_, h, tree) = inventories.last_mut().unwrap();
+                    .ok_or(MissingPinnedSource)?;
                 ensure!(
                     !h.restricted && h.opaque == 0 && h.missing == h.unresolved.len() as u64
                         // A successor can reconstruct this index without granting
                         // access to every member at the earlier pin.
                         && !store.has_omissions(id)?,
-                    ReviewOpenReason::IncompleteCoverage
+                    IncompleteCoverage
                 );
                 unresolved.extend(h.unresolved.iter().copied());
-                remaining = store.check_withdrawals(h, tree, remaining)?;
-                remaining = remaining
-                    .checked_sub(1)
-                    .ok_or(ReviewOpenReason::BudgetExhausted)?;
-                present |= tree.get(h.tree, &object(target))?.is_some();
+                inventories.push(Source {
+                    archive: store,
+                    head: h,
+                    tree: Tree::new(&store.db),
+                });
+                let source = inventories.last_mut().unwrap();
+                source.check_withdrawals(&mut remaining)?;
+                present |= source.contains(target, &mut remaining)?;
             }
-            ensure!(present, ReviewOpenReason::TargetOutsideView);
-            let mut pending = VecDeque::from([target]);
-            let mut visited = BTreeSet::from([target]);
+            ensure!(present, TargetOutsideView);
             let mut routes = BTreeMap::new();
             for id in unresolved {
                 let mut found = false;
-                for (_, h, tree) in &mut inventories {
-                    ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
-                    remaining -= 1;
-                    if tree.get(h.tree, &object(id))?.is_some() {
+                for source in &mut inventories {
+                    if source.contains(id, &mut remaining)? {
                         found = true;
                         break;
                     }
                 }
-                ensure!(found, ReviewOpenReason::UnresolvedDependency);
+                ensure!(found, UnresolvedDependency);
             }
-            while let Some(parent) = pending.pop_front() {
-                let mut enqueue = |id| {
-                    if visited.insert(id) {
-                        pending.push_back(id);
-                    }
-                };
+            let direction = if corrections { "f" } else { "r" };
+            let mut walk = BreadthFirst::new([target]);
+            while let Some((parent, _)) = walk.pop() {
                 let mut corrections_to_check = Vec::new();
-                for (store, h, tree) in &mut inventories {
-                    ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
-                    remaining -= 1;
+                for source in &mut inventories {
+                    step(&mut remaining)?;
                     if corrections {
-                        let notices_here = tree
-                            .complete_links(h.tree, "c", parent, &mut remaining)?
-                            .context(ReviewOpenReason::BudgetExhausted)?;
-                        for id in notices_here {
+                        for id in source.links("c", parent, &mut remaining)? {
                             let route = match routes.entry(id) {
                                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                                 std::collections::btree_map::Entry::Vacant(e) => {
-                                    let (bytes, _) = store.read_member(tree, h, id, "read")?;
-                                    let doc =
-                                        Document::decode(&crate::wire::Record::decode(&bytes)?)?;
+                                    let doc = source.document(id)?;
                                     e.insert(
                                         NoticeRoute::from_document(&doc)
-                                            .map_err(|_| ReviewOpenReason::IncompleteCoverage)?,
+                                            .map_err(|_| IncompleteCoverage)?,
                                     )
                                 }
                             };
@@ -273,35 +242,38 @@ impl Federation {
                             if let Some((_, scope)) =
                                 route.calibration.take_if(|(source, _)| parent == *source)
                             {
-                                enqueue(id);
+                                walk.extend([id]);
                                 corrections_to_check.push((id, scope));
                             }
                         }
                     }
-                    let direction = if corrections { "f" } else { "r" };
-                    let ids = tree
-                        .complete_links(h.tree, direction, parent, &mut remaining)?
-                        .context(ReviewOpenReason::BudgetExhausted)?;
-                    ids.into_iter().for_each(&mut enqueue);
+                    walk.extend(source.links(direction, parent, &mut remaining)?);
                 }
                 for (id, scope) in corrections_to_check {
-                    for (store, h, tree) in &mut inventories {
-                        store
-                            .calibration_attestations(h, tree, id, &scope, &mut remaining)?
-                            .into_iter()
-                            .for_each(&mut enqueue);
+                    for source in &mut inventories {
+                        step(&mut remaining)?;
+                        for signer in source.links("r", id, &mut remaining)? {
+                            if signer.is_record()
+                                && source
+                                    .document(signer)?
+                                    .attested_by(id, &scope, "calibration", None)
+                                    .is_ok()
+                            {
+                                walk.extend([signer]);
+                            }
+                        }
                     }
                 }
             }
             if !corrections {
-                visited.remove(&target);
-                dependents = visited;
+                walk.seen.remove(&target);
+                dependents = walk.seen;
             }
             Ok(())
         })();
         let mut io = PageIo::default();
-        for (_, _, tree) in inventories {
-            io += tree.io;
+        for source in inventories {
+            io += source.tree.io;
         }
         let outcome = match result {
             Ok(()) if dependents.is_empty() && notices.is_empty() => ReviewOutcome::Outside,
@@ -312,7 +284,7 @@ impl Federation {
                     reason: error
                         .downcast_ref()
                         .copied()
-                        .unwrap_or(ReviewOpenReason::InventoryUnavailable),
+                        .unwrap_or(InventoryUnavailable),
                 }
             }
         };
@@ -366,13 +338,9 @@ impl Archive {
         Ok(id)
     }
     pub fn custody_receipt(&self, id: Id) -> Result<Vec<u8>> {
-        let data: Vec<u8> = scalar(
-            &self.db,
-            "SELECT data FROM custody_receipts WHERE id=?",
-            [id],
-        )
-        .optional()?
-        .context(crate::store::ArchiveError::UnknownCustodyReceipt)?;
+        let data: Vec<u8> = self
+            .lookup("SELECT data FROM custody_receipts WHERE id=?", [id])?
+            .context(crate::store::ArchiveError::UnknownCustodyReceipt)?;
         id.verify(&data)?;
         Ok(data)
     }

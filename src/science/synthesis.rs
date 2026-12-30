@@ -1,34 +1,31 @@
 //! Interpret checked arguments as an additional measurement or as a typed judgment.
 //! Fact labels come from the current assessment, never from a supplied transcript.
 use super::{
-    Calculation, Engine, Id, Kind, MAX_ITEMS, Problem::*, Type, Value, check_record, check_type,
-    label,
+    Calculation, Engine, MAX_ITEMS, Problem::*, Type, Value, check_record, check_type, label,
 };
-use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch};
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch, Status};
+use crate::prelude::*;
+use std::borrow::Cow;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// A policy-specific conclusion with its resolved inputs and calculation.
     #[derive(Debug, PartialEq, Eq)]
     pub struct Synthesis {
         pub derivation: Id,
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        /// A declared condition is itself a checked argument of the method.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub condition: Option<Id>,
+        #[serde(deserialize_with = "unique_json::named")]
         pub facts: BTreeMap<String, String>,
         /// Ordered projections over all selected arguments, by parameter name.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub series: BTreeMap<String, Id>,
         pub calculation: Calculation,
     }
 }
 
-crate::profile::unique_json::exact_enum! {
+exact_enum! {
     /// When the policy requests a typed judgment, no four-state result is substituted
     /// if a premise, an argument or the judgment itself cannot be checked.
     #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +58,7 @@ impl Judgment {
 pub(crate) enum Unary {
     Standing,
     Conditional,
+    Score,
     Method,
     Checked,
     SourceBytes,
@@ -97,8 +95,9 @@ fn yes(test: bool) -> &'static str {
 struct Selected<'a> {
     proof: &'a ArgumentEvidence,
     calculation: Option<&'a Calculation>,
+    score: Status,
     checked: bool,
-    sources: std::cell::OnceCell<BTreeSet<Id>>,
+    sources: std::cell::OnceCell<IdSet>,
 }
 
 enum Fact<'a> {
@@ -108,7 +107,7 @@ enum Fact<'a> {
 }
 
 impl<'a> Selected<'a> {
-    fn source_ids(&self) -> &BTreeSet<Id> {
+    fn source_ids(&self) -> &IdSet {
         self.sources
             .get_or_init(|| self.proof.sources.iter().map(|s| s.source).collect())
     }
@@ -157,6 +156,10 @@ impl<'a> Selected<'a> {
             Value => return Ok(Fact::Calculated(None)),
             Evidence => return Ok(Fact::Evidence),
             Checked => yes(self.checked),
+            Score => {
+                ensure!(self.checked, UncheckedArgument(a.argument));
+                self.score.as_str()
+            }
             Standing => a.result.map_or("no_standing", |side| side.as_str()),
             Conditional => a.conditional_result.map(|s| s.as_str()).unwrap_or("none"),
             Method => a.method.as_deref().context(Invalid)?,
@@ -267,9 +270,9 @@ pub(crate) fn synthesize<'r>(
     mut engine: Engine<'_>,
     derivation: Id,
     receipt: &'r Receipt,
-    checked: &BTreeSet<Id>,
+    checked: &IdSet,
     remaining: &mut usize,
-) -> Result<Synthesis> {
+) -> Result<(Synthesis, super::Requirements)> {
     let document = engine.document(derivation)?;
     check_record(document.kind == Kind::Derivation)?;
     ensure!(document.same_context(engine.target), OutsideScope);
@@ -283,6 +286,14 @@ pub(crate) fn synthesize<'r>(
     let method = links.one("method")?;
     let selected = links.take("argument");
     let mut inputs = links.take("input");
+    let conditions = links.take("condition");
+    check_record(conditions.len() <= 1)?;
+    let condition = if let Some((name, id)) = conditions.into_iter().next() {
+        check_record(inputs.insert(name, id).is_none())?;
+        Some(id)
+    } else {
+        None
+    };
     let mut series = links.take("series");
     let measures = links.take("measure");
     let mut used_measures = BTreeSet::new();
@@ -294,7 +305,9 @@ pub(crate) fn synthesize<'r>(
     } else {
         selected.len()
     };
-    check_record((1..=engine.grants.limits.arity).contains(&(facts.len() + series.len())))?;
+    check_record(
+        (facts.len() + series.len()) > 0 && engine.meter.arity.permits(facts.len() + series.len()),
+    )?;
     ensure!(count <= MAX_ITEMS, Limit);
     ensure!(count > 0 && count == proofs.len(), SelectionMismatch);
 
@@ -303,13 +316,8 @@ pub(crate) fn synthesize<'r>(
     let mut evidence = BTreeMap::new();
     let mut bind = |name, proof: &'r ArgumentEvidence| -> Result<()> {
         engine.spend(1 + proof.sources.len() + proof.branches.len())?;
-        let calculation = proof
-            .branches_in(receipt)?
-            .iter()
-            .find_map(|branch| match branch {
-                ReceiptBranch::Calculation { calculation } => Some(calculation.as_ref()),
-                _ => None,
-            });
+        let branches = proof.branches_in(receipt)?;
+        let calculation = branches.iter().find_map(ReceiptBranch::calculation);
         if let Some(c) = calculation {
             engine
                 .spend(c.assumptions.len() + c.matched_source_bytes.len() + c.derivations.len())?;
@@ -319,6 +327,13 @@ pub(crate) fn synthesize<'r>(
             Selected {
                 proof,
                 calculation,
+                // A differing correction cannot be replaced by an arbitrary
+                // first branch. The full alternatives remain in evidence.
+                score: branches
+                    .iter()
+                    .filter_map(ReceiptBranch::score)
+                    .reduce(|a, b| if a == b { a } else { Status::Unknown })
+                    .unwrap_or(Status::NotApplicable),
                 checked: checked.contains(&proof.argument),
                 sources: Default::default(),
             },
@@ -390,10 +405,15 @@ pub(crate) fn synthesize<'r>(
             && series.is_empty(),
     )?;
     let value = engine.run_bound(&program, &args, 0)?;
-    Ok(Synthesis {
-        derivation,
-        facts: resolved,
-        series: projections,
-        calculation: engine.finish_bounded(value, remaining)?,
-    })
+    let (calculation, requirements) = engine.finish_bounded(value, remaining)?;
+    Ok((
+        Synthesis {
+            derivation,
+            condition,
+            facts: resolved,
+            series: projections,
+            calculation,
+        },
+        requirements,
+    ))
 }

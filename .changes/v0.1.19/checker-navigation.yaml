@@ -1,0 +1,4 @@
+kind: change
+body: Question views follow the study links of named checker applications. A caller can inspect their inputs and context before selecting a policy to evaluate them.
+custom:
+  area: Question views

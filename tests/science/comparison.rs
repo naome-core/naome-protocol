@@ -1,5 +1,6 @@
 use super::*;
 use ed25519_dalek::SigningKey;
+use naome_protocol::comparison::ComparisonRule::DefinedStudy;
 use naome_protocol::{comparison::Comparison, profile::attest};
 
 #[test]
@@ -41,10 +42,58 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
         json!({"rule":"evidence-comparison","comparison_budget":1000,"schedule":["copy"]}),
         vec![link("comparison", method)],
     )?;
+    // Both readings have the same schema. The validator takes the copy
+    // first, but the metric must return the original inscription.
+    let checker = study.program(
+        &[("copy", vocabulary), ("inscription", vocabulary)],
+        json!({"type":"rule","steps":[{"op":"input","name":"copy"},
+            {"op":"input","name":"inscription"},{"op":"equal","left":0,"right":1},
+            {"op":"not","input":2}]}),
+        vec![],
+    )?;
+    let original = study.program(
+        &[("inscription", vocabulary), ("copy", vocabulary)],
+        json!({"type":"method","steps":[{"op":"input","name":"inscription"},
+            {"op":"input","name":"copy"},{"op":"equal","left":0,"right":1},
+            {"op":"choose","condition":2,"yes":1,"no":0}]}),
+        vec![link("result-type", vocabulary)],
+    )?;
+    let mut classify = |open| {
+        let mut steps = json!([{"op":"input","name":"reading"},{"op":"symbol","term":"east"},
+            {"op":"equal","left":0,"right":1}]);
+        if open {
+            steps
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"op":"decide","when":2,"support":2,"refute":2}));
+        }
+        study.program(
+            &[("reading", vocabulary)],
+            json!({"type":"rule","steps":steps}),
+            vec![named("vocabulary", "1", vocabulary)],
+        )
+    };
+    let criterion = classify(false)?;
+    let inconclusive = classify(true)?;
+    let profile = |criterion| {
+        study.put(
+            Kind::Plan,
+            json!({"rule":"evidence-comparison","comparison_budget":1000}),
+            vec![
+                link("comparison", original),
+                link("study-check", checker),
+                link("criterion", criterion),
+            ],
+        )
+    };
+    let checked = profile(criterion)?;
+    let undecided = profile(inconclusive)?;
+    let wrong = profile(checker)?;
     let sealed = study.db.snapshot("register", Default::default())?;
     let sealed_head = study.db.deposit_manifest(&sealed)?;
     let policy = study.policy(None)?;
     let restricted = study.policy(Some(method))?;
+    let excluded = [study.policy(Some(checker))?, study.policy(Some(criterion))?];
     let key = SigningKey::from_bytes(&[18; 32]);
     let signer = PublicKey::from(key.verifying_key());
     let keys = [signer].into();
@@ -72,6 +121,17 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     let witness = "comparison-witness";
     let differing = [("copy", west), ("inscription", east)];
     let request = sign(plan, &differing, witness)?;
+    let cases = [
+        (sign(checked, &differing, witness)?, "east", json!(true)),
+        (
+            sign(checked, &[("inscription", west), ("copy", east)], witness)?,
+            "west",
+            json!(false),
+        ),
+        (sign(undecided, &differing, witness)?, "east", Value::Null),
+    ];
+    let invalid_report = sign(checked, &[("copy", east), ("inscription", east)], witness)?;
+    let invalid_criterion = sign(wrong, &differing, witness)?;
     let agreement = sign(plan, &[("copy", east), ("inscription", east)], witness)?;
     let short = sign(small, &differing, witness)?;
     let other_role = sign(plan, &differing, "trial-controller")?;
@@ -118,7 +178,7 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     assert_eq!(
         study
             .db
-            .compare_with_policy(&view, &request, &keys, policy)
+            .compare_registered(&view, &request, &keys, policy, DefinedStudy)
             .unwrap_err()
             .downcast::<TrialRejection>()?,
         TrialRejection::TrialProtocolMismatch
@@ -151,7 +211,29 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
             .downcast::<Problem>()?,
         Problem::Unadmitted(method)
     );
+    for (grant, required) in excluded.into_iter().zip([checker, criterion]) {
+        assert_eq!(
+            run(&cases[0].0, grant).unwrap_err().downcast::<Problem>()?,
+            Problem::Unadmitted(required)
+        );
+    }
+    assert_eq!(
+        run(&invalid_report, policy)
+            .unwrap_err()
+            .downcast::<TrialRejection>()?,
+        TrialRejection::IncompleteStudy
+    );
+    assert_eq!(
+        run(&invalid_criterion, policy)
+            .unwrap_err()
+            .downcast::<Problem>()?,
+        Problem::Incompatible
+    );
     assert_eq!(study.db.status()?.pending_objects, before);
+    let decisions = cases
+        .iter()
+        .map(|(req, _, _)| run(req, policy))
+        .collect::<Result<Vec<_>>>()?;
     let id = run(&request, policy)?;
     let same = run(&agreement, policy)?;
     let results = study.db.snapshot("comparisons", [view.id()?].into())?;
@@ -186,6 +268,55 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     let peer = Archive::open(&db)?;
     peer.merge_head(&study.db, published)?;
     assert!(peer.resolve(published, copy, "audit").is_err());
+    for ((req, value, decision), result_id) in cases.iter().zip(decisions) {
+        let recomputed = peer.compare_registered(
+            &peer.head(published)?,
+            req,
+            &keys,
+            policy,
+            EvidenceComparison,
+        )?;
+        assert_eq!(recomputed, result_id);
+        let record = peer.read(published, result_id, "read")?;
+        assert_eq!(record.one("comparison")?, original);
+        assert_eq!(record.one("study-check")?, checker);
+        assert_eq!(
+            record.one("criterion")?,
+            if decision.is_null() {
+                inconclusive
+            } else {
+                criterion
+            }
+        );
+        assert_eq!(record.fields.get("criterion_met"), Some(decision));
+        assert_eq!(record.fields["calculation"]["value"]["term"], *value);
+        assert_eq!(
+            record.fields["calculation"]["sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!record.fields.contains_key("independent_roles"));
+        #[cfg(feature = "cli")]
+        {
+            let cli = support::cli::Cli(&db, dir.path());
+            let args = [
+                "compare",
+                &published.to_string(),
+                "-",
+                &signer.to_string(),
+                "--policy",
+                &policy.to_string(),
+                "--rule",
+                "evidence-comparison",
+            ];
+            assert_eq!(
+                support::cli::data(&cli.stdin(&args, &serde_json::to_vec(req)?)?)?,
+                json!(result_id)
+            );
+        }
+    }
     assert_eq!(
         peer.compare_registered(
             &peer.head(published)?,
@@ -224,7 +355,7 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
 }
 
 impl Study {
-    fn signed_trial(
+    pub(super) fn signed_trial(
         &self,
         plan: Id,
         sealed_head: Id,
@@ -402,7 +533,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     for (request, rejection) in invalid.iter().zip(expected) {
         let error = study
             .db
-            .compare_with_policy(&current, request, &keys, policy)
+            .compare_registered(&current, request, &keys, policy, DefinedStudy)
             .unwrap_err();
         assert_eq!(error.downcast_ref::<TrialRejection>(), Some(&rejection));
         #[cfg(feature = "cli")]
@@ -417,12 +548,12 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     }
     let error = study
         .db
-        .compare_with_policy(&current, &invalid[5], &keys, policy)
+        .compare_registered(&current, &invalid[5], &keys, policy, DefinedStudy)
         .unwrap_err();
     assert_eq!(error.downcast_ref::<Problem>(), Some(&Problem::Invalid));
     let error = study
         .db
-        .compare_with_policy(&current, &invalid[6], &keys, policy)
+        .compare_registered(&current, &invalid[6], &keys, policy, DefinedStudy)
         .unwrap_err();
     assert_eq!(
         error.downcast_ref::<Problem>(),
@@ -430,7 +561,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     );
     let error = study
         .db
-        .compare_with_policy(&current, &invalid[7], &keys, policy)
+        .compare_registered(&current, &invalid[7], &keys, policy, DefinedStudy)
         .unwrap_err();
     assert_eq!(
         error.downcast_ref::<TrialRejection>(),
@@ -441,20 +572,26 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
         assert!(
             study
                 .db
-                .compare_with_policy(&current, &request, &keys, Id::blob(b"no policy"))
+                .compare_registered(
+                    &current,
+                    &request,
+                    &keys,
+                    Id::blob(b"no policy"),
+                    DefinedStudy
+                )
                 .is_err()
         );
         assert_eq!(
             study
                 .db
-                .compare_with_policy(&current, &request, &keys, restricted)
+                .compare_registered(&current, &request, &keys, restricted, DefinedStudy)
                 .unwrap_err()
                 .downcast::<Problem>()?,
             Problem::Unadmitted(sum)
         );
         let id = study
             .db
-            .compare_with_policy(&current, &request, &keys, policy)?;
+            .compare_registered(&current, &request, &keys, policy, DefinedStudy)?;
         let issued = study.db.snapshot("decision", [current.id()?].into())?;
         let result = study.db.read(&issued, id, "read")?;
         assert_eq!(result.field::<bool>("criterion_met")?, expected);
@@ -467,7 +604,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
         let peer = Archive::memory()?;
         let head = peer.merge_head(&study.db, issued.id()?)?;
         assert_eq!(
-            peer.compare_with_policy(&peer.head(head)?, &request, &keys, policy)?,
+            peer.compare_registered(&peer.head(head)?, &request, &keys, policy, DefinedStudy)?,
             id
         );
         assert!(peer.resolve(head, id, "audit").is_err());
@@ -605,7 +742,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
     let decide = |request: &Comparison| {
         study
             .db
-            .compare_with_policy(&current, request, &keys, grants)
+            .compare_registered(&current, request, &keys, grants, DefinedStudy)
     };
     for (request, reason) in invalid {
         assert_eq!(
@@ -622,11 +759,12 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
     assert_eq!(
         study
             .db
-            .compare_with_policy(
+            .compare_registered(
                 &current,
                 &owner_signed,
                 &[owner.verifying_key().into()].into(),
-                grants
+                grants,
+                DefinedStudy
             )
             .unwrap_err()
             .downcast::<TrialRejection>()?,
@@ -635,7 +773,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
     assert_eq!(
         study
             .db
-            .compare_with_policy(&current, &good, &keys, restricted)
+            .compare_registered(&current, &good, &keys, restricted, DefinedStudy)
             .unwrap_err()
             .downcast::<Problem>()?,
         Problem::UnapprovedModule(choose)
@@ -643,7 +781,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
     assert!(
         study
             .db
-            .compare_with_policy(&current, &good, &keys, Id::blob(b"no policy"))
+            .compare_registered(&current, &good, &keys, Id::blob(b"no policy"), DefinedStudy)
             .is_err()
     );
     let id = decide(&good)?;
@@ -667,7 +805,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
     let recipient = Archive::memory()?;
     let head = recipient.merge_head(&study.db, issued.id()?)?;
     assert_eq!(
-        recipient.compare_with_policy(&recipient.head(head)?, &good, &keys, grants)?,
+        recipient.compare_registered(&recipient.head(head)?, &good, &keys, grants, DefinedStudy)?,
         id
     );
     assert!(recipient.resolve(head, id, "audit").is_err());
@@ -814,7 +952,7 @@ fn scheduled_studies_count_regressions_and_reject_obsolete_plans_beyond_1024() -
     peer.merge_head(&study.db, current.id()?)?;
     for db in [&study.db, &peer] {
         let view = db.head(current.id()?)?;
-        let run = |request| db.compare_with_policy(&view, request, &keys, policy);
+        let run = |request| db.compare_registered(&view, request, &keys, policy, DefinedStudy);
         for (request, reason) in invalid.iter().zip([
             TrialProtocolMismatch,
             TrialProtocolMismatch,

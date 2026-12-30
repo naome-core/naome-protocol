@@ -1,12 +1,11 @@
 //! A condition can change which observations support an assertion, including
 //! when a signed assessment is used as evidence in a later assessment.
 use super::{
-    ArgumentEvidence, Method, Receipt, ReceiptBranch, Standing, WarrantBasis,
+    ArgumentEvidence, Receipt, ReceiptBranch, Standing, WarrantBasis,
     argument_evidence::CaseWarrant,
 };
-use crate::{profile::Document, science::Report, wire::Id};
-use anyhow::{Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
+use crate::science::Report;
 
 // None means a positive source omitted its value. An empty set is a qualitative warrant.
 // Borrow the original reports until an owning API or a delegate needs a copy.
@@ -34,81 +33,77 @@ impl Receipt {
         let mut defaults = Vec::new();
         let mut changes = BTreeMap::<Id, Vec<_>>::new();
         for arg in &self.argument_evidence {
-            // An attributed review supplies a judgement without reporting a value.
-            if arg.method.as_deref().map(Method::identify) == Some(Method::ReviewedWarrant) {
+            // A review is a judgement without a reported value. Only a
+            // checked delegation can preserve that distinction in a case.
+            if arg.method.as_deref() == Some(super::reviewed_warrant::METHOD) {
                 continue;
             }
             let branches = arg.branches_in(self)?;
             let delegated = arg.basis == Some(WarrantBasis::Delegated);
-            let declared = || {
+            let reports = std::cell::LazyCell::new(|| {
                 let values: BTreeSet<_> = branches
                     .iter()
-                    .filter_map(|branch| match branch {
+                    .filter_map(|b| match b {
                         ReceiptBranch::Report { report, .. } => Some(report),
                         _ => None,
                     })
                     .collect();
                 (!values.is_empty() || delegated && arg.qualitative_only).then_some(values)
+            });
+            let mut value = if admits_report(arg.result) {
+                reports.clone()
+            } else {
+                Some(BTreeSet::new())
             };
-            let admitted = admits_report(arg.result);
-            let default = || {
-                if admitted {
-                    declared()
-                } else {
-                    Some(BTreeSet::new())
-                }
-            };
-            let inherited = std::cell::OnceCell::new();
-            let mut choice = None;
             for branch in branches {
-                let id = match branch {
-                    ReceiptBranch::Report {
-                        condition: Some(id),
-                        ..
-                    }
-                    | ReceiptBranch::Review { condition: id, .. }
-                    | ReceiptBranch::Delegated { condition: id, .. } => *id,
-                    _ => continue,
+                // Measurement conditions select a score, never a reported value.
+                let Some(id) = branch.condition() else {
+                    continue;
                 };
-                if selected.is_some_and(|wanted| wanted != id) {
+                if matches!(
+                    branch,
+                    ReceiptBranch::Measurement { .. } | ReceiptBranch::Score { .. }
+                ) || selected.is_some_and(|wanted| wanted != id)
+                {
                     continue;
                 }
                 let warrant = arg.branch_warrant(branch)?;
+                if selected.is_none() && overrides.is_none() {
+                    continue;
+                }
                 let scoped = match branch {
-                    _ if selected.is_none() && overrides.is_none() => continue,
                     _ if !admits_report(Some(warrant.result)) => Some(BTreeSet::new()),
                     _ if delegated && !arg.report_cases_checked => None,
-                    ReceiptBranch::Report { report, .. } => Some(BTreeSet::from([report])),
+                    ReceiptBranch::Report { report, .. } => Some([report].into()),
                     ReceiptBranch::Delegated {
                         reports: Some(case),
                         ..
                     } => case.as_ref().map(|set| set.iter().collect()),
-                    _ if admitted => continue,
-                    _ => inherited.get_or_init(declared).clone(),
+                    _ if admits_report(arg.result) => continue,
+                    _ => reports.clone(),
                 };
                 if selected.is_some() {
-                    choice = Some(scoped);
-                } else if scoped != *choice.get_or_insert_with(default) {
+                    value = scoped;
+                } else if scoped != value {
                     changes
                         .entry(id)
                         .or_default()
                         .push((defaults.len(), scoped));
                 }
             }
-            defaults.push(choice.unwrap_or_else(default));
+            defaults.push(value);
         }
-        // Each checked condition replaces at most one value per argument.
-        // Changes are already in the same order as the defaults.
-        let combine = |case: &[(usize, Contribution<'a>)]| -> Contribution<'a> {
+        // The changes for each condition are already in argument order.
+        let combine = |case: &[(usize, Contribution<'a>)]| {
             let mut case = case.iter().peekable();
-            let mut union = BTreeSet::new();
-            for (i, ordinary) in defaults.iter().enumerate() {
-                let contribution = case
-                    .next_if(|(at, _)| *at == i)
-                    .map_or(ordinary, |(_, c)| c);
-                union.extend(contribution.as_ref()?.iter().copied());
-            }
-            Some(union)
+            defaults
+                .iter()
+                .enumerate()
+                .try_fold(BTreeSet::new(), |mut union, (i, default)| {
+                    let value = case.next_if(|(at, _)| *at == i).map_or(default, |(_, v)| v);
+                    union.extend(value.as_ref()?.iter().copied());
+                    Some(union)
+                })
         };
         let aggregate = combine(&[]);
         if let Some(overrides) = overrides {
@@ -195,22 +190,21 @@ impl DelegatedCases {
         if let Some(receipt) = complete {
             for proof in &receipt.argument_evidence {
                 for branch in proof.branches_in(receipt)? {
-                    let Some(score) = branch.score() else {
-                        continue;
-                    };
                     let argument = match branch {
                         ReceiptBranch::Score { argument, .. } => *argument,
                         ReceiptBranch::Measurement { .. } => proof.argument,
                         // A disclosure has its own signature and scope. Verify it directly.
                         _ => continue,
                     };
-                    projection.branches.push(ReceiptBranch::Score {
-                        argument,
-                        condition: branch.condition(),
-                        criterion: claim.field("predicate")?,
-                        result: None,
-                        score,
-                    });
+                    if let Some(score) = branch.score() {
+                        projection.branches.push(ReceiptBranch::Score {
+                            argument,
+                            condition: branch.condition(),
+                            criterion: claim.field("predicate")?,
+                            result: None,
+                            score,
+                        });
+                    }
                 }
             }
         }
@@ -220,27 +214,25 @@ impl DelegatedCases {
                 complete.is_some() || !admits_report(Some(standing)),
                 "incomplete signed report"
             );
-            let aggregate = match complete {
-                Some(receipt) => {
-                    receipt.report_projection(None, projection.checked.then_some(&mut overrides))?
-                }
-                None => None,
-            };
+            let aggregate = complete
+                .map(|r| r.report_projection(None, projection.checked.then_some(&mut overrides)))
+                .transpose()?
+                .flatten();
             if ["mode", "event", "values", "witnesses"]
                 .iter()
                 .any(|k| claim.fields.contains_key(*k))
                 || claim.has_role("source-input")
                 || claim.has_role("condition")
             {
-                let bound = |reports: &Contribution| {
-                    reports.as_ref().is_some_and(|reports| !reports.is_empty())
+                let attributed = |standing, reports: &Contribution| {
+                    !admits_report(Some(standing))
+                        || reports.as_ref().is_some_and(|r| !r.is_empty())
                 };
                 ensure!(
-                    (!admits_report(Some(standing)) || bound(&aggregate))
-                        && cases.as_ref().is_none_or(|cases| cases
-                            .iter()
-                            .all(|(id, case)| !admits_report(Some(case.result))
-                                || bound(overrides.get(id).unwrap_or(&aggregate)))),
+                    attributed(standing, &aggregate)
+                        && cases.iter().flatten().all(|(id, case)| {
+                            attributed(case.result, overrides.get(id).unwrap_or(&aggregate))
+                        }),
                     "reassess the value-specific claim with a signed observation"
                 );
             }

@@ -1,7 +1,7 @@
 //! Bind definitions by content ID. No symbol table, implicit unit catalog or
 //! fallback to another version. Inspecting an import never grants permission to use it.
 use super::{
-    Document, Engine, Fraction, Id, Kind, MAX_ITEMS,
+    Engine, Fraction, MAX_ITEMS,
     Problem::*,
     SCOPE, Value, check_record, check_type,
     evaluator::Equations,
@@ -9,12 +9,8 @@ use super::{
     relation::Relation,
     term::{Constructors, Datatype},
 };
-use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use crate::prelude::*;
+use std::rc::Rc;
 
 pub(crate) fn label(s: &str) -> bool {
     s.len() <= super::MAX_TOKEN_BYTES && !s.trim().is_empty() && !s.chars().any(char::is_control)
@@ -22,11 +18,30 @@ pub(crate) fn label(s: &str) -> bool {
 
 pub(super) type Named<'a> = BTreeMap<&'a str, Id>;
 
-/// Names, positions and types belong to the schema. Each row stores only the values.
-pub(super) type Fields = BTreeMap<String, (usize, Id)>;
+/// A structure is an ordered, typed argument list. Its validator receives it unchanged.
+pub(super) struct Structure {
+    pub fields: Vec<(String, Id)>,
+    pub validator: Option<Id>,
+    pub relations: BTreeMap<String, Id>,
+}
+
+impl Structure {
+    pub fn field(&self, name: &str) -> Option<(usize, Id)> {
+        let i = self
+            .fields
+            .binary_search_by(|(key, _)| key.as_str().cmp(name))
+            .ok()?;
+        Some((i, self.fields[i].1))
+    }
+}
 
 /// Consuming a binding makes duplicate, missing and unused operands errors.
-pub(super) struct Bindings<'a>(BTreeMap<&'a str, Named<'a>>);
+#[derive(Default)]
+pub(super) struct Bindings<'a> {
+    open: BTreeMap<&'a str, Named<'a>>,
+    /// Already checked by the relation interpreter, indexed by role for structural invariants.
+    pub relations: Named<'a>,
+}
 impl<'a> Bindings<'a> {
     pub fn new(doc: &'a Document) -> Result<Self> {
         Self::select(doc, |_| true)
@@ -34,22 +49,22 @@ impl<'a> Bindings<'a> {
 
     pub fn select(doc: &'a Document, include: impl Fn(&str) -> bool) -> Result<Self> {
         ensure!(doc.inputs.len() <= super::MAX_LINKS, Limit);
-        let mut roles = Self(BTreeMap::new());
+        let mut roles = Self::default();
         for edge in doc.inputs.iter().filter(|edge| include(&edge.role)) {
-            let links = roles.0.entry(&edge.role).or_default();
+            let links = roles.open.entry(&edge.role).or_default();
             check_record(links.insert(&edge.qualifier, edge.target).is_none())?;
         }
         Ok(roles)
     }
 
     pub fn contains(&self, role: &str) -> bool {
-        self.0.contains_key(role)
+        self.open.contains_key(role)
     }
     pub fn take(&mut self, role: &str) -> Named<'a> {
-        self.0.remove(role).unwrap_or_default()
+        self.open.remove(role).unwrap_or_default()
     }
     pub fn named(&mut self, role: &str, key: &str) -> Result<Id> {
-        self.0
+        self.open
             .get_mut(role)
             .and_then(|v| v.remove(key))
             .context(Invalid)
@@ -58,7 +73,7 @@ impl<'a> Bindings<'a> {
         self.named(role, "")
     }
     pub fn optional(&mut self, role: &str) -> Result<Option<Id>> {
-        self.0
+        self.open
             .get_mut(role)
             .map(|map| map.remove("").context(Invalid))
             .transpose()
@@ -76,8 +91,16 @@ impl<'a> Bindings<'a> {
             .collect()
     }
     pub fn finish(self) -> Result<()> {
-        check_record(self.0.values().all(|v| v.is_empty()))
+        check_record(self.open.values().all(|v| v.is_empty()))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Checker {
+    pub method: String,
+    pub predicate: String,
+    pub witnesses: BTreeMap<String, Option<String>>,
 }
 
 vocabulary! {
@@ -95,7 +118,7 @@ vocabulary! {
         offset: Fraction,
     },
     "vocabulary" => Vocabulary {
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         terms: BTreeSet<String>,
     },
     "bytes" => Bytes {},
@@ -104,11 +127,13 @@ vocabulary! {
     "format" => Format { encoding: String },
     "structure" => Structure {},
     "sequence" => Sequence {},
+    "resources" => Resources { operations: usize, result_nodes: usize },
     "method" => Method(Body),
+    "checker" => Checker(Checker),
     "rule" => Rule(Body),
     "datatype" => Datatype(Constructors),
     "assumption" => Assumption {
-        #[serde(deserialize_with = "crate::profile::unique_json::buffered")]
+        #[serde(deserialize_with = "unique_json::buffered")]
         value: serde_json::Value,
     },
     "evaluator" => Evaluator(Equations),
@@ -166,10 +191,8 @@ impl Unit {
 #[derive(Clone)]
 pub(super) enum Type {
     Dimension(Rc<Dimension>),
-    Quantity {
-        dimension: Rc<Dimension>,
-        difference: Option<Id>,
-    },
+    /// Dimension and, only for affine points, the type of their difference.
+    Quantity(Rc<Dimension>, Option<Id>),
     Unit(Rc<Unit>),
     Vocabulary(Rc<BTreeSet<String>>),
     Bytes,
@@ -181,11 +204,13 @@ pub(super) enum Type {
         validator: Id,
         raw: Id,
     },
-    Structure(Rc<Fields>),
+    Structure(Rc<Structure>),
     Sequence(Id),
     Datatype(Rc<Datatype>),
     Assumption(Rc<Value>),
     Program(Rc<Program>),
+    Resources(usize, usize),
+    Checker(Rc<Checker>, Rc<Program>),
     Relation(Rc<Relation>),
 }
 impl Type {
@@ -231,7 +256,7 @@ impl Type {
             self.accepts_bytes()
                 || matches!(
                     self,
-                    Self::Quantity { .. }
+                    Self::Quantity(..)
                         | Self::Vocabulary(_)
                         | Self::Structure(_)
                         | Self::Sequence(_)
@@ -245,11 +270,7 @@ impl Type {
     }
 
     pub fn scalar(&self) -> Result<(&Rc<Dimension>, Option<Id>)> {
-        let Self::Quantity {
-            dimension,
-            difference,
-        } = self
-        else {
+        let Self::Quantity(dimension, difference) = self else {
             bail!(Incompatible)
         };
         Ok((dimension, *difference))
@@ -307,6 +328,19 @@ impl Engine<'_> {
         Ok(bound)
     }
 
+    pub(super) fn slot(&mut self, name: String, kind: Id, depth: usize) -> Result<(String, Id)> {
+        check_record(label(&name))?;
+        self.definition(kind, depth)?.data_type()?;
+        Ok((name, kind))
+    }
+
+    fn dimension(&mut self, id: Id, depth: usize) -> Result<Rc<Dimension>> {
+        match self.definition(id, depth)? {
+            Type::Dimension(dim) => Ok(dim),
+            _ => bail!(Incompatible),
+        }
+    }
+
     fn bind_definition(&mut self, id: Id, child: usize, inspect_only: bool) -> Result<Type> {
         let doc = self.document(id)?;
         check_record(
@@ -335,7 +369,38 @@ impl Engine<'_> {
         let body = doc
             .structured_field::<Definition>("definition")
             .context(Invalid)?;
+        if let Some(contract) = links.optional("resources")? {
+            check_record(matches!(
+                body,
+                Definition::Method(_)
+                    | Definition::Rule(_)
+                    | Definition::Checker(_)
+                    | Definition::Evaluator(_)
+                    | Definition::Machine { .. }
+                    | Definition::Wasm { .. }
+            ))?;
+            let Type::Resources(operations, nodes) = self.definition(contract, child)? else {
+                bail!(Incompatible)
+            };
+            // Profiles constrain the whole calculation, including work already
+            // done and every further import. No call receives a fresh allowance.
+            ensure!(self.trace.operations <= operations, Budget);
+            self.budget = self.budget.min(operations);
+            self.result_limit = self.result_limit.min(nodes);
+            self.trace.result_nodes.get_or_insert(0);
+        }
         let spec = match body {
+            Definition::Resources {
+                operations,
+                result_nodes,
+            } => {
+                ensure!(
+                    operations <= crate::evaluation::MAX_EVALUATION_STEPS
+                        && result_nodes <= super::MAX_RESULT_NODES,
+                    Limit
+                );
+                Type::Resources(operations, result_nodes)
+            }
             Definition::BaseDimension {} => Type::Dimension(Dimension([(id, 1)].into()).into()),
             Definition::Dimension { powers } => {
                 let factors = links.indexed("factor")?;
@@ -343,33 +408,21 @@ impl Engine<'_> {
                 let mut dim = Dimension::default();
                 for (id, power) in factors.into_iter().zip(powers) {
                     check_record(power != 0)?;
-                    let d = self.definition(id, child)?;
-                    let Type::Dimension(other) = d else {
-                        bail!(Incompatible)
-                    };
+                    let other = self.dimension(id, child)?;
                     dim.add(&other, i32::from(power))?;
                 }
                 Type::Dimension(dim.into())
             }
             Definition::Quantity {} => {
-                let d = self.definition(links.one("dimension")?, child)?;
-                let Type::Dimension(dim) = d else {
-                    bail!(Incompatible)
-                };
-                Type::Quantity {
-                    dimension: dim,
-                    difference: None,
-                }
+                let dimension = self.dimension(links.one("dimension")?, child)?;
+                Type::Quantity(dimension, None)
             }
             Definition::Point {} => {
                 let difference = links.one("difference")?;
                 let q = self.definition(difference, child)?;
                 let (dim, point) = q.scalar()?;
                 check_type(point.is_none())?;
-                Type::Quantity {
-                    dimension: dim.clone(),
-                    difference: Some(difference),
-                }
+                Type::Quantity(dim.clone(), Some(difference))
             }
             Definition::Unit {
                 symbol,
@@ -410,17 +463,28 @@ impl Engine<'_> {
                 }
             }
             Definition::Structure {} => {
-                let mut fields = BTreeMap::new();
                 let declared = links.take("field-type");
                 ensure!(declared.len() <= MAX_ITEMS, Limit);
-                // Bind the slots once in canonical name order.
-                for (index, (key, t)) in declared.into_iter().enumerate() {
-                    check_record(label(key))?;
-                    self.definition(t, child)?.data_type()?;
-                    fields.insert(key.to_owned(), (index, t));
+                check_record(!declared.is_empty())?;
+                let mut fields = Vec::with_capacity(declared.len());
+                for (name, kind) in declared {
+                    fields.push(self.slot(name.into(), kind, child)?);
                 }
-                check_record(!fields.is_empty())?;
-                Type::Structure(fields.into())
+                let validator = links.optional("validator")?;
+                if let Some(check) = validator {
+                    let p = self.function(check, child)?;
+                    check_type(p.signature.parameters_for(None)? == fields)?;
+                }
+                let mut relations = BTreeMap::new();
+                for (role, relation) in links.take("relation-type") {
+                    check_record(self.definition(relation, child)?.relation()?.role == role)?;
+                    relations.insert(role.to_owned(), relation);
+                }
+                Type::Structure(Rc::new(Structure {
+                    fields,
+                    validator,
+                    relations,
+                }))
             }
             Definition::Sequence {} => {
                 let t = links.one("item-type")?;
@@ -464,6 +528,24 @@ impl Engine<'_> {
                 Type::Relation(body.bind(&mut links, self, child)?.into())
             }
             Definition::Method(body) => body.bind(&mut links, true, self, child)?,
+            Definition::Checker(checker) => {
+                let program = self.function(links.one("method")?, child)?;
+                let parameters = &program.signature.parameters;
+                let witnesses = &checker.witnesses;
+                check_record(
+                    label(&checker.method)
+                        && label(&checker.predicate)
+                        && crate::evaluation::Method::identify(&checker.method)
+                            == crate::evaluation::Method::Custom
+                        && (1..=parameters.len()).contains(&witnesses.len())
+                        && witnesses.iter().all(|(name, role)| {
+                            role.as_deref().is_none_or(label)
+                                && parameters.iter().any(|(slot, _)| slot == name)
+                        }),
+                )?;
+                check_type(program.signature.output.is_some())?;
+                Type::Checker(checker.into(), program)
+            }
             Definition::Rule(body) => body.bind(&mut links, false, self, child)?,
         };
         links.finish()?;

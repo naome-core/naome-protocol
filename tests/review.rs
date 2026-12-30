@@ -1,5 +1,6 @@
 pub mod support;
 use anyhow::Result;
+use naome_protocol::comparison::ComparisonRule::DefinedStudy;
 use support::{
     assert_rejected, assert_verified, review_case, review_request, scoped, with_argument,
 };
@@ -113,7 +114,7 @@ fn feature_and_partition_checks_cannot_silently_drop_missing_inputs() -> Result<
         case.policy,
         vec![review_case(case.control, case.receipts[2], "A")],
     );
-    request.feature_cutoff = None;
+    request.commitment = None;
     let invalid = |req: &ReviewRequest| -> Result<()> {
         assert_rejected(
             &db.review_evidence(req)?.rows[0],
@@ -122,23 +123,23 @@ fn feature_and_partition_checks_cannot_silently_drop_missing_inputs() -> Result<
         Ok(())
     };
     invalid(&request)?;
-    request.cases[0].features.clear();
-    request.forecast_plan = Some(case.control);
+    request.cases[0].inputs.clear();
+    request.commitment = Some(support::commitment(case.feature_cutoff, Some(case.control)));
     invalid(&request)?;
-    request.forecast_plan = None;
-    request.cases[0].partition = Some(" ".into());
+    request.commitment = None;
+    request.cases[0].group = Some(" ".into());
     invalid(&request)?;
-    request.cases[0].partition = None;
+    request.cases[0].group = None;
     let mut second = request.cases[0].clone();
-    second.partition = Some("B".into());
+    second.group = Some("B".into());
     request.cases.push(second);
     invalid(&request)?;
-    request.cases[0].partition = Some("A".into());
+    request.cases[0].group = Some("A".into());
     for row in db.review_evidence(&request)?.rows {
         assert_rejected(&row, RejectionCode::PartitionConflict);
     }
-    request.cases[1].partition = None;
-    request.cases[0].partition = None;
+    request.cases[1].group = None;
+    request.cases[0].group = None;
     let rows = db.review_evidence(&request)?.rows;
     assert!(rows[0].rejection.is_none());
     assert_rejected(&rows[1], RejectionCode::DuplicateCase);
@@ -166,7 +167,7 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
     let s = a.head(i.published)?;
     let plan = a.read(&s, i.queries[0].arguments[0], "read")?.one("plan")?;
     let req = ReviewRequest {
-        forecast_plan: Some(plan),
+        commitment: Some(support::commitment(i.feature_cutoff, Some(plan))),
         independent_roles: ["calibration".into()].into(),
         ..review_request(
             i.feature_cutoff,
@@ -194,7 +195,7 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
     let sealed = a.document(&a.read(&s, plan, "read")?, deny)?;
     let head = a.snapshot("later", [s.id()?].into())?.id()?;
     let req = ReviewRequest {
-        feature_cutoff: Some(head),
+        commitment: Some(support::commitment(head, Some(plan))),
         horizon: head,
         cases: vec![
             review_case(plan, wrong, "first"),
@@ -218,10 +219,10 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
     drop(db);
     let before = std::fs::read(&path)?;
     let mut request = json!({
-        "feature_cutoff": trial.feature_cutoff, "horizon": trial.published,
+        "commitment": {"cutoff":trial.feature_cutoff}, "horizon": trial.published,
         "policy": trial.policy, "independent_roles": ["calibration"],
-        "cases": [{"features":[feature],"receipt":trial.receipts[2],
-                   "origin":"synthetic","partition":"study"}]
+        "cases": [{"inputs":[feature],"receipt":trial.receipts[2],
+                   "origin":"synthetic","group":"study"}]
     });
     let reject = |body: &serde_json::Value, display: &str| -> Result<()> {
         assert!(serde_json::from_value::<ReviewRequest>(body.clone()).is_err());
@@ -271,15 +272,127 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
         assert_eq!(simple["rows"], report["rows"]);
     }
     assert_eq!(std::fs::read(&path)?, before);
+    for (field, value) in [("features", json!([feature])), ("partition", json!("A"))] {
+        let mut stale = request.clone();
+        stale["cases"][0][field] = value;
+        reject(&stale, "unknown field")?;
+    }
+    let mut unpinned = request.clone();
+    unpinned["commitment"] = json!({"plan":trial.control});
+    reject(&unpinned, "cutoff")?;
+    let mut repeated = request.clone();
+    repeated["commitment"]["concealed_roles"] = json!(["source", "source"]);
+    reject(&repeated, "duplicate")?;
     for (field, value) in [
         ("purpose", "train"),
         ("purpose", "read"),
         ("project", "optics"),
+        ("feature_cutoff", "retired"),
+        ("forecast_plan", "retired"),
     ] {
         request[field] = json!(value);
         reject(&request, "unknown field")?;
         request.as_object_mut().unwrap().remove(field);
     }
+    Ok(())
+}
+
+#[test]
+fn the_recipient_pins_qualified_uses_and_extra_concealed_roles_on_both_peers() -> Result<()> {
+    use RejectionCode::*;
+    use naome_protocol::profile::qualified_link;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("commitments.nao");
+    let db = Archive::open(&path)?;
+    let case = fixture::seed(&db)?;
+    let query = &case.queries[2];
+    let argument = db.read(case.s0, query.arguments[0], "read")?;
+    let rule = argument.one("science-rule")?;
+    let plan = argument.one("plan")?;
+    let prior = db.read(case.s0, plan, "read")?.one("question")?;
+    let coded = qualified_link("coding", "protocol", prior);
+    let issue = |target, conflict| -> Result<_> {
+        let mut method = argument.clone();
+        method
+            .inputs
+            .extend([coded.clone(), link("blind-reading", target)]);
+        if conflict {
+            method
+                .inputs
+                .push(qualified_link("coding", "protocol", rule));
+        }
+        let id = db.document(&method, Id::blob(PUBLIC))?;
+        fixture::sign(&db, id, &method.scope, "data-origin", 7)?;
+        let head = db.snapshot_id("coded evidence", [case.published].into())?;
+        let (receipt, result) = db.assess_and_deposit(head, &with_argument(query, id))?;
+        Ok((receipt, result))
+    };
+    let (fresh, result) = issue(case.control, false)?;
+    let (early, _) = issue(prior, false)?;
+    let (conflicting, _) = issue(case.control, true)?;
+    let horizon = db.snapshot_id("reports", [case.published].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&db, horizon)?;
+    let mut request: ReviewRequest = serde_json::from_value(json!({
+        "horizon":horizon, "policy":query.policy,
+        "commitment":{"cutoff":case.feature_cutoff,"bindings":[coded, link("science-rule",rule)]},
+        "cases":[{"receipt":fresh},{"receipt":early},{"receipt":conflicting}]
+    }))?;
+    let check = |request: &ReviewRequest, expected: &[Option<RejectionCode>]| -> Result<()> {
+        let mut reports = Vec::new();
+        for archive in [&db, &peer] {
+            let review = archive.review_evidence(request)?;
+            let verdicts: Vec<_> = review
+                .rows
+                .iter()
+                .map(|r| r.rejection.as_ref().map(|e| e.code))
+                .collect();
+            assert_eq!(verdicts, expected, "{:?}", review.rows);
+            reports.push(serde_json::to_value(review.rows)?);
+        }
+        assert_eq!(reports[0], reports[1]);
+        #[cfg(feature = "cli")]
+        assert_eq!(review_cli(&path, request)?["rows"], reports[0]);
+        Ok(())
+    };
+    let invalid = Some(InvalidCase);
+    check(&request, &[None, None, invalid])?;
+    request
+        .commitment
+        .as_mut()
+        .unwrap()
+        .concealed_roles
+        .insert("blind-reading".into());
+    check(&request, &[invalid; 3])?;
+    request.commitment.as_mut().unwrap().plan = Some(plan);
+    check(&request, &[None, Some(OutcomeExposed), invalid])?;
+    let pinned = request.commitment.clone().unwrap();
+    request.cases.truncate(1);
+    for edge in [
+        link("coding", prior),
+        qualified_link("coding", "other", prior),
+        qualified_link("coding", "protocol", rule),
+        link("science-rule", rule),
+    ] {
+        let mut wrong = pinned.clone();
+        wrong.bindings[0] = edge;
+        request.commitment = Some(wrong);
+        check(&request, &[invalid])?;
+    }
+    let mut wrong = pinned.clone();
+    wrong.concealed_roles.insert("missing".into());
+    request.commitment = Some(wrong);
+    check(&request, &[invalid])?;
+    let mut late = pinned;
+    late.bindings.push(link("calibration", case.calibration));
+    request.commitment = Some(late);
+    check(&request, &[Some(InputUnavailable)])?;
+    let replay = peer.replay_assessment(&peer.head(horizon)?, fresh)?;
+    assert!(replay.matches);
+    assert_eq!(
+        serde_json::to_value(replay.replayed)?,
+        serde_json::to_value(result)?
+    );
     Ok(())
 }
 
@@ -428,6 +541,18 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
         before
     );
 
+    // A descendant can recover the parent's index, but only a supplement
+    // at this pin can change the origin search from a scan to a lookup.
+    source.blob(b"later disclosure", Id::blob(PUBLIC))?;
+    let child = source.continue_snapshot("other observations")?;
+    assert_eq!(source.custody_head(child)?.parent, Some(head));
+    receiver.merge_head(&source, child)?;
+    assert_eq!(receiver.custody_head(head)?.opaque, 0);
+    let again = receiver
+        .verify_origin(&received, receipt, "synthetic")
+        .unwrap_err();
+    assert_eq!(again.to_string(), error.to_string());
+
     receiver.merge_head(&source, head)?;
     assert_eq!(
         receiver.verify_origin(&received, receipt, "synthetic")?,
@@ -540,7 +665,7 @@ fn current_review_follows_the_selected_origin_and_its_scoped_withdrawal() -> Res
             ..review_case(plan, receipt, "first")
         });
         let request = ReviewRequest {
-            forecast_plan: Some(plan),
+            commitment: Some(support::commitment(trial.feature_cutoff, Some(plan))),
             ..review_request(
                 trial.feature_cutoff,
                 head.id()?,
@@ -847,17 +972,18 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             ..request
         };
         assert_eq!(
-            a.compare_with_policy(
+            a.compare_registered(
                 &same_controller_head,
                 &same_controller_request,
                 &[candidate_key.verifying_key().into()].into(),
-                policy
+                policy,
+                DefinedStudy
             )
             .unwrap_err()
             .to_string(),
             "independent trial control not established"
         );
-        let result = a.compare_with_policy(
+        let result = a.compare_registered(
             &head,
             &request,
             &[naome_protocol::profile::PublicKey::from(
@@ -865,6 +991,7 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             )]
             .into(),
             policy,
+            DefinedStudy,
         );
         if let Some(field) = empty_field {
             let error = result.unwrap_err();
@@ -902,7 +1029,7 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             for peer in [&a, &receiver] {
                 let view = peer.head(published.id()?)?;
                 assert_eq!(
-                    peer.compare_with_policy(&view, &request, &admitted, policy)?,
+                    peer.compare_registered(&view, &request, &admitted, policy, DefinedStudy)?,
                     id
                 );
                 assert_eq!(
@@ -951,7 +1078,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
     );
 
     let mut req = ReviewRequest {
-        forecast_plan: Some(plan),
+        commitment: Some(support::commitment(i.feature_cutoff, Some(plan))),
         ..review_request(
             i.feature_cutoff,
             i.published,
@@ -965,13 +1092,13 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
     let split = a.review_evidence(&req)?;
     assert!(split.rows.iter().all(|row| row.rejection.is_some()));
     assert_rejected(&split.rows[0], RejectionCode::PartitionConflict);
-    req.cases[1].partition = Some("first".into());
+    req.cases[1].group = Some("first".into());
     let repeated = a.review_evidence(&req)?;
     assert_eq!(support::accepted_receipts(&repeated), [i.receipts[2]]);
     assert_rejected(&repeated.rows[1], RejectionCode::DuplicateCase);
 
     req.cases.push(Case {
-        features: vec![],
+        inputs: vec![],
         ..review_case(plan, i.receipts[2], "first")
     });
     let mut invalid_pair = req.clone();
@@ -1211,7 +1338,7 @@ fn outcome_with_source(
     let receipt_id = evaluation::deposit_receipt(archive, &horizon, &q, &receipt)?;
     let receipts = archive.snapshot("receipts", [horizon.id()?].into())?;
     let request = ReviewRequest {
-        forecast_plan: Some(plan),
+        commitment: Some(support::commitment(cutoff, Some(plan))),
         ..review_request(
             cutoff,
             receipts.id()?,
@@ -1270,12 +1397,19 @@ fn delegation_retains_outcome_exposure_without_claim_coordinates() -> Result<()>
         assert_eq!(result.result, Some(Standing::Supported));
         request.horizon = db.snapshot_id("forecast", [head].into())?;
         request.cases[0].receipt = receipt;
+        let rule = argument.one("science-rule")?;
+        request.commitment.as_mut().unwrap().bindings = vec![link("science-rule", rule)];
         let review = db.review_evidence(&request)?;
         assert_eq!(
             review.rows[0].rejection.as_ref().map(|r| r.code),
             early.then_some(RejectionCode::OutcomeExposed),
             "{:?}",
             review.rows[0].rejection
+        );
+        request.commitment.as_mut().unwrap().bindings[0].target = extra;
+        assert_rejected(
+            &db.review_evidence(&request)?.rows[0],
+            RejectionCode::InvalidCase,
         );
     }
     Ok(())
@@ -1414,7 +1548,7 @@ fn withdrawing_a_cutoff_copy_cannot_make_a_json_outcome_prospective() -> Result<
         let archive = Archive::open(&path)?;
         // The baseline stays readable so this isolates the effect of the missing outcome copy.
         let (mut request, earlier) = outcome_request(&archive, true, false, storage)?;
-        let cutoff = archive.head(request.feature_cutoff.unwrap())?;
+        let cutoff = archive.head(request.commitment.as_ref().unwrap().cutoff)?;
         let withdrawn = if earlier.is_record() {
             archive
                 .read(&cutoff, earlier, "read")?
@@ -1470,7 +1604,7 @@ fn a_gap_at_the_cutoff_only_blocks_inconclusive_json_comparisons() -> Result<()>
         let (request, _) = outcome_request(&archive, early, false, storage)?;
         assert!(
             archive
-                .head(request.feature_cutoff.unwrap())?
+                .head(request.commitment.as_ref().unwrap().cutoff)?
                 .objects
                 .contains(&unrelated)
         );
@@ -1508,7 +1642,7 @@ fn cutoff_file_comparisons_distinguish_missing_bytes_from_invalid_descriptors() 
             later: RawJson::Compact(b""),
         };
         let (request, _) = outcome_request(&archive, true, false, storage)?;
-        let cutoff = archive.head(request.feature_cutoff.unwrap())?;
+        let cutoff = archive.head(request.commitment.as_ref().unwrap().cutoff)?;
         assert!(cutoff.objects.contains(&id));
         assert_eq!(cutoff.objects.contains(&first), !missing);
         let result = archive.review_evidence(&request)?;
@@ -1615,7 +1749,7 @@ fn prospective_review_requires_an_admitted_witness_and_concealed_outcomes() -> R
         let receipt_id = evaluation::deposit_receipt(&a, &horizon, &q, &receipt)?;
         let receipts = a.snapshot("receipts", [horizon.id()?].into())?;
         let req = ReviewRequest {
-            forecast_plan: Some(plan),
+            commitment: Some(support::commitment(cutoff, Some(plan))),
             ..review_request(
                 cutoff,
                 receipts.id()?,
@@ -1997,7 +2131,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         support::accepted_receipts(&b.review_evidence(&req)?).len(),
         4
     );
-    req.cases[0].features = vec![withheld];
+    req.cases[0].inputs = vec![withheld];
     assert_eq!(
         support::accepted_receipts(&b.review_evidence(&req)?).len(),
         3
@@ -2522,7 +2656,7 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
         )?;
         let sig = fixture::sign(&db, obs, "paired trial", "trial-controller", 21)?;
         let head = db.snapshot("observed", [sealed].into())?;
-        let decision = db.compare_with_policy(
+        let decision = db.compare_registered(
             &head,
             &Comparison {
                 plan,
@@ -2532,6 +2666,7 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
             },
             &keys,
             policy,
+            DefinedStudy,
         );
         if let Some(reason) = rejection {
             let error = decision.expect_err("expected the plan to reject this evidence");
@@ -2906,12 +3041,12 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
         .zip(["first", "test"])
         .map(|(receipt, partition)| {
             Ok(Case {
-                features: vec![feature],
+                inputs: vec![feature],
                 receipt,
                 origin: "observed".into(),
                 condition: None,
                 origin_attestations: db.verify_origin(&evidence, receipt, "observed")?,
-                partition: Some(partition.into()),
+                group: Some(partition.into()),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -3108,7 +3243,7 @@ fn check_timed_release(signals: &[&str]) -> Result<()> {
             support::assert_task(&result, |k| k.code == code);
         }
         let request = ReviewRequest {
-            forecast_plan: Some(plan),
+            commitment: Some(support::commitment(case.feature_cutoff, Some(plan))),
             ..review_request(
                 case.feature_cutoff,
                 db.snapshot_id("receipts", Default::default())?,
@@ -3198,7 +3333,7 @@ fn current_prospective_review_binds_the_named_plan_and_live_timing_witness() -> 
     let wrong_mode = timed_release("radial", 2)?;
     let wrong_event = timed_release("axial", 3)?;
     let mut req = ReviewRequest {
-        forecast_plan: Some(plan),
+        commitment: Some(support::commitment(cutoff, Some(plan))),
         ..review_request(
             cutoff,
             db.snapshot_id("receipts", Default::default())?,
@@ -3605,7 +3740,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
             );
             assert_verified(&db, &request, &[label])?;
             for inputs in [[first, third], [third, first]] {
-                request.cases[0].features = inputs.into();
+                request.cases[0].inputs = inputs.into();
                 assert_rejected(
                     &db.review_evidence(&request)?.rows[0],
                     RejectionCode::ReassessmentRequired,
@@ -3823,7 +3958,7 @@ fn check_early_observation(signals: &[&str]) -> Result<()> {
         let (receipt, result) = db.assess_and_deposit(head, &query)?;
         assert_eq!(result.result, Some(Standing::Supported));
         let request = ReviewRequest {
-            forecast_plan: Some(plan),
+            commitment: Some(support::commitment(cutoff, Some(plan))),
             ..review_request(
                 cutoff,
                 db.snapshot_id("received", Default::default())?,

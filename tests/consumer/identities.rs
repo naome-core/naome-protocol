@@ -201,6 +201,43 @@ fn public_grant_and_receipt_replay_match_the_reference() -> Result<()> {
 }
 
 #[test]
+fn checker_grants_and_typed_selections_match_the_independent_policy_identity() -> Result<()> {
+    use naome_protocol::science::Permissions;
+
+    // Test the carrier. Evaluation separately checks what the four linked records mean.
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let item = |kind, subject: &str| {
+        db.document(
+            &Document::new(kind, subject, "identity", json!({}), vec![])?,
+            public,
+        )
+    };
+    let checker = item(Kind::Profile, "checker")?;
+    let method = item(Kind::Profile, "method")?;
+    let primary = item(Kind::Derivation, "primary")?;
+    let second = item(Kind::Derivation, "second")?;
+    let mut policy: Permissions = serde_json::from_value(json!({
+        "limits":{"depth":21,"arity":9,"source_bytes":8192,"program_steps":401},
+        "interpretations":[["surplus",primary],["deficit",second]],
+        "judgment":primary, "checkers":[checker]
+    }))?;
+    // Canonical record ID from the independent Python writer in tools/ci/independent/wire.py.
+    for declarations in [[method, checker], [checker, method]] {
+        let record = policy.document("receiver", &declarations)?;
+        assert_eq!(
+            db.document(&record, public)?.to_string(),
+            "1:0:8bd73b488e26ae189a3dc1dcd8e33257081c01a3224d7a90641ddba38ddb970c"
+        );
+        policy.interpretations.reverse();
+    }
+    assert!(policy.document("receiver", &[method]).is_err());
+    policy.interpretations.push(("surplus".into(), second));
+    assert!(policy.document("receiver", &[checker, method]).is_err());
+    Ok(())
+}
+
+#[test]
 fn custody_review_matches_the_reference() -> Result<()> {
     let a = Archive::memory()?;
     let item = Item::blob(b"report".to_vec(), Id::blob(PUBLIC));

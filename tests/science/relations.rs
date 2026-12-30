@@ -568,6 +568,44 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
         assert!(short.coverage_reasons.contains(&RelationUnknown) && short.relations.len() == 1);
         #[cfg(feature = "cli")]
         check_routing(&study.db, &short, operations + 7, "increase_budget")?;
+        if unit == pair {
+            // Only the two observations measured in pairs need the extra unit.
+            // An unavailable conversion must not suppress the other relation or count as a negative.
+            let ordinary = study.put(
+                Kind::Occurrence,
+                json!({"value":6}),
+                vec![
+                    link("counts", q),
+                    link("unit", single),
+                    link("source-input", study.source),
+                ],
+            )?;
+            let mixed = study.db.snapshot_id("mixed units", [head].into())?;
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("partial.nao");
+            let except = naome_protocol::store::Selection::Except([pair].into());
+            assert_eq!(
+                study
+                    .db
+                    .extract(mixed, &path, &except, Default::default())?
+                    .omitted,
+                1
+            );
+            let recipient = Archive::memory()?;
+            recipient.merge_head(&Archive::open_for_read(&path)?, mixed)?;
+            let partial = recipient.question(mixed, q, 1000, Some(policy))?;
+            assert!(partial.coverage_reasons.contains(&RelationUnknown));
+            assert!(partial.relations.iter().map(|r| r.from).eq([ordinary]));
+            assert_eq!(partial.relation_problems, [ProblemCode::Unavailable].into());
+            // Six shared imports, eight operations for the ordinary edge,
+            // then candidate, condition, numeric field and failed lookup per pair.
+            assert_eq!(partial.relation_operations, Some(6 + 8 + 2 * 4));
+            recipient.merge_head(&study.db, mixed)?;
+            let complete = recipient.question(mixed, q, 1000, Some(policy))?;
+            assert!(!complete.limited_coverage);
+            assert_eq!(complete.relations.len(), 3);
+            assert_eq!(complete.relation_operations, Some(6 + 3 * 8 + 1));
+        }
     }
     Ok(())
 }

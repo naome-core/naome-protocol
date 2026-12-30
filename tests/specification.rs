@@ -305,6 +305,7 @@ mod publication {
         assert!(labels.is_empty(), "undiscoverable facts {labels:?}");
         for (advertised, meanings) in [
             (&science["definition_types"], &rules["definitions"]),
+            (&science["instructions"], &rules["instructions"]),
             (&science["observation_tests"], &rules["observations"]),
             (
                 &science["machine_operations"],

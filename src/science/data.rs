@@ -2,7 +2,7 @@
 //! Only the declared slots of its structure become program inputs.
 use super::{
     Bindings, Document, Engine, Id, Kind, MAX_ITEMS, Problem::*, Value, check_record,
-    definition::Fields, label,
+    definition::Structure, label,
 };
 use anyhow::{Context, Result, bail, ensure};
 
@@ -16,11 +16,11 @@ impl Engine<'_> {
         &mut self,
         doc: &Document,
         active: &[&str],
-        structure: Option<&Fields>,
+        structure: Option<&Structure>,
     ) -> Result<()> {
         ensure!(doc.fields.len() <= MAX_ITEMS, Limit);
         for key in doc.fields.keys().map(String::as_str) {
-            let member = structure.is_some_and(|fields| fields.contains_key(key));
+            let member = structure.is_some_and(|schema| schema.field(key).is_some());
             if active.contains(&key) || member && key == "value" {
                 continue;
             }
@@ -50,17 +50,26 @@ impl Engine<'_> {
         &mut self,
         id: Id,
         doc: &Document,
-        fields: &Fields,
+        schema: &Structure,
         links: &mut Bindings<'_>,
         depth: usize,
     ) -> Result<Vec<Value>> {
-        self.check_fields(doc, &[], Some(fields))?;
+        let fields = &schema.fields;
+        self.check_fields(doc, &[], Some(schema))?;
+        // bind_relations already checked each declared edge, including its
+        // condition. Here the type also requires the exact declarations.
+        for (role, relation) in &schema.relations {
+            self.spend(1)?;
+            check_record(links.relations.get(role.as_str()) == Some(relation))?;
+        }
         let mut members = links.take("field");
         let mut values = Vec::with_capacity(fields.len());
         if members.len() < fields.len() {
+            check_record(doc.kind == Kind::Occurrence)?;
             self.cite(id, links)?;
         }
-        for (name, &(_, kind)) in fields {
+        for (name, kind) in fields {
+            let kind = *kind;
             values.push(
                 match (members.remove(name.as_str()), doc.fields.get(name)) {
                     (Some(child), None) => self.member(child, kind, depth)?,
@@ -70,6 +79,9 @@ impl Engine<'_> {
             );
         }
         check_record(members.is_empty())?;
+        if let Some(check) = schema.validator {
+            ensure!(self.call(check, &values, depth)?.truth()?, Prerequisite);
+        }
         Ok(values)
     }
 

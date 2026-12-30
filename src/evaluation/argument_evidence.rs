@@ -1,16 +1,9 @@
 //! The part of a receipt attributable to one submitted argument.
-use super::{EvaluationContext, MeasurementUse, Receipt, Standing, WarrantReview};
-use crate::{
-    profile::{Document, Kind},
-    store::{Archive, Closure, InventoryReader, ReadBudget, Snapshot},
-    wire::Id,
-};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    ops::Range,
-};
+use super::{EvaluationContext, MeasurementUse, Receipt, ReceiptBranch, Standing, WarrantReview};
+use crate::prelude::*;
+use crate::science::{CHECKER_ROLE, GOAL_TYPE_ROLE, Problem};
+use crate::store::{Archive, Closure, InventoryReader, ReadBudget, Snapshot};
+use std::{collections::btree_map::Entry, ops::Range};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -28,32 +21,32 @@ use WarrantBasis::Delegated;
 macro_rules! methods {
     ($($method:ident => $name:expr, $basis:ident, $roles:expr;)*) => {
         #[derive(Clone, Copy, PartialEq, Eq)]
-        pub(crate) enum Method { $($method,)* Unregistered }
+        pub(crate) enum Method { $($method,)* Custom }
 
         impl Method {
             #[cfg(feature = "cli")]
             pub(crate) fn bindings() -> serde_json::Value {
-                serde_json::json!({$(
+                json!({$(
                     ($name): {"basis":Self::$method.basis(), "operands":Self::$method.operands()},
                 )*})
             }
 
             pub(crate) fn identify(name: &str) -> Self {
                 $(if name == $name { return Self::$method; })*
-                Self::Unregistered
+                Self::Custom
             }
 
             fn basis(self) -> Option<WarrantBasis> {
                 match self {
                     $(Self::$method => Some(WarrantBasis::$basis),)*
-                    Self::Unregistered => None,
+                    Self::Custom => None,
                 }
             }
 
-            pub(super) fn operands(self) -> &'static [&'static str] {
+            pub(crate) fn operands(self) -> &'static [&'static str] {
                 match self {
                     $(Self::$method => $roles,)*
-                    Self::Unregistered => &[],
+                    Self::Custom => &[CHECKER_ROLE, "input", "witness", crate::science::CLAIM_INPUT_ROLE],
                 }
             }
         }
@@ -81,6 +74,15 @@ impl Document {
         self.argument_method_name().map(Method::identify)
     }
 
+    /// Structural selection only. Admission still requires the exact profile and application.
+    pub(super) fn uses_program(&self) -> bool {
+        match self.argument_method() {
+            Some(Method::DefinedRule) => true,
+            Some(Method::Custom) => self.has_role(CHECKER_ROLE),
+            _ => false,
+        }
+    }
+
     pub(super) fn require_argument_method(&self) -> Result<Method> {
         // These diagnostics are also frozen in unresolved assessment transcripts.
         self.argument_method().with_context(|| {
@@ -103,7 +105,7 @@ pub(crate) fn check_operand(claim: &Document, argument: &Document, role: &str) -
     Ok(())
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// Read the citing record at the pinned head to recover the exact edge and its locator.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     pub struct SourceUse {
@@ -112,7 +114,7 @@ crate::profile::unique_json::json_object! {
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     #[derive(PartialEq, Debug)]
     pub struct ArgumentEvidence {
         pub argument: Id,
@@ -121,10 +123,10 @@ crate::profile::unique_json::json_object! {
         #[serde(deserialize_with = "Option::deserialize")]
         pub basis: Option<WarrantBasis>,
         pub source_required: bool,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         pub sources: BTreeSet<SourceUse>,
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         pub uncited_required_tests: BTreeSet<String>,
         #[serde(deserialize_with = "Option::deserialize")]
         pub result: Option<Standing>,
@@ -155,7 +157,7 @@ crate::profile::unique_json::json_object! {
 
 // Serde's Range also accepts positional arrays. Receipts require named bounds.
 fn index_range<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Range<usize>, D::Error> {
-    crate::profile::unique_json::json_object! {
+    json_object! {
         struct Bounds {
             start: usize,
             end: usize,
@@ -216,34 +218,46 @@ impl ArgumentEvidence {
         }
     }
 
-    pub(crate) fn branches_in<'a>(
-        &self,
-        receipt: &'a Receipt,
-    ) -> Result<&'a [super::ReceiptBranch]> {
+    pub(crate) fn branches_in<'a>(&self, receipt: &'a Receipt) -> Result<&'a [ReceiptBranch]> {
         receipt
             .branches
             .get(self.branches.clone())
             .context("invalid argument branch range")
     }
 
-    fn check_unconditional_branches(&self, branches: &[super::ReceiptBranch]) -> Result<()> {
+    fn check_unconditional_branches(&self, branches: &[ReceiptBranch]) -> Result<()> {
         if let Some(side @ (Standing::Supported | Standing::Refuted)) = self.result {
-            for outcome in branches.iter().filter_map(super::ReceiptBranch::standing) {
-                ensure!(
-                    outcome == side,
-                    "recorded argument depends on a branch; reassess before reusing its verdict"
-                );
-            }
+            ensure!(
+                branches
+                    .iter()
+                    .filter_map(ReceiptBranch::standing)
+                    .all(|s| s == side),
+                "recorded argument depends on a branch; reassess before reusing its verdict"
+            );
         }
         Ok(())
     }
 
-    fn is_open(&self) -> bool {
-        matches!(self.result, None | Some(Standing::Unresolved))
-            && self.conditional_result.is_none()
+    fn warrant(&self) -> CaseWarrant {
+        CaseWarrant {
+            result: self.result.unwrap_or(Standing::Unresolved),
+            conditional_result: self.conditional_result,
+        }
     }
 
-    pub(super) fn branch_warrant(&self, branch: &super::ReceiptBranch) -> Result<CaseWarrant> {
+    fn is_open(&self) -> bool {
+        self.warrant() == CaseWarrant::OPEN
+    }
+
+    /// Delegated scores describe a measurement. Only the delegated case can vote.
+    fn condition(&self, branch: &ReceiptBranch) -> Option<Id> {
+        match (self.basis, branch) {
+            (Some(Delegated), ReceiptBranch::Score { result: None, .. }) => None,
+            _ => branch.condition(),
+        }
+    }
+
+    pub(super) fn branch_warrant(&self, branch: &ReceiptBranch) -> Result<CaseWarrant> {
         use Standing::{Refuted, Supported, Unresolved};
         // Diagnostic branches from a failed warrant cannot supply evidence.
         if self.is_open() {
@@ -251,18 +265,17 @@ impl ArgumentEvidence {
         }
         let result = branch.standing().context("missing conditional outcome")?;
         let conditional_result = match branch {
-            super::ReceiptBranch::Delegated {
+            ReceiptBranch::Delegated {
                 conditional_result, ..
             } => *conditional_result,
             _ if self.basis == Some(Delegated) => {
-                anyhow::bail!("missing delegated conditional result")
+                bail!("missing delegated conditional result")
             }
             _ => None,
         };
         ensure!(
             conditional_result.is_none()
-                || (result == Unresolved
-                    && matches!(conditional_result, Some(Supported | Refuted))),
+                || result == Unresolved && matches!(conditional_result, Some(Supported | Refuted)),
             "invalid conditional warrant"
         );
         Ok(CaseWarrant {
@@ -322,21 +335,21 @@ pub(crate) struct CaseWarrant {
 }
 
 impl CaseWarrant {
-    pub(super) const OPEN: Self = Self {
-        result: Standing::Unresolved,
-        conditional_result: None,
-    };
+    pub(super) const OPEN: Self = Self::unconditional(Standing::Unresolved);
+
+    const fn unconditional(result: Standing) -> Self {
+        Self {
+            result,
+            conditional_result: None,
+        }
+    }
 
     pub(super) fn review(accepted: bool, polarity: &str) -> Self {
-        let result = match (accepted, polarity) {
+        Self::unconditional(match (accepted, polarity) {
             (false, _) => Standing::Unresolved,
             (true, "pro") => Standing::Supported,
             (true, _) => Standing::Refuted,
-        };
-        Self {
-            result,
-            ..Self::OPEN
-        }
+        })
     }
 }
 
@@ -351,20 +364,22 @@ pub(crate) struct Warrants {
 }
 
 impl Warrants {
-    fn count(&mut self, standing: Standing, conditional: Option<Standing>, delta: isize) {
+    fn count(&mut self, warrant: CaseWarrant, delta: isize) {
         use Standing::{Contested, Refuted, Supported, Unresolved};
-        let possible = standing.combine_evidence(conditional.unwrap_or(Unresolved));
+        let possible = warrant
+            .result
+            .combine_evidence(warrant.conditional_result.unwrap_or(Unresolved));
         self.pro += delta * isize::from(matches!(possible, Supported | Contested));
         self.con += delta * isize::from(matches!(possible, Refuted | Contested));
-        if standing == Unresolved {
+        if warrant.result == Unresolved {
             self.open += delta;
         } else {
             self.decided += delta;
         }
     }
 
-    pub(crate) fn include(&mut self, standing: Standing) {
-        self.count(standing, None, 1);
+    pub(crate) fn include(&mut self, result: Standing) {
+        self.count(CaseWarrant::unconditional(result), 1);
     }
 
     pub(crate) fn is_empty(self) -> bool {
@@ -389,10 +404,7 @@ impl Warrants {
                 ..CaseWarrant::OPEN
             }
         } else {
-            CaseWarrant {
-                result,
-                ..CaseWarrant::OPEN
-            }
+            CaseWarrant::unconditional(result)
         }
     }
 
@@ -444,11 +456,7 @@ impl Receipt {
     fn warrants(&self) -> Warrants {
         let mut all = Warrants::default();
         for arg in &self.argument_evidence {
-            all.count(
-                arg.result.unwrap_or(Standing::Unresolved),
-                arg.conditional_result,
-                1,
-            );
+            all.count(arg.warrant(), 1);
         }
         all
     }
@@ -468,33 +476,27 @@ impl Receipt {
         for arg in &self.argument_evidence {
             let branches = arg.branches_in(self)?;
             arg.check_unconditional_branches(branches)?;
-            let ordinary = arg.result.unwrap_or(Standing::Unresolved);
+            let ordinary = arg.warrant();
             missing_attribution |= arg.case_attribution_missing && !arg.is_open();
             if missing_attribution {
                 continue;
             }
             let mut seen = BTreeSet::new();
             for branch in branches {
-                if arg.basis == Some(Delegated)
-                    && matches!(branch, super::ReceiptBranch::Score { result: None, .. })
-                {
-                    continue;
-                }
-                let Some(id) = branch.condition() else {
+                let Some(id) = arg.condition(branch) else {
                     continue;
                 };
                 ensure!(seen.insert(id), "ambiguous condition within one argument");
                 let counts = cases.entry(id).or_insert(all);
-                counts.count(ordinary, arg.conditional_result, -1);
-                let warrant = arg.branch_warrant(branch)?;
-                counts.count(warrant.result, warrant.conditional_result, 1);
+                counts.count(ordinary, -1);
+                counts.count(arg.branch_warrant(branch)?, 1);
             }
             if arg.basis == Some(Delegated)
                 && seen.is_empty()
                 && !arg.unconditional_delegated_conflict
-                && (ordinary == Standing::Contested || arg.conditional_result.is_some())
+                && (ordinary.result == Standing::Contested || ordinary.conditional_result.is_some())
             {
-                anyhow::bail!("delegated aggregate lacks case attribution");
+                bail!("delegated aggregate lacks case attribution");
             }
         }
         Ok((!missing_attribution).then(|| {
@@ -508,10 +510,7 @@ impl Receipt {
     /// Return the ordinary standing only when the policy uses that aggregation.
     /// A typed judgment, including an open one, cannot be reduced to a standing.
     pub fn claim_standing(&self, condition: Option<Id>) -> Result<Standing> {
-        ensure!(
-            self.judgment.is_none(),
-            crate::science::Problem::TypedJudgment
-        );
+        ensure!(self.judgment.is_none(), Problem::TypedJudgment);
         let result = match condition {
             Some(id) => {
                 self.case_warrants()?
@@ -536,12 +535,7 @@ impl Receipt {
         if !self.horizon_complete || self.result != Some(Standing::Unresolved) {
             return None;
         }
-        let side = self
-            .argument_evidence
-            .iter()
-            .filter_map(|arg| arg.conditional_result)
-            .fold(Standing::Unresolved, Standing::combine_evidence);
-        matches!(side, Standing::Supported | Standing::Refuted).then_some(side)
+        self.warrants().case_warrant().conditional_result
     }
 
     /// A stored claim-level warrant can be reused only with the scope its branches establish.
@@ -605,55 +599,63 @@ impl EvaluationContext<'_, '_> {
         root: Id,
         document: Option<&Document>,
         rule: Option<&crate::science::BoundRule<'_>>,
-        checked: Option<&BTreeSet<Id>>,
+        checked: Option<&IdSet>,
     ) -> Result<(Closure, Option<Closure>)> {
+        use crate::{profile::AccessUse, store::EVIDENCE_DEPTH};
+        let budget = self.query.budget;
+        let docs = self.documents();
+        let horizon = self.evidence.horizon;
         let method = document.and_then(Document::argument_method);
-        let filter_history = matches!(method, Some(Method::DefinedRule | Method::Delegated))
-            || document.is_some_and(|doc| doc.kind == Kind::Derivation);
+        let Some(doc) = document.filter(|doc| {
+            doc.kind == Kind::Derivation || method == Some(Method::Delegated) || doc.uses_program()
+        }) else {
+            return Ok((horizon.evidence_walk(&[root], budget), None));
+        };
         let mut envelopes = BTreeMap::new();
         let mut history = false;
-        let budget = self.query.budget;
-        let docs = &self.evidence.inventory.documents;
-        let horizon = self.evidence.horizon;
-        let full = if filter_history {
-            horizon.walk_sources(
-                &[root],
-                budget,
-                crate::science::SourceAccess::For(crate::profile::AccessUse::Purpose("read")),
-                |_| true,
-                |id, record, _| {
-                    let mut inputs = vec![record.profile, record.access];
-                    if let Some(doc) = docs.get(&id) {
-                        history |= doc.inputs.iter().any(|e| {
-                            doc.dependency_role(e) == crate::profile::DependencyRole::History
-                        });
-                    } else {
-                        inputs.extend(record.edges.iter().map(|e| e.target));
-                    }
-                    envelopes.insert(id, inputs);
-                    Ok(())
-                },
-            )?
-        } else {
-            horizon.evidence_walk(&[root], budget)
-        };
+        let full = horizon.walk_sources(
+            &[root],
+            budget,
+            crate::science::SourceAccess::For(AccessUse::Purpose("read")),
+            |_| true,
+            |id, record, _| {
+                let headers = if let Some(doc) = docs.get(&id) {
+                    history |= doc.has_history();
+                    vec![record.profile, record.access]
+                } else {
+                    record.inputs().collect()
+                };
+                envelopes.insert(id, headers);
+                Ok(())
+            },
+        )?;
         let complete = full.frontier.is_empty();
-        // Comparison history is not provenance for the current inputs. Remove
-        // it once from both the correction graph and the warrant graph.
+        // One projection handles both kinds of cut. History can be removed
+        // only after a complete access walk. A second use still follows the
+        // same record when another path uses only its recorded fields.
+        let project =
+            |full: &Closure, include: &mut dyn FnMut(Id, &crate::profile::Link) -> bool| {
+                Archive::walk_inputs(&[root], budget, EVIDENCE_DEPTH, |id| {
+                    ensure!(full.visited.contains(&id), "unavailable premise");
+                    let mut inputs = envelopes.get(&id).cloned().unwrap_or_default();
+                    if let Some(record) = docs.get(&id) {
+                        for edge in &record.inputs {
+                            if (!complete || !record.historical(edge)) && include(id, edge) {
+                                inputs.push(edge.target);
+                            }
+                        }
+                    }
+                    Ok(inputs)
+                })
+            };
         let full = if complete && history {
-            Archive::walk_inputs(&[root], budget, crate::store::EVIDENCE_DEPTH, |id| {
-                let mut inputs = envelopes.get(&id).cloned().unwrap_or_default();
-                if let Some(doc) = docs.get(&id) {
-                    inputs.extend(doc.active_links().map(|edge| edge.target));
-                }
-                Ok(inputs)
-            })?
+            project(&full, &mut |_, _| true)?
         } else {
             full
         };
         let mut recorded = super::correction::RecordedUses::default();
-        if let (Some(rule), Some(argument)) = (rule, document) {
-            recorded.include(root, argument, rule);
+        if let Some(binding) = rule {
+            recorded.include(root, doc, binding);
         } else if complete
             && method == Some(Method::Delegated)
             && let Ok(grants) = self.science_grants()
@@ -665,53 +667,33 @@ impl EvaluationContext<'_, '_> {
                 budget,
             );
         }
-        // An interpretation selects already evaluated arguments. They retain
-        // their scoped checks. A second path through an input, plan or method
-        // is an independent use, even when it reaches the same record.
         let selected = checked.filter(|ids| {
             complete
-                && document.is_some_and(|doc| {
-                    doc.kind == Kind::Derivation
-                        && doc.roles("argument").any(|id| ids.contains(&id))
-                })
+                && doc.kind == Kind::Derivation
+                && doc.roles("argument").any(|id| ids.contains(&id))
         });
         if recorded.is_empty() && selected.is_none() {
             return Ok((full, None));
         }
-        // Cut the incoming use, never the record. Another premise can reach
-        // the same occurrence and still needs its complete original chain.
         let mut fields = BTreeSet::new();
-        let mut active =
-            Archive::walk_inputs(&[root], budget, crate::store::EVIDENCE_DEPTH, |id| {
-                ensure!(full.visited.contains(&id), "unavailable premise");
-                let mut inputs = envelopes.get(&id).cloned().unwrap_or_default();
-                if let Some(doc) = docs.get(&id) {
-                    for edge in &doc.inputs {
-                        if complete
-                            && doc.dependency_role(edge) == crate::profile::DependencyRole::History
-                        {
-                            continue;
-                        }
-                        if recorded.repeated(id, edge)
-                            || (id == root
-                                && edge.role == "argument"
-                                && selected.is_some_and(|ids| ids.contains(&edge.target)))
-                        {
-                            continue;
-                        }
-                        if recorded.fields(id, edge)
-                            && let Some(headers) = envelopes.get(&edge.target)
-                            && headers.iter().all(|h| full.visited.contains(h))
-                        {
-                            fields.insert(edge.target);
-                            fields.extend(headers);
-                        } else {
-                            inputs.push(edge.target);
-                        }
-                    }
-                }
-                Ok(inputs)
-            })?;
+        let mut active = project(&full, &mut |id, edge| {
+            if recorded.repeated(id, edge)
+                || (id == root
+                    && edge.role == "argument"
+                    && selected.is_some_and(|ids| ids.contains(&edge.target)))
+            {
+                return false;
+            }
+            if recorded.fields(id, edge)
+                && let Some(headers) = envelopes.get(&edge.target)
+                && headers.iter().all(|h| full.visited.contains(h))
+            {
+                fields.insert(edge.target);
+                fields.extend(headers);
+                return false;
+            }
+            true
+        })?;
         active.visited.extend(fields);
         // A cut walk cannot resolve an input skipped by the full walk.
         // Preserve both limits before classifying a read as unavailable.
@@ -732,12 +714,18 @@ impl EvaluationContext<'_, '_> {
     /// relying on a native computation preserved inside a signed assessment.
     pub(super) fn check_claim_bindings(&self, method: Method, argument: &Document) -> Result<()> {
         let claim = &self.claim;
+        if method == Method::Custom && !argument.uses_program() {
+            bail!("unknown predicate or scientific evaluator")
+        }
         for &role in method.operands() {
             check_operand(claim, argument, role)?;
         }
+        if claim.has_role(CHECKER_ROLE) {
+            ensure!(method == Method::Custom, Problem::Incompatible);
+        }
         let predicate = claim.builtin_predicate();
         if claim.has_science_rule()
-            || claim.has_role(crate::science::GOAL_TYPE_ROLE)
+            || claim.has_role(GOAL_TYPE_ROLE)
             || (predicate == Some(crate::science::GOAL_PREDICATE)
                 && claim.fields.contains_key("goal"))
         {
@@ -749,12 +737,12 @@ impl EvaluationContext<'_, '_> {
         if claim.report_rule() {
             ensure!(
                 !claim.has_science_rule()
-                    && !claim.has_role(crate::science::GOAL_TYPE_ROLE)
+                    && !claim.has_role(GOAL_TYPE_ROLE)
                     && matches!(
                         method,
                         Method::DefinedRule | Method::ReviewedWarrant | Method::Delegated
                     ),
-                crate::science::Problem::Incompatible
+                Problem::Incompatible
             );
         }
         if method == Method::CertifiedHull {
@@ -777,7 +765,8 @@ impl EvaluationContext<'_, '_> {
         bytes: &mut ReadBudget,
     ) -> Result<BTreeSet<SourceUse>> {
         let claim = &self.claim;
-        let mut verified = BTreeMap::new();
+        let mut delegated = BTreeMap::new();
+        let mut computed = BTreeMap::new();
         let mut sources = BTreeSet::new();
         let mut remaining = self.query.budget;
         let mut pending = Vec::new();
@@ -787,15 +776,16 @@ impl EvaluationContext<'_, '_> {
                 .as_ref()
                 .map_or((receipt, policy), |(r, id)| (r, *id));
             let mut issuer_grants = None;
-            for evidence in &transcript.argument_evidence {
-                let branches = evidence.branches_in(transcript)?;
+            for proof in &transcript.argument_evidence {
+                let branches = proof.branches_in(transcript)?;
                 let scores = branches.iter().any(|b| b.score().is_some());
-                if !scores && evidence.is_open() {
+                if !scores && proof.is_open() {
                     continue;
                 }
-                let arg = self.doc(evidence.argument, Kind::Argument)?;
+                let id = proof.argument;
+                let arg = self.doc(id, Kind::Argument)?;
                 ensure!(
-                    arg.one("claim")? == self.query.target && arg.same_context(claim),
+                    self.targets_claim(arg)?,
                     "recorded argument targets another claim; reassess"
                 );
                 let method = arg.require_argument_method()?;
@@ -804,101 +794,99 @@ impl EvaluationContext<'_, '_> {
                     "a disclosed forecast requires direct verification"
                 );
                 ensure!(
-                    evidence.method.as_deref() == arg.argument_method_name()
-                        && evidence.basis == method.basis(),
+                    proof.method.as_deref() == arg.argument_method_name()
+                        && proof.basis == method.basis(),
                     "recorded warrant misidentifies the method or its basis"
                 );
-                // Cache by the record that supplies the decision. Several arguments
-                // can forward one assessment. The argument itself must still bind the claim.
-                let (key, record) = if method == Method::Delegated {
-                    self.delegated_assessment(arg)?
-                } else {
-                    (evidence.argument, arg)
+                let verify = |warrant: &CaseWarrant| -> Result<()> {
+                    let score = claim.score_only();
+                    ensure!(
+                        proof.result == (!score).then_some(warrant.result)
+                            && proof.conditional_result
+                                == warrant.conditional_result.filter(|_| !score),
+                        "recorded warrant differs from the checked evidence; reassess"
+                    );
+                    Ok(())
                 };
-                let checked = match verified.entry(key) {
-                    Entry::Occupied(slot) => slot.into_mut(),
-                    Entry::Vacant(slot) if method == Method::Delegated => {
+                // Traverse each signed assessment once. Even when two
+                // arguments share it, verify both attributions.
+                if method == Method::Delegated {
+                    let (key, record) = self.delegated_assessment(arg)?;
+                    if let Entry::Vacant(slot) = delegated.entry(key) {
                         let nested = super::replay::delegated_transcript(record)?;
-                        let (warrant, cases) = super::outcomes::DelegatedCases::project(
+                        slot.insert(super::outcomes::DelegatedCases::project(
                             claim,
                             record,
                             nested.as_ref(),
-                        )?;
+                        )?);
                         if let Some(nested) = nested {
                             pending.push((nested, record.one("policy")?));
                         }
-                        slot.insert(Some((warrant, CheckedBranches::Delegated(cases))))
                     }
-                    Entry::Vacant(slot) => {
-                        ensure!(
-                            method != Method::Unregistered,
-                            "unknown recorded warrant; reassess"
-                        );
-                        self.check_claim_bindings(method, arg)?;
-                        if method != Method::DefinedRule {
-                            slot.insert(None);
-                            continue;
-                        }
-                        let mut trace = super::Trace::default();
-                        let mut proof =
-                            ArgumentEvidence::new(key, Some(arg), false, &trace.receipt);
-                        let (warrant, inspected_only) = self
-                            .defined_rule(
-                                arg,
-                                self.bind_rule(arg, key, remaining),
-                                &mut proof,
-                                &mut trace,
-                                bytes,
-                                Some(&mut remaining),
-                            )
-                            .context("reassess the recorded scientific warrant")?;
-                        slot.insert(Some((
-                            warrant,
-                            CheckedBranches::Sources(
-                                proof.sources,
-                                trace.receipt.branches,
-                                inspected_only,
-                            ),
-                        )))
+                    let (warrant, cases) = &delegated[&key];
+                    verify(warrant)?;
+                    cases.check(proof, branches)?;
+                    continue;
+                }
+                ensure!(
+                    method != Method::Custom,
+                    "unknown recorded warrant; reassess"
+                );
+                if let Entry::Vacant(slot) = computed.entry(id) {
+                    self.check_claim_bindings(method, arg)?;
+                    if method != Method::DefinedRule {
+                        slot.insert(None);
+                        continue;
                     }
-                };
-                let Some((warrant, expected)) = checked.as_ref() else {
+                    let mut trace = super::Trace::default();
+                    let mut local = ArgumentEvidence::new(id, Some(arg), false, &trace.receipt);
+                    let (warrant, requirements) = self
+                        .defined_rule(
+                            arg,
+                            self.bind_rule(arg, id, remaining),
+                            &mut local,
+                            &mut trace,
+                            bytes,
+                            Some(&mut remaining),
+                        )
+                        .context("reassess the recorded scientific warrant")?;
+                    slot.insert(Some((
+                        warrant,
+                        local.sources,
+                        trace.receipt.branches,
+                        requirements,
+                    )));
+                }
+                let Some((warrant, expected, reports, requirements)) = &computed[&id] else {
                     continue;
                 };
-                let score = claim.score_only();
+                verify(warrant)?;
+                let grants = match &issuer_grants {
+                    Some(grants) => grants,
+                    None => issuer_grants.insert(crate::science::Grants::read(
+                        self.doc(issuer, Kind::Policy)?,
+                    )?),
+                };
                 ensure!(
-                    evidence.result == (!score).then_some(warrant.result)
-                        && evidence.conditional_result
-                            == warrant.conditional_result.filter(|_| !score),
-                    "recorded warrant differs from the checked evidence; reassess"
-                );
-                match expected {
-                    CheckedBranches::Sources(expected, reports, inspected_only) => {
-                        use super::ReceiptBranch::Calculation;
-                        let grants = match &issuer_grants {
-                            Some(grants) => grants,
-                            None => issuer_grants.insert(crate::science::Grants::read(
-                                self.doc(issuer, Kind::Policy)?,
-                            )?),
-                        };
-                        ensure!(
-                            matches!((branches,reports.as_slice()),
-                                  ([actual @ ..,Calculation{calculation:a}],[verified @ ..,Calculation{calculation:b}])
-                                  if actual==verified && a.same_evidence(b, grants, inspected_only)),
-                            if claim.report_rule() {
-                                "delegated report differs from the signed observation"
-                            } else {
-                                "recorded computation differs from the checked evidence; reassess"
-                            }
-                        );
-                        ensure!(
-                            evidence.sources == *expected,
-                            "recorded calculation cites other sources"
-                        );
-                        sources.extend(expected);
+                    self.same_computation(
+                        id,
+                        grants,
+                        requirements,
+                        self.query.budget,
+                        branches,
+                        reports
+                    )?,
+                    if claim.report_rule() {
+                        "delegated report differs from the signed observation"
+                    } else {
+                        "recorded computation differs from the checked evidence; reassess"
                     }
-                    CheckedBranches::Delegated(expected) => expected.check(evidence, branches)?,
-                }
+                );
+                ensure!(
+                    proof.sources == *expected,
+                    "recorded calculation cites other sources"
+                );
+                sources.extend(expected);
             }
             current = pending.pop();
             if current.is_none() {
@@ -914,7 +902,7 @@ impl EvaluationContext<'_, '_> {
         let receipt = self.doc(id, Kind::Assessment)?;
         ensure!(
             self.targets_claim(receipt)?
-                && (!receipt.fields.contains_key("original_transcript")
+                && (!receipt.has_transcript()
                     || receipt
                         .links(crate::science::RULE_ROLE)
                         .eq(claim.science_rules()))
@@ -935,46 +923,37 @@ impl EvaluationContext<'_, '_> {
     ) -> Result<()> {
         proof.signed_sources(id, receipt, self);
         let claim = self.query.target;
-        // Each signed witness identifies the original citing document. Following that record
-        // keeps scoped corrections and private locators attached to their original edge.
-        let mut witnesses: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
-        for edge in receipt.links("source-witness") {
-            witnesses
-                .entry(edge.target)
-                .or_default()
-                .insert(edge.qualifier.parse().context("invalid source witness")?);
-        }
+        // Resolve each citing record once. Its edge carries the original
+        // access policy, private locator and correction scope.
         let mut inputs = BTreeSet::new();
+        let docs = self.evidence.inventory;
+        let mut witnesses = BTreeMap::<Id, IdSet>::new();
+        for edge in receipt.links("source-witness") {
+            let source = edge.qualifier.parse().context("invalid source witness")?;
+            witnesses.entry(edge.target).or_default().insert(source);
+        }
         for (record, wanted) in witnesses {
-            let witness = self
-                .evidence
-                .inventory
+            let doc = docs
                 .documents
                 .get(&record)
                 .context("source witness unavailable")?;
-            let bound: BTreeSet<_> = if witness.kind == Kind::Assessment {
-                signed_source_targets(witness, [claim, self.query.policy], self.evidence.inventory)
-                    .collect()
+            let eligible: BTreeSet<_> = if doc.kind == Kind::Assessment {
+                signed_source_targets(doc, [claim, self.query.policy], docs).collect()
             } else {
-                // Reviews and tests cite through signed records. Only a
-                // certified projection is a direct, uncomputed citation.
-                let certified = witness.argument_method() == Some(Method::CertifiedHull);
-                witness
-                    .inputs
+                let projection = doc.argument_method() == Some(Method::CertifiedHull);
+                doc.inputs
                     .iter()
-                    .filter(|e| {
-                        (certified && e.role == "projection")
-                            || computed.contains(&SourceUse {
-                                record,
-                                source: e.target,
-                            })
+                    .filter_map(|edge| {
+                        let source = edge.target;
+                        (projection && edge.role == "projection"
+                            || computed.contains(&SourceUse { record, source }))
+                        .then_some(source)
                     })
-                    .map(|e| e.target)
                     .collect()
             };
             for source in wanted {
                 ensure!(
-                    bound.contains(&source),
+                    eligible.contains(&source),
                     "source witness does not bind a source"
                 );
                 ensure!(
@@ -998,9 +977,4 @@ impl EvaluationContext<'_, '_> {
         }
         Ok(())
     }
-}
-
-enum CheckedBranches {
-    Sources(BTreeSet<SourceUse>, Vec<super::ReceiptBranch>, BTreeSet<Id>),
-    Delegated(super::outcomes::DelegatedCases),
 }

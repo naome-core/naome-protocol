@@ -1,7 +1,7 @@
 //! Local navigation only. Never deserialize abbreviations into a wire or evidence ID.
 use super::{Archive, ArchiveError, InventoryReader, MAX_SOURCE_BYTES, NotVisible, ReadBudget};
-use crate::wire::Id;
-use anyhow::{Context, Result, ensure};
+use crate::wire::{Id, IdSet};
+use anyhow::{Context, Error, Result, ensure};
 use rusqlite::params;
 use serde::Serialize;
 use std::str::FromStr;
@@ -13,7 +13,13 @@ pub const REFERENCE_BYTES: usize = 64 << 20;
 
 /// A registered snapshot prefix, an explicit working tip (@ or @source), or a full ID.
 #[derive(Clone, Debug)]
-pub struct HeadRef(Selector);
+pub struct HeadRef(Head);
+
+#[derive(Clone, Debug)]
+enum Head {
+    Pin(Selector),
+    Tip(Option<String>),
+}
 
 /// A record prefix or a full ID. Full blob IDs remain valid on mixed object paths.
 #[derive(Clone, Debug)]
@@ -23,7 +29,6 @@ pub struct RecordRef(Selector);
 enum Selector {
     Exact(Id),
     Prefix(String),
-    Tip(Option<String>),
 }
 
 fn parse(text: &str, tag: &str) -> Result<Selector> {
@@ -43,24 +48,24 @@ fn parse(text: &str, tag: &str) -> Result<Selector> {
 }
 
 impl FromStr for HeadRef {
-    type Err = anyhow::Error;
+    type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
         if let Some(source) = text.strip_prefix('@') {
             ensure!(
                 source.len() <= MAX_SOURCE_BYTES,
                 ArchiveError::InvalidSourceName
             );
-            Ok(Self(Selector::Tip(
+            Ok(Self(Head::Tip(
                 (!source.is_empty()).then(|| source.to_owned()),
             )))
         } else {
-            Ok(Self(parse(text, "1:1:")?))
+            Ok(Self(Head::Pin(parse(text, "1:1:")?)))
         }
     }
 }
 
 impl FromStr for RecordRef {
-    type Err = anyhow::Error;
+    type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
         Ok(Self(parse(text, "1:0:")?))
     }
@@ -68,7 +73,7 @@ impl FromStr for RecordRef {
 
 impl From<Id> for HeadRef {
     fn from(id: Id) -> Self {
-        Self(Selector::Exact(id))
+        Self(Head::Pin(Selector::Exact(id)))
     }
 }
 
@@ -80,12 +85,24 @@ impl From<Id> for RecordRef {
 
 impl Default for HeadRef {
     fn default() -> Self {
-        Self(Selector::Tip(None))
+        Self(Head::Tip(None))
+    }
+}
+
+// Keep the full pin for unregistered predecessors and collisions.
+// A navigation hint must name this exact object in its authorized namespace.
+fn navigation(id: Id, unique: impl FnOnce(&str) -> Result<bool>) -> Result<String> {
+    let full = id.to_string();
+    let prefix = &full[..4 + NAVIGATION_DIGITS];
+    if unique(prefix)? {
+        Ok(prefix[4..].to_owned())
+    } else {
+        Ok(full)
     }
 }
 
 impl Archive {
-    fn candidates(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Id>> {
+    pub(super) fn candidates(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Id>> {
         Ok(self
             .db
             .prepare_cached(sql)?
@@ -100,15 +117,8 @@ impl Archive {
         )
     }
 
-    /// Keep a full pin for unregistered predecessors and for the rare
-    /// collision at the recommended navigation length.
     pub(super) fn head_reference(&self, head: Id) -> Result<String> {
-        let full = head.to_string();
-        let prefix = &full[..4 + NAVIGATION_DIGITS];
-        if self.matching_heads(prefix)? == [head] {
-            return Ok(prefix[4..].to_owned());
-        }
-        Ok(full)
+        navigation(head, |prefix| Ok(self.matching_heads(prefix)? == [head]))
     }
 
     /// Resolve within the same transaction as the subsequent use of the pin.
@@ -119,29 +129,27 @@ impl Archive {
     /// Prefixes select registered manifests, never point-only or linked receipt witnesses.
     pub fn resolve_head_ref(&self, selector: &HeadRef) -> Result<Id> {
         self.with_read_view(|| {
-            let (matches,missing) = match &selector.0 {
-                Selector::Exact(id) => return Ok(*id),
-                Selector::Prefix(prefix) => (self.matching_heads(prefix)?, ArchiveError::UnknownSnapshot),
-                Selector::Tip(source) => {
+            let (matches, missing) = match &selector.0 {
+                Head::Pin(Selector::Exact(id)) => return Ok(*id),
+                Head::Pin(Selector::Prefix(prefix)) => (self.matching_heads(prefix)?, ArchiveError::UnknownSnapshot),
+                Head::Tip(source) => {
                     // Partial imports are never allowed to displace a local working tip.
-                    let mut tips = self.candidates(
-                        "SELECT head FROM custody_tips t
-                         WHERE (?1 IS NULL OR source=?1) AND NOT EXISTS (
-                           SELECT 1 FROM archive_seal_parents p
-                           WHERE p.source=t.source AND p.parent=t.head
-                         ) LIMIT 2", [source])?;
+                    let sql = format!("{} LIMIT 2", super::snapshot::LIVE_TIPS);
+                    let mut tips = self.candidates(&sql, [source])?;
                     if tips.is_empty() {
-                        tips=self.candidates(
+                        tips = self.candidates(
                             "SELECT id FROM heads WHERE NOT local AND
-                             (?1 IS NULL OR json_extract(CAST(manifest AS TEXT),'$.source')=?1) LIMIT 2", [source])?;
+                             (?1 IS NULL OR json_extract(CAST(manifest AS TEXT),'$.source')=?1) LIMIT 2",
+                            [source],
+                        )?;
                     }
                     (tips, ArchiveError::NoSnapshot)
                 }
             };
             let id = match matches.as_slice() {
-                [id]=>*id,
-                []=>return Err(missing.into()),
-                _=>return Err(ArchiveError::AmbiguousHeadReference.into()),
+                [id] => *id,
+                [] => return Err(missing.into()),
+                _ => return Err(ArchiveError::AmbiguousHeadReference.into()),
             };
             self.active_manifest(id)?;
             Ok(id)
@@ -156,7 +164,6 @@ impl Archive {
             Selector::Prefix(prefix) => {
                 self.with_read_view(|| self.inventory_reader(head)?.record_prefix(prefix, purpose))
             }
-            Selector::Tip(_) => unreachable!(),
         }
     }
 
@@ -178,7 +185,6 @@ impl Archive {
         let prefix = match &record.0 {
             Selector::Exact(id) => return Ok(*id),
             Selector::Prefix(prefix) => prefix,
-            Selector::Tip(_) => unreachable!(),
         };
         self.with_read_view(|| {
             let candidates = self.candidates(
@@ -191,10 +197,11 @@ impl Archive {
                 ],
             )?;
             unique_record(candidates, |id, bytes| {
-                let access =
-                    super::scalar(&self.db, "SELECT access FROM objects WHERE id=?", [id])?;
+                let access = self
+                    .catalog_access(id)?
+                    .context(rusqlite::Error::QueryReturnedNoRows)?;
                 bytes.charge(self.size(access)?)?;
-                self.check_access(access, |policy| crate::profile::allows(policy, "read"))?;
+                self.check_access(access, "read")?;
                 bytes.charge(self.size(id)?)?;
                 self.resolve_local(id)?;
                 Ok(())
@@ -207,20 +214,13 @@ impl InventoryReader<'_> {
     /// The caller already verified this record. Most short references have
     /// a single inventory row. Only a collision needs another access check.
     pub(super) fn short_reference(&self, id: Id) -> Result<String> {
-        let full = id.to_string();
-        let prefix = &full[..4 + NAVIGATION_DIGITS];
-        let candidates =
-            self.tree
-                .borrow_mut()
-                .prefix_after(self.manifest().inventory, prefix, None, 2)?;
-        if candidates == [id]
-            || self
-                .record_prefix(prefix, "read")
-                .is_ok_and(|record| record == id)
-        {
-            return Ok(prefix[4..].to_owned());
-        }
-        Ok(full)
+        navigation(id, |prefix| {
+            let candidates =
+                self.tree
+                    .borrow_mut()
+                    .prefix_after(self.manifest().inventory, prefix, None, 2)?;
+            Ok(candidates == [id] || self.record_prefix(prefix, "read").is_ok_and(|r| r == id))
+        })
     }
 
     fn record_prefix(&self, prefix: &str, purpose: &str) -> Result<Id> {
@@ -241,8 +241,7 @@ impl InventoryReader<'_> {
                 let access = self.read_access(id, false)?;
                 bytes.charge(self.archive.size(access)?)?;
                 let usage = super::AccessUse::Purpose(purpose);
-                self.archive
-                    .check_scoped_access(access, |policy| usage.permits(policy))?;
+                self.archive.check_scoped_access(access, usage.purpose())?;
                 usage.check_derivative(id, &self.read_payload(id, bytes)?)?;
             }
             Ok(())
@@ -250,14 +249,13 @@ impl InventoryReader<'_> {
     }
 }
 
-/// Prefix resolution and history must conceal the same inaccessible inputs.
-fn visible<T>(read: Result<T>) -> Result<bool> {
+/// Navigation, search and snapshot differences share the same visibility boundary.
+/// A storage failure or exhausted allowance must never be treated as absence.
+pub(super) fn visible<T>(read: Result<T>, limit: impl Into<Error>) -> Result<bool> {
     match read {
         Ok(_) => Ok(true),
         Err(e) if e.is::<NotVisible>() => Ok(false),
-        Err(e) if e.is::<super::InventoryBudgetExceeded>() => {
-            Err(ArchiveError::ReferenceLimit.into())
-        }
+        Err(e) if e.is::<super::InventoryBudgetExceeded>() => Err(limit.into()),
         Err(_) => Err(ArchiveError::ArchiveReadFailed.into()),
     }
 }
@@ -273,7 +271,7 @@ fn unique_record(
     let mut budget = ReadBudget::new(REFERENCE_BYTES);
     let mut found = None;
     for id in candidates {
-        if visible(verify(id, &mut budget))? {
+        if visible(verify(id, &mut budget), ArchiveError::ReferenceLimit)? {
             ensure!(found.is_none(), ArchiveError::AmbiguousRecordReference);
             found = Some(id);
         }
@@ -287,7 +285,7 @@ pub struct HistoryEntry {
     pub head: Id,
     pub reference: String,
     pub source: String,
-    pub parents: std::collections::BTreeSet<Id>,
+    pub parents: IdSet,
     pub local: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readable: Option<bool>,
@@ -328,23 +326,19 @@ impl Archive {
                 after.map(|id| id.to_string()).unwrap_or_default(),
                 limit as i64 + 1
             ])?;
-            let mut entries = Vec::<HistoryEntry>::new();
+            let mut entries = Vec::new();
             let budget = ReadBudget::new(REFERENCE_BYTES);
-            while let Some(row) = rows.next()? {
-                if entries.len() == limit {
-                    let after = entries.last().map(|e| e.head);
-                    return Ok(HistoryPage {
-                        record,
-                        entries,
-                        after,
-                    });
-                }
+            while entries.len() < limit
+                && let Some(row) = rows.next()?
+            {
                 let head = row.get(0)?;
                 let manifest = self.active_manifest(head)?;
                 let readable = if let Some(id) = record {
                     let view = InventoryReader::paged(self, manifest.clone());
-                    let mut reads = budget.shared_allowance();
-                    Some(visible(view.resolve_bounded(id, &mut reads))?)
+                    Some(visible(
+                        view.resolve_bounded(id, &mut budget.shared_allowance()),
+                        ArchiveError::ReferenceLimit,
+                    )?)
                 } else {
                     None
                 };
@@ -359,8 +353,12 @@ impl Archive {
             }
             Ok(HistoryPage {
                 record,
+                after: if entries.len() == limit && rows.next()?.is_some() {
+                    entries.last().map(|entry| entry.head)
+                } else {
+                    None
+                },
                 entries,
-                after: None,
             })
         })
     }

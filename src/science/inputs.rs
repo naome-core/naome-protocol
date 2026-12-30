@@ -1,17 +1,14 @@
 //! Keep every dependency in the closure, including all chunk identities and
 //! their permissions. Fetch scientific file content in the budgeted reader.
 //! A separate reference to a file or block still requires ordinary resolution.
-use super::{Document, Id, Kind};
+use crate::prelude::*;
 use crate::{
-    profile::DependencyRole,
     store::{
         AccessUse, Archive, Closure, EVIDENCE_DEPTH, InventoryBudgetExceeded, InventoryReader,
         ReadBudget,
     },
     wire::Record,
 };
-use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum SourceAccess<'a> {
     Budgeted(&'a mut ReadBudget),
@@ -34,7 +31,7 @@ impl InventoryReader<'_> {
         };
         let mut required = BTreeSet::from_iter(roots.iter().copied());
         // Every use must permit deferred block reads. An interpreter needs no byte type.
-        let mut readers = BTreeMap::<Id, BTreeSet<Id>>::new();
+        let mut readers = BTreeMap::<Id, IdSet>::new();
         let mut byte_types = BTreeSet::new();
         let mut chunks = BTreeMap::new();
         let mut blobs = Vec::new();
@@ -73,7 +70,7 @@ impl InventoryReader<'_> {
                             } else {
                                 required.insert(edge.target);
                             }
-                        } else if doc.dependency_role(edge) != DependencyRole::ReceiptContext {
+                        } else if !doc.receipt_context(&edge.role) {
                             required.insert(edge.target);
                         }
                     }
@@ -99,8 +96,9 @@ impl InventoryReader<'_> {
             let result = if deferred.contains(&id) && !required.contains(&id) {
                 match &mut access {
                     Budgeted(bytes) => self.readable_bounded(id, bytes),
-                    For(usage) => self.authorize(id, *usage).map(drop),
+                    For(usage) => self.authorize(id, *usage),
                 }
+                .map(drop)
             } else {
                 fetch(&mut access, id).map(drop)
             };

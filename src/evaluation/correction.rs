@@ -1,16 +1,14 @@
 use super::Method;
+use crate::prelude::*;
+use crate::science::{self, BoundRule};
+use anyhow::anyhow;
+use std::{borrow::Borrow, rc::Rc};
 
 impl Document {
     pub(crate) fn calibrated(&self) -> bool {
-        matches!(self.argument_method(), Some(Method::DefinedRule)) && self.has_role("calibration")
+        self.argument_method() == Some(Method::DefinedRule) && self.has_role("calibration")
     }
 }
-use crate::{
-    profile::{Document, Kind},
-    wire::Id,
-};
-use anyhow::{Context, Result, anyhow, ensure};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// A selection is local to an argument and the matching pins on its claim.
 /// A native receipt lists dependencies again for audit and access. A copy
@@ -18,16 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct RecordedUses {
     roles: BTreeMap<Id, BTreeSet<String>>,
-    repeated: BTreeMap<Id, BTreeSet<Id>>,
+    repeated: BTreeMap<Id, IdSet>,
 }
 
 impl RecordedUses {
-    pub(super) fn include(
-        &mut self,
-        id: Id,
-        argument: &Document,
-        rule: &crate::science::BoundRule<'_>,
-    ) {
+    pub(super) fn include(&mut self, id: Id, argument: &Document, rule: &BoundRule<'_>) {
         if let Some(roles) = rule.observations().map(|r| &r.recorded)
             && !roles.is_empty()
             && let Ok(claim) = argument.one("claim")
@@ -44,13 +37,13 @@ impl RecordedUses {
         self.roles.is_empty()
     }
 
-    pub(super) fn fields(&self, id: Id, edge: &crate::profile::Link) -> bool {
+    pub(super) fn fields(&self, id: Id, edge: &Link) -> bool {
         self.roles
             .get(&id)
             .is_some_and(|roles| roles.contains(&edge.role))
     }
 
-    pub(super) fn repeated(&self, id: Id, edge: &crate::profile::Link) -> bool {
+    pub(super) fn repeated(&self, id: Id, edge: &Link) -> bool {
         edge.role == "dependency"
             && self
                 .repeated
@@ -61,52 +54,55 @@ impl RecordedUses {
     /// Resolve forwarded or indexed arguments against the recipient's own
     /// grants. Without a checked binding, retain all paths conservatively.
     pub(super) fn resolve(
-        docs: &BTreeMap<Id, Document>,
+        docs: &Documents,
         members: impl Iterator<Item = Id> + Clone,
-        grants: std::rc::Rc<crate::science::Grants>,
+        grants: Rc<science::Grants>,
         mut budget: usize,
     ) -> Self {
         let lookup = |id| docs.get(&id);
         let mut selected = Self::default();
-        for id in members.clone() {
-            let Some(argument) = lookup(id) else { continue };
-            if argument.argument_method() != Some(Method::DefinedRule)
-                || argument
-                    .one(crate::science::RULE_ROLE)
-                    .ok()
-                    .and_then(lookup)
-                    .and_then(|doc| doc.fields.get("definition")?.get("recorded"))
+        let documents = members.filter_map(|id| Some((id, lookup(id)?)));
+        for (id, arg) in documents.clone() {
+            if arg.argument_method() != Some(Method::DefinedRule) {
+                continue;
+            }
+            let definition = arg.one(science::RULE_ROLE).ok().and_then(lookup);
+            if definition.is_none_or(|d| {
+                d.fields
+                    .get("definition")
+                    .and_then(|v| v.get("recorded"))
                     .is_none()
+            }) {
+                continue;
+            }
+            let Some(claim) = arg.one("claim").ok().and_then(lookup) else {
+                continue;
+            };
+            if claim.kind == Kind::Claim
+                && claim.same_context(arg)
+                && let Ok(rule) = science::bind_rule(
+                    science::Engine::new(docs, grants.clone(), claim, budget),
+                    arg,
+                    id,
+                )
             {
-                continue;
+                budget -= rule.binding_cost();
+                selected.include(id, arg, &rule);
             }
-            let Some(claim) = argument.one("claim").ok().and_then(lookup) else {
-                continue;
-            };
-            if claim.kind != Kind::Claim || !claim.same_context(argument) {
-                continue;
-            }
-            let engine = crate::science::Engine::new(docs, grants.clone(), claim, budget);
-            let Ok(rule) = crate::science::bind_rule(engine, argument, id) else {
-                continue;
-            };
-            budget -= rule.binding_cost();
-            selected.include(id, argument, &rule);
         }
-        if !selected.is_empty() {
-            for id in members {
-                let Some(doc) = lookup(id) else { continue };
-                if doc.kind == Kind::Assessment && doc.fields.contains_key("original_transcript") {
-                    let inputs = active_inputs(doc.roles("argument").collect(), lookup);
-                    if inputs.iter().any(|id| selected.roles.contains_key(id)) {
-                        selected.repeated.insert(
-                            id,
-                            doc.roles("dependency")
-                                .filter(|target| inputs.contains(target))
-                                .collect(),
-                        );
-                    }
-                }
+        if selected.is_empty() {
+            return selected;
+        }
+        for (id, doc) in documents {
+            if !doc.has_transcript() {
+                continue;
+            }
+            let inputs = active_inputs(doc.roles("argument").collect(), lookup);
+            if inputs.iter().any(|id| selected.roles.contains_key(id)) {
+                let copies = doc
+                    .roles("dependency")
+                    .filter(|target| inputs.contains(target));
+                selected.repeated.insert(id, copies.collect());
             }
         }
         selected
@@ -138,7 +134,7 @@ pub(crate) struct ReportUse<'a> {
 pub(super) fn active_inputs<'a>(
     mut pending: Vec<Id>,
     lookup: impl Fn(Id) -> Option<&'a Document>,
-) -> BTreeSet<Id> {
+) -> IdSet {
     let mut visited = BTreeSet::new();
     while let Some(input) = pending.pop() {
         if visited.insert(input)
@@ -179,115 +175,107 @@ impl<'a> MeasurementUse<'a> {
         coordinates
     }
 
-    pub(crate) fn coordinate_inputs(
-        argument: &Document,
-        lookup: impl Fn(Id) -> Option<&'a Document>,
-    ) -> Vec<(Id, CoordinateInput)> {
-        Self::resolve_inputs(argument, |id| Ok(lookup(id))).unwrap_or_default()
+    /// One walk over the signed argument graph. An incomplete path has no
+    /// common coordinates, but all surviving siblings remain visible to
+    /// report selection and to pre-release concealment checks.
+    pub(crate) fn arguments<D: Borrow<Document>>(
+        owner: D,
+        lookup: impl Fn(Id) -> Option<D>,
+    ) -> impl Iterator<Item = Option<D>> {
+        let claim = owner.borrow().one("claim").ok();
+        let mut first = Some(owner);
+        let mut pending = Vec::new();
+        let mut seen = BTreeSet::new();
+        std::iter::from_fn(move || {
+            loop {
+                let item = if let Some(root) = first.take() {
+                    root
+                } else {
+                    let (Some(id), kind) = pending.pop()? else {
+                        return Some(None);
+                    };
+                    if !seen.insert((id, kind == Kind::Argument)) {
+                        continue;
+                    }
+                    let Some(item) = lookup(id).filter(|v| v.borrow().kind == kind) else {
+                        return Some(None);
+                    };
+                    item
+                };
+                let doc = item.borrow();
+                if claim.is_none() || doc.one("claim").ok() != claim {
+                    return Some(None);
+                }
+                if doc.kind == Kind::Assessment {
+                    if !doc.has_role("argument") {
+                        return Some(None);
+                    }
+                    pending.extend(doc.roles("argument").map(|id| (Some(id), Kind::Argument)));
+                    continue;
+                }
+                if doc.argument_method() == Some(Method::Delegated) {
+                    pending.push((doc.one("receipt").ok(), Kind::Assessment));
+                }
+                return Some(Some(item));
+            }
+        })
     }
 
     /// A delegate may use a coordinate only if the claim states it and the
-    /// observations behind every forwarded argument agree. Missing bindings
-    /// cannot establish that a scoped withdrawal is irrelevant.
-    pub(crate) fn resolve_inputs<D: std::borrow::Borrow<Document>>(
-        argument: &Document,
-        mut read: impl FnMut(Id) -> Result<Option<D>>,
-    ) -> Result<Vec<(Id, CoordinateInput)>> {
-        let Ok(claim) = argument.one("claim") else {
-            return Ok(vec![]);
-        };
-        let mut pending = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut inputs = Vec::new();
-        let delegated = argument.argument_method() == Some(Method::Delegated);
-        if delegated {
-            let Some(statement) = read(claim)? else {
-                return Ok(vec![]);
-            };
-            if MeasurementUse::coordinates(statement.borrow()) == MeasurementUse::default() {
-                return Ok(vec![]);
+    /// observations behind every forwarded argument agree.
+    pub(crate) fn coordinate_inputs<D: Borrow<Document> + Clone>(
+        argument: D,
+        lookup: impl Fn(Id) -> Option<D>,
+    ) -> Vec<(Id, CoordinateInput)> {
+        use CoordinateInput::*;
+        let owner = argument.borrow();
+        let select = || {
+            let claim = owner.one("claim").ok()?;
+            let delegated = owner.argument_method() == Some(Method::Delegated);
+            let mut inputs = Vec::new();
+            if delegated {
+                let declared = lookup(claim)?;
+                (MeasurementUse::coordinates(declared.borrow()) != MeasurementUse::default())
+                    .then_some(())?;
+                inputs.push((claim, Claim));
             }
-            inputs.push((claim, CoordinateInput::Claim));
-        }
-        let mut arguments = BTreeSet::new();
-        pending.push(None);
-        while let Some(next) = pending.pop() {
-            let stored;
-            let arg = if let Some(id) = next {
-                if !arguments.insert(id) {
-                    continue;
-                }
-                let Some(doc) = read(id)? else {
-                    return Ok(vec![]);
-                };
-                stored = doc;
-                stored.borrow()
-            } else {
-                argument
-            };
-            if arg.one("claim").ok() != Some(claim) || !arg.same_context(argument) {
-                return Ok(vec![]);
-            }
-            let selected = match arg.argument_method() {
-                Some(Method::Delegated) => {
-                    let Ok(id) = arg.one("receipt") else {
-                        return Ok(vec![]);
-                    };
-                    if seen.insert(id) {
-                        let Some(receipt) = read(id)? else {
-                            return Ok(vec![]);
-                        };
-                        let doc = receipt.borrow();
-                        if doc.kind != Kind::Assessment
-                            || doc.one("claim").ok() != Some(claim)
-                            || !doc.has_role("argument")
-                        {
-                            return Ok(vec![]);
+            for item in Self::arguments(argument.clone(), &lookup) {
+                let item = item?;
+                let arg = item.borrow();
+                arg.same_context(owner).then_some(())?;
+                match arg.argument_method()? {
+                    Method::Delegated => {}
+                    Method::DefinedRule => {
+                        let statement = lookup(claim)?;
+                        let statement = statement.borrow();
+                        if delegated && !arg.calibrated() && !statement.measures() {
+                            return None;
                         }
-                        pending.extend(doc.roles("argument").map(Some));
-                    }
-                    continue;
-                }
-                Some(Method::DefinedRule) => {
-                    let Some(statement) = read(claim)? else {
-                        return Ok(vec![]);
-                    };
-                    if delegated && !arg.calibrated() && !statement.borrow().measures() {
-                        return Ok(vec![]);
-                    }
-                    if statement.borrow().report_rule() {
-                        arg.roles("outcome")
-                            .map(|id| (id, CoordinateInput::Reading))
-                            .collect()
-                    } else {
-                        let Ok(id) = arg.one(crate::science::RULE_ROLE) else {
-                            return Ok(vec![]);
+                        let readings = if statement.report_rule() {
+                            arg.roles("outcome").map(|id| (id, Reading)).collect()
+                        } else {
+                            lookup(arg.one(science::RULE_ROLE).ok()?)?
+                                .borrow()
+                                .observation_roles()?
+                                .inputs(arg)
                         };
-                        read(id)?
-                            .and_then(|rule| rule.borrow().observation_roles())
-                            .map(|roles| roles.inputs(arg))
-                            .unwrap_or_default()
+                        if readings.is_empty() {
+                            return None;
+                        }
+                        // A calibrated warrant already checked its own certificate.
+                        inputs.extend(
+                            readings
+                                .into_iter()
+                                .filter(|&(_, kind)| !delegated || kind != Calibration),
+                        );
                     }
+                    Method::CertifiedHull => inputs.push((arg.one("projection").ok()?, Projection)),
+                    _ => return None,
                 }
-                Some(Method::CertifiedHull) => arg
-                    .one("projection")
-                    .into_iter()
-                    .map(|id| (id, CoordinateInput::Projection))
-                    .collect(),
-                _ => return Ok(vec![]),
-            };
-            if selected.is_empty() {
-                return Ok(vec![]);
             }
-            // The calibrated warrant already checks all declared claim
-            // coordinates against its certificate and argument event.
-            inputs.extend(
-                selected
-                    .into_iter()
-                    .filter(|&(_, kind)| !delegated || kind != CoordinateInput::Calibration),
-            );
-        }
-        Ok(inputs)
+            Some(inputs)
+        };
+        select().unwrap_or_default()
     }
 
     pub(crate) fn measurements(
@@ -314,7 +302,20 @@ impl<'a> MeasurementUse<'a> {
         })
     }
 
-    pub(crate) fn for_argument(
+    /// An argument supplies the coordinates of its checked inputs. A reading
+    /// can supply its own, while an unrelated record provides no exclusion.
+    pub(crate) fn for_document(
+        doc: &'a Document,
+        lookup: impl Fn(Id) -> Option<&'a Document>,
+    ) -> Self {
+        if doc.kind == Kind::Argument {
+            Self::for_argument(doc, lookup).unwrap_or_default()
+        } else {
+            Self::from_reading(doc)
+        }
+    }
+
+    pub(super) fn for_argument(
         argument: &'a Document,
         lookup: impl Fn(Id) -> Option<&'a Document>,
     ) -> Option<Self> {
@@ -339,43 +340,6 @@ impl<'a> MeasurementUse<'a> {
         })
     }
 
-    /// Follow the signed arguments of this claim, independently of whether
-    /// they establish a common coordinate for an entire delegated warrant.
-    pub(crate) fn visit_arguments(
-        owner: &'a Document,
-        lookup: impl Fn(Id) -> Option<&'a Document>,
-        mut visit: impl FnMut(&'a Document),
-    ) {
-        let Ok(claim) = owner.one("claim") else {
-            return;
-        };
-        let mut pending = vec![owner];
-        let mut seen = BTreeSet::new();
-        while let Some(arg) = pending.pop() {
-            if arg.one("claim").ok() != Some(claim) {
-                continue;
-            }
-            if arg.kind == Kind::Assessment {
-                pending.extend(
-                    arg.roles("argument")
-                        .filter(|id| seen.insert(*id))
-                        .filter_map(&lookup)
-                        .filter(|doc| doc.kind == Kind::Argument),
-                );
-                continue;
-            }
-            visit(arg);
-            if arg.argument_method() == Some(Method::Delegated)
-                && let Ok(id) = arg.one("receipt")
-                && seen.insert(id)
-                && let Some(receipt) = lookup(id)
-                && receipt.kind == Kind::Assessment
-            {
-                pending.push(receipt);
-            }
-        }
-    }
-
     /// A report can be an outcome of one argument and only a source of
     /// another. Follow the signed arguments of this use, never its siblings
     /// elsewhere in the archive or records reached only through provenance.
@@ -386,11 +350,11 @@ impl<'a> MeasurementUse<'a> {
         let claim = owner.one("claim").ok()?;
         let statement = lookup(claim).filter(|c| c.report_rule())?;
         let mut outcomes = BTreeSet::new();
-        Self::visit_arguments(owner, &lookup, |arg| {
+        for arg in Self::arguments(owner, &lookup).flatten() {
             if arg.argument_method() == Some(Method::DefinedRule) {
                 outcomes.extend(arg.roles("outcome"));
             }
-        });
+        }
         let sources = std::cell::OnceCell::new();
         Some(move |target| {
             let doc = lookup(target)?;
@@ -454,9 +418,8 @@ impl<'a> MeasurementUse<'a> {
     pub(crate) fn matches_declared_coordinates(self, record: &Document) -> bool {
         self.agrees_with(record)
             && record
-                .fields
-                .get("mode")
-                .is_none_or(|v| v.as_str().is_some_and(|m| !m.trim().is_empty()))
+                .text_field("mode")
+                .is_none_or(|m| !m.trim().is_empty())
     }
 
     pub(crate) fn matches_mode(self, mode: &str) -> bool {
@@ -490,7 +453,7 @@ pub(crate) enum Challenge {
 pub(crate) enum Survival {
     Intact,
     Blocked,
-    Unknown(BTreeSet<Id>),
+    Unknown(IdSet),
 }
 
 pub(crate) fn survives<E>(
@@ -545,8 +508,11 @@ pub(crate) fn calibration_operand(field: &str) -> bool {
 }
 
 impl<'a> Notice<'a> {
+    /// Only these notice actions can challenge a premise or a signature.
     pub(crate) fn action(self) -> Option<&'a str> {
-        self.0.text_field("action")
+        self.0
+            .text_field("action")
+            .filter(|a| matches!(*a, "withdraw" | "replace" | "challenge"))
     }
 
     pub(crate) fn in_scope(self, scope: &str) -> bool {
@@ -557,7 +523,7 @@ impl<'a> Notice<'a> {
         self.0.roles("target")
     }
 
-    pub(crate) fn target_endpoints(self) -> BTreeSet<Id> {
+    pub(crate) fn target_endpoints(self) -> IdSet {
         self.targets().collect()
     }
 
@@ -573,23 +539,22 @@ impl<'a> Notice<'a> {
             .0
             .fields
             .get("mode")
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|mode| !mode.is_empty())
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty())
                     .context("invalid withdrawal mode")
             })
             .transpose();
         let interval = self
             .0
-            .fields
-            .get("interval")
-            .map(|_| {
-                let [first, last] = self.0.field::<[i64; 2]>("interval")?;
-                ensure!(first <= last, "reversed withdrawal interval");
-                Ok([first, last])
-            })
-            .transpose();
+            .optional_field::<[i64; 2]>("interval")
+            .and_then(|bounds| {
+                ensure!(
+                    bounds.is_none_or(|[first, last]| first <= last),
+                    "reversed withdrawal interval"
+                );
+                Ok(bounds)
+            });
 
         use WithdrawalApplicability::{Applies, Excluded, Unknown};
         match (mode, interval) {
@@ -645,26 +610,53 @@ impl<'a> Notice<'a> {
             }
     }
 
-    pub(crate) fn calibration_applies(
+    /// Identity links transport a single calibration or its withdrawal.
+    pub(super) fn calibration_source(self) -> Option<Id> {
+        match self.0.optional("calibration").ok()? {
+            None if self.action() == Some("withdraw") => self.0.one("target").ok(),
+            calibration => calibration,
+        }
+    }
+
+    pub(super) fn signature_role(self) -> &'static str {
+        if self.0.has_role("calibration") {
+            "calibration"
+        } else {
+            "notice"
+        }
+    }
+
+    pub(super) fn calibration_use(
         self,
         scope: &str,
         measurement: MeasurementUse<'_>,
-    ) -> Result<bool> {
+    ) -> WithdrawalApplicability {
+        use WithdrawalApplicability::*;
         if !self.in_scope(scope) {
-            return Ok(false);
+            return Excluded;
         }
-        let applies = !self.calibration_limits()?.excludes_measurement(measurement);
-        if applies {
-            self.0.one("calibration")?;
+        if self.signature_role() == "notice" {
+            return self.withdrawal(scope, measurement);
         }
-        Ok(applies)
+        match self.calibration_limits() {
+            Ok(limits) if limits.excludes_measurement(measurement) => Excluded,
+            Ok(_) => self.0.one("calibration").map_or_else(Unknown, |_| Applies),
+            Err(error) => Unknown(error),
+        }
     }
 
-    pub(crate) fn calibration_evidence<'b, 'm>(
+    pub(super) fn calibration_evidence<'b, 'm>(
         self,
         uses: impl IntoIterator<Item = (Id, MeasurementUse<'m>)>,
         read: impl FnOnce(Id) -> Result<&'b Document>,
-    ) -> Result<Id> {
+    ) -> Result<Option<Id>> {
+        if self.signature_role() == "notice" {
+            ensure!(
+                !self.0.field::<&str>("reason")?.trim().is_empty(),
+                "missing notice reason"
+            );
+            return Ok(None);
+        }
         let id = self.0.one("evidence")?;
         let report = read(id)?;
         let unit = self.0.field::<&str>("unit")?;
@@ -685,17 +677,13 @@ impl<'a> Notice<'a> {
         );
         let reported: BTreeSet<_> = report.roles("calibration").collect();
         let limits = self.calibration_limits()?;
-        if report.fields.contains_key("mode") {
-            ensure!(
-                report.field::<&str>("mode")? == limits.mode,
-                "laboratory report does not cover the correction mode"
-            );
-        }
-        let window = report
-            .fields
-            .get("interval")
-            .map(|_| report.field::<[i64; 2]>("interval"))
-            .transpose()?;
+        ensure!(
+            report
+                .optional_field::<&str>("mode")?
+                .is_none_or(|mode| mode == limits.mode),
+            "laboratory report does not cover the correction mode"
+        );
+        let window: Option<[i64; 2]> = report.optional_field("interval")?;
         for (calibration, measurement) in uses {
             ensure!(
                 reported.is_empty() || reported.contains(&calibration),
@@ -712,7 +700,7 @@ impl<'a> Notice<'a> {
                 );
             }
         }
-        Ok(id)
+        Ok(Some(id))
     }
 
     pub(crate) fn calibration_limits(self) -> Result<CalibrationLimits<'a>> {
@@ -727,69 +715,6 @@ impl<'a> Notice<'a> {
             mode,
             interval,
         })
-    }
-}
-
-/// A source notice whose target may be carried over a physical identity link.
-pub(crate) struct LinkedCalibrationNotice<'a> {
-    notice: Notice<'a>,
-    pub source: Id,
-    pub withdrawal: bool,
-}
-
-impl<'a> LinkedCalibrationNotice<'a> {
-    pub(crate) fn parse(document: &'a Document) -> Option<Self> {
-        let notice = Notice(document);
-        let (source, withdrawal) = match document.optional("calibration").ok()? {
-            Some(id) => (id, false),
-            None if notice.action() == Some("withdraw") => (document.one("target").ok()?, true),
-            None => return None,
-        };
-        Some(Self {
-            notice,
-            source,
-            withdrawal,
-        })
-    }
-
-    pub(crate) fn signature_role(&self) -> &'static str {
-        if self.withdrawal {
-            "notice"
-        } else {
-            "calibration"
-        }
-    }
-
-    pub(crate) fn applicability(&self, measurement: MeasurementUse<'_>) -> WithdrawalApplicability {
-        use WithdrawalApplicability::{Applies, Excluded, Unknown};
-        let scope = &self.notice.0.scope;
-        if self.withdrawal {
-            self.notice.withdrawal(scope, measurement)
-        } else {
-            match self.notice.calibration_applies(scope, measurement) {
-                Ok(false) => Excluded,
-                Ok(true) => Applies,
-                Err(error) => Unknown(error),
-            }
-        }
-    }
-
-    pub(crate) fn verify_evidence<'b, 'm>(
-        &self,
-        measurements: impl IntoIterator<Item = MeasurementUse<'m>>,
-        read: impl FnOnce(Id) -> Result<&'b Document>,
-    ) -> Result<Option<Id>> {
-        if self.withdrawal {
-            ensure!(
-                !self.notice.0.field::<&str>("reason")?.trim().is_empty(),
-                "missing notice reason"
-            );
-            Ok(None)
-        } else {
-            self.notice
-                .calibration_evidence(measurements.into_iter().map(|m| (self.source, m)), read)
-                .map(Some)
-        }
     }
 }
 

@@ -14,96 +14,66 @@ use std::io::Write;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Completion {
+pub(super) enum Completion {
     Complete,
     Partial,
     Open,
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Suggestion {
-    Local(NextAction),
-    // ArchiveReport owns the selection and spelling of its next action.
-    Exchange(&'static str),
-}
-
-pub(super) struct Decision {
-    status: Completion,
-    action: Suggestion,
-    after: Option<String>,
+pub(super) enum Decision {
+    Complete,
+    Partial(NextAction),
+    Open(NextAction),
+    Resume(String),
+    Exchange(Completion, &'static str),
 }
 
 impl Decision {
-    fn new(status: Completion, action: NextAction) -> Self {
-        Self {
-            status,
-            action: Suggestion::Local(action),
-            after: None,
+    fn outcome(&self) -> (Completion, Value) {
+        use Completion::*;
+        match self {
+            Self::Complete => (Complete, json!(NextAction::Done)),
+            Self::Partial(action) => (Partial, json!(action)),
+            Self::Open(action) => (Open, json!(action)),
+            Self::Resume(_) => (Partial, json!(NextAction::ContinueScan)),
+            Self::Exchange(status, action) => (*status, json!(action)),
         }
-    }
-
-    pub fn complete() -> Self {
-        Self::new(Completion::Complete, NextAction::Done)
-    }
-
-    pub fn partial(action: NextAction) -> Self {
-        Self::new(Completion::Partial, action)
-    }
-
-    pub fn open(action: NextAction) -> Self {
-        Self::new(Completion::Open, action)
     }
 
     pub fn check_results(needed: bool) -> Self {
         if needed {
-            Self::open(NextAction::CheckResults)
+            Self::Open(NextAction::CheckResults)
         } else {
-            Self::complete()
+            Self::Complete
         }
     }
 
     pub fn page(after: Option<impl ToString>) -> Self {
-        match after {
-            Some(cursor) => Self {
-                after: Some(cursor.to_string()),
-                ..Self::partial(NextAction::ContinueScan)
-            },
-            None => Self::complete(),
-        }
+        after.map_or(Self::Complete, |cursor| Self::Resume(cursor.to_string()))
     }
 
-    pub fn inventory(page: &store::Page) -> Self {
-        if page.after.is_none() && page.excluded > 0 {
-            Self::partial(NextAction::ObtainReadableInput)
+    pub fn coverage(limited: bool) -> Self {
+        if limited {
+            Self::Partial(NextAction::ObtainReadableInput)
         } else {
-            Self::page(page.after)
+            Self::Complete
         }
     }
 
     pub fn exchange(reports: &[store::ArchiveReport]) -> Self {
-        let Some(report) = reports
-            .iter()
-            .find(|r| !r.complete)
-            .or_else(|| reports.first())
-        else {
-            return Self::complete();
-        };
-        Self {
-            status: if report.complete {
-                Completion::Complete
-            } else {
-                Completion::Partial
-            },
-            action: Suggestion::Exchange(report.next_action),
-            after: None,
+        if let Some(report) = reports.iter().find(|r| !r.complete) {
+            Self::Exchange(Completion::Partial, report.next_action)
+        } else if let Some(report) = reports.first() {
+            Self::Exchange(Completion::Complete, report.next_action)
+        } else {
+            Self::Complete
         }
     }
 
     pub fn question(view: &evaluation::QuestionView, budget: usize) -> Self {
         use evaluation::QuestionCoverageReason::*;
         if !view.limited_coverage {
-            return Self::complete();
+            return Self::Complete;
         }
         use crate::science::ProblemCode;
         let reasons = &view.coverage_reasons;
@@ -122,11 +92,11 @@ impl Decision {
                 .iter()
                 .any(|r| reasons.contains(r))
         {
-            Self::scan_action(budget, *evaluation::QuestionView::BUDGET.end())
+            NextAction::IncreaseBudget.below(budget, *evaluation::QuestionView::BUDGET.end())
         } else {
             NextAction::InspectFailure
         };
-        Self::partial(action)
+        Self::Partial(action)
     }
 
     pub fn graph(graph: &evaluation::ArgumentGraph) -> Self {
@@ -136,25 +106,23 @@ impl Decision {
         let gaps = &graph.dependencies.frontier;
         let has_gap = |reason| gaps.values().flatten().any(|g| *g == reason);
         if has_gap(store::DependencyGap::StepBudget) {
-            Self::partial(NextAction::IncreaseBudget)
+            Self::Partial(NextAction::IncreaseBudget)
         } else if has_gap(store::DependencyGap::DepthLimit) {
-            Self::partial(NextAction::IncreaseDepth)
-        } else if !gaps.is_empty() || !graph.unsearched.is_empty() {
-            Self::partial(NextAction::ObtainReadableInput)
+            Self::Partial(NextAction::IncreaseDepth)
         } else {
-            Self::complete()
+            Self::coverage(!gaps.is_empty() || !graph.unsearched.is_empty())
         }
     }
 
     pub fn impact(trace: &evaluation::Impact) -> Self {
         if trace.unscanned.is_some() {
-            Self::partial(NextAction::IncreaseBudget)
+            Self::Partial(NextAction::IncreaseBudget)
         } else if !trace.frontier.is_empty() {
-            Self::partial(NextAction::InspectFrontier)
+            Self::Partial(NextAction::InspectFrontier)
         } else if !trace.needs_reassessment.is_empty() {
-            Self::open(NextAction::Reassess)
+            Self::Open(NextAction::Reassess)
         } else {
-            Self::complete()
+            Self::Complete
         }
     }
 
@@ -169,7 +137,7 @@ impl Decision {
 
     pub fn replay(report: &evaluation::ReceiptReplay) -> Self {
         if !report.matches {
-            return Self::open(NextAction::CheckResults);
+            return Self::Open(NextAction::CheckResults);
         }
         Self::receipt(
             &report.replayed,
@@ -196,60 +164,40 @@ impl Decision {
     ) -> Self {
         use NextAction::*;
         if !gaps.step_budget.is_empty() {
-            Self::partial(Self::scan_action(
-                scope.budget,
-                evaluation::MAX_EVALUATION_STEPS,
-            ))
+            Self::Partial(IncreaseBudget.below(scope.budget, evaluation::MAX_EVALUATION_STEPS))
         } else if !gaps.byte_budget.is_empty() {
-            Self::partial(
-                if scope.byte_limit < evaluation::MAX_EVALUATION_BYTE_LIMIT {
-                    IncreaseByteBudget
-                } else {
-                    CheckLimits
-                },
+            Self::Partial(
+                IncreaseByteBudget.below(scope.byte_limit, evaluation::MAX_EVALUATION_BYTE_LIMIT),
             )
         } else if !gaps.depth_limit.is_empty() {
-            Self::partial(CheckLimits)
+            Self::Partial(CheckLimits)
         } else if !gaps.unavailable_input.is_empty() || !gaps.unavailable_record.is_empty() {
-            Self::partial(ObtainReadableInput)
+            Self::Partial(ObtainReadableInput)
         } else if !receipt.horizon_complete
             || !receipt.notice_scan_complete()
             || !receipt.frontier.is_empty()
             || !receipt.synthesis_frontier.is_empty()
         {
-            Self::partial(InspectFrontier)
+            Self::Partial(InspectFrontier)
         } else if carried || !receipt.open_tasks.is_empty() {
-            Self::open(InspectOpenTasks)
+            Self::Open(InspectOpenTasks)
         } else {
             Self::check_results(
                 !gaps.unresolved_notice.is_empty()
                     || receipt.result == Some(evaluation::Standing::Unresolved)
-                    || receipt
-                        .judgment
-                        .iter()
-                        .chain(receipt.interpretations.values())
-                        .any(|j| j.issued().is_none()),
+                    || receipt.judgments().any(|j| j.issued().is_none()),
             )
-        }
-    }
-
-    fn scan_action(budget: usize, maximum: usize) -> NextAction {
-        if budget < maximum {
-            NextAction::IncreaseBudget
-        } else {
-            NextAction::CheckLimits
         }
     }
 
     pub fn routing(outcome: ReviewOutcome, budget: usize) -> Self {
         use ReviewOpenReason::*;
         match outcome {
-            ReviewOutcome::Outside => Self::complete(),
-            ReviewOutcome::Review => Self::open(NextAction::ReviewMatches),
-            ReviewOutcome::Open { reason } => Self::partial(match reason {
-                BudgetExhausted => {
-                    Self::scan_action(budget, *store::custody::Federation::BUDGET.end())
-                }
+            ReviewOutcome::Outside => Self::Complete,
+            ReviewOutcome::Review => Self::Open(NextAction::ReviewMatches),
+            ReviewOutcome::Open { reason } => Self::Partial(match reason {
+                BudgetExhausted => NextAction::IncreaseBudget
+                    .below(budget, *store::custody::Federation::BUDGET.end()),
                 MissingPinnedSource | InventoryUnavailable => NextAction::VerifySourceArchive,
                 TargetOutsideView => NextAction::CheckArchiveSelection,
                 WithdrawnMember => NextAction::ObtainIndependentAccess,
@@ -269,7 +217,7 @@ pub(super) struct FailedCheck(pub Value);
 
 impl Effect {
     pub fn print(self, data: impl Serialize) -> Result<()> {
-        self.send(&data, Decision::complete())
+        self.send(&data, Decision::Complete)
     }
 
     pub fn send(self, data: &impl Serialize, decision: Decision) -> Result<()> {
@@ -288,7 +236,7 @@ impl Effect {
                 .and_then(|_| out.flush())
                 .context(ResponseWrite(self));
         }
-        self.frame(&mut out, Decision::complete(), |w| Ok(w.write_all(bytes)?))
+        self.frame(&mut out, Decision::Complete, |w| Ok(w.write_all(bytes)?))
     }
 
     pub fn checked(
@@ -312,14 +260,14 @@ impl Effect {
         body: impl FnOnce(&mut W) -> Result<()>,
     ) -> Result<()> {
         write_line(output, self, |w| {
+            let (status, action) = decision.outcome();
             write!(
                 w,
-                "{{\"status\":{},\"next_action\":{},\"effect\":{}",
-                json!(decision.status),
-                json!(decision.action),
+                "{{\"status\":{},\"next_action\":{action},\"effect\":{}",
+                json!(status),
                 json!(self)
             )?;
-            if let Some(after) = decision.after {
+            if let Decision::Resume(after) = decision {
                 write!(
                     w,
                     ",\"resume\":{}",

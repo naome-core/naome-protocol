@@ -1,17 +1,10 @@
 //! The same query is accepted by the library and the JSON command. No SQL or
 //! tokenizer expression supplied by the caller is ever executed.
-use super::SearchError;
-use crate::{
-    profile::{
-        Document, Kind,
-        unique_json::{self, json_object},
-    },
-    wire::Id,
-};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use super::SearchError::{InvalidSearch, SearchLimit};
+use crate::prelude::*;
+use crate::profile::unique_json;
 use serde_json::{Number, Value};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 
 pub const MAX_QUERY_BYTES: usize = 64 * 1024;
 pub const MAX_CLAUSES: usize = 64;
@@ -112,7 +105,7 @@ pub use crate::profile::FieldPart;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FieldTest {
-    Eq(#[serde(deserialize_with = "crate::profile::unique_json::value")] Value),
+    Eq(#[serde(deserialize_with = "unique_json::value")] Value),
     Is(JsonType),
     Range(NumberRange),
     Text(TextTest),
@@ -196,7 +189,7 @@ impl NumberRange {
                 && min.zip(max).is_none_or(
                     |(a, b)| a < b || a == b && !self.min_exclusive && !self.max_exclusive
                 ),
-            SearchError::InvalidSearch
+            InvalidSearch
         );
         Ok(())
     }
@@ -211,23 +204,32 @@ impl NumberRange {
     }
 }
 
-pub(super) fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(super) fn tokens(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().flat_map(char::to_lowercase).collect())
+        .map(|s| {
+            if s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                Cow::Borrowed(s)
+            } else {
+                // Case mapping is scalar-by-scalar, even for a final Greek sigma.
+                Cow::Owned(s.chars().flat_map(char::to_lowercase).collect())
+            }
+        })
 }
 
-pub(super) fn strings(value: &Value, visit: &mut impl FnMut(&str)) {
+fn any_string(value: &Value, test: &mut dyn FnMut(&str) -> bool) -> bool {
     match value {
-        Value::String(s) => visit(s),
-        Value::Array(values) => values.iter().for_each(|v| strings(v, visit)),
-        Value::Object(values) => values.values().for_each(|v| strings(v, visit)),
-        _ => {}
+        Value::String(s) => test(s),
+        Value::Array(values) => values.iter().any(|v| any_string(v, test)),
+        Value::Object(values) => values.values().any(|v| any_string(v, test)),
+        _ => false,
     }
 }
 
 impl TextTest {
-    pub(super) fn words(&self) -> Vec<String> {
+    pub(super) fn words(&self) -> Vec<Cow<'_, str>> {
         let raw = match self {
             Self::All(s) | Self::Phrase(s) | Self::Term(s) | Self::Prefix(s) => s,
         };
@@ -239,48 +241,43 @@ impl TextTest {
         ensure!(
             (1..=MAX_TERMS).contains(&len)
                 && (len == 1 || matches!(self, Self::All(_) | Self::Phrase(_))),
-            SearchError::InvalidSearch
+            InvalidSearch
         );
         Ok(())
     }
 
-    fn matches(&self, visit: impl FnOnce(&mut dyn FnMut(&str))) -> bool {
+    // Terms may span multiple strings. Phrase windows are local to one string.
+    fn matches(&self, visit: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> bool) -> bool {
         let words = self.words();
-        let mut remaining = words.iter().map(String::as_str).collect::<BTreeSet<_>>();
-        let mut matched = false;
-        visit(&mut |text| {
-            if matched {
-                return;
+        let mut remaining = BTreeSet::new();
+        if matches!(self, Self::All(_)) {
+            remaining.extend(words.iter().map(Cow::as_ref));
+        }
+        visit(&mut |text| match self {
+            Self::Term(_) => tokens(text).any(|s| s == words[0]),
+            Self::Prefix(_) => tokens(text).any(|s| s.starts_with(words[0].as_ref())),
+            Self::All(_) => tokens(text).any(|s| {
+                remaining.remove(s.as_ref());
+                remaining.is_empty()
+            }),
+            Self::Phrase(_) => {
+                let mut window = std::collections::VecDeque::with_capacity(words.len());
+                tokens(text).any(|word| {
+                    if window.len() == words.len() {
+                        window.pop_front();
+                    }
+                    window.push_back(word);
+                    window == words
+                })
             }
-            matched = match self {
-                Self::Term(_) => tokens(text).any(|s| s == words[0]),
-                Self::Prefix(_) => tokens(text).any(|s| s.starts_with(&words[0])),
-                Self::All(_) => tokens(text).any(|s| {
-                    remaining.remove(s.as_str());
-                    remaining.is_empty()
-                }),
-                Self::Phrase(_) => {
-                    let mut window = std::collections::VecDeque::with_capacity(words.len());
-                    tokens(text).any(|word| {
-                        if window.len() == words.len() {
-                            window.pop_front();
-                        }
-                        window.push_back(word);
-                        window == words
-                    })
-                }
-            };
-        });
-        matched
+        })
     }
 
     pub(super) fn document(&self, doc: &Document) -> bool {
-        self.matches(|visit| {
-            visit(&doc.subject);
-            visit(&doc.scope);
-            for v in doc.fields.values() {
-                strings(v, &mut |s| visit(s));
-            }
+        self.matches(|test| {
+            test(&doc.subject)
+                || test(&doc.scope)
+                || doc.fields.values().any(|v| any_string(v, test))
         })
     }
 }
@@ -318,7 +315,7 @@ impl Filter {
         self.validate(1, &mut 0, false)?;
         ensure!(
             serde_json::to_vec(self)?.len() <= crate::wire::MAX_BYTES,
-            SearchError::SearchLimit
+            SearchLimit
         );
         serde_json::from_value(self.normalized()?).map_err(Into::into)
     }
@@ -331,15 +328,12 @@ impl Filter {
 
     fn validate(&self, depth: usize, total: &mut usize, links: bool) -> Result<()> {
         *total += 1;
-        ensure!(
-            depth <= MAX_DEPTH && *total <= MAX_CLAUSES,
-            SearchError::SearchLimit
-        );
+        ensure!(depth <= MAX_DEPTH && *total <= MAX_CLAUSES, SearchLimit);
         match self {
             Self::Any(nodes) | Self::All(nodes) => {
                 ensure!(
                     !nodes.is_empty() || matches!(self, Self::All(_)),
-                    SearchError::InvalidSearch
+                    InvalidSearch
                 );
                 for node in nodes {
                     node.validate(depth + 1, total, links)?;
@@ -347,10 +341,7 @@ impl Filter {
             }
             Self::Not(node) => node.validate(depth + 1, total, links)?,
             Self::Link(link) => {
-                ensure!(
-                    links && link.role.as_deref() != Some(""),
-                    SearchError::InvalidSearch
-                );
+                ensure!(links && link.role.as_deref() != Some(""), InvalidSearch);
                 if let Some(node) = &link.filter {
                     node.validate(depth + 1, total, links)?;
                 }
@@ -359,14 +350,14 @@ impl Filter {
                 ensure!(
                     matches!(field.path.first(), Some(FieldPart::Key(_)))
                         && field.path.len() <= crate::profile::MAX_JSON_DEPTH,
-                    SearchError::InvalidSearch
+                    InvalidSearch
                 );
                 match &field.test {
                     FieldTest::Text(t) => t.validate()?,
                     FieldTest::Range(r) => r.validate()?,
                     FieldTest::Eq(value) => ensure!(
                         unique_json::fits_depth(value, crate::profile::MAX_JSON_DEPTH - 2),
-                        SearchError::SearchLimit
+                        SearchLimit
                     ),
                     FieldTest::Is(_) => {}
                 }
@@ -391,20 +382,17 @@ impl SearchQuery {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.since.is_none_or(|id| !id.is_record()),
-            SearchError::InvalidSearch
-        );
+        ensure!(self.since.is_none_or(|id| !id.is_record()), InvalidSearch);
         ensure!(
             (1..=MAX_HITS).contains(&self.limit)
                 && (1..=MAX_STEPS).contains(&self.budget)
                 && (1..=MAX_READ_BYTES).contains(&self.byte_limit),
-            SearchError::SearchLimit
+            SearchLimit
         );
         self.filter.validate(1, &mut 0, true)?;
         ensure!(
             serde_json::to_vec(self)?.len() <= MAX_QUERY_BYTES,
-            SearchError::SearchLimit
+            SearchLimit
         );
         Ok(())
     }

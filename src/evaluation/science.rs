@@ -1,22 +1,27 @@
-use super::argument_evidence::CaseWarrant;
+use super::{
+    Assessment, AssessmentCoverage, Method, OpenTaskKey, ReceiptBranch, Trace, WarrantBasis,
+    argument_evidence::CaseWarrant, correction::active_inputs, replay::ReportedAssessment,
+};
+use crate::prelude::*;
 use crate::{
     evaluation::{ArgumentEvidence, Receipt, Status},
-    profile::Document,
-    science::{self, Interpretation, Judgment, Problem},
-    store::ReadBudget,
-    wire::Id,
+    profile::{CALIBRATION_EVENT_IDENTITY, MEASUREMENT_PROFILE, PROFILE_ID},
+    science::{
+        self, BoundRule, Calculation, Engine, Interpretation, Judgment, MAX_ITEMS,
+        Problem::{self, *},
+        Synthesis,
+    },
+    store::{Archive, EVIDENCE_DEPTH, InventoryReader, ReadBudget},
 };
-use anyhow::{Result, bail, ensure};
-use std::collections::{BTreeMap, BTreeSet};
 
 impl Document {
     pub(crate) fn score_only(&self) -> bool {
         self.fields.get("score_only").is_some_and(|v| v == true)
     }
 
-    /// Predicate names only select a built-in interpretation without a rule binding.
+    /// Predicate names only select a built-in interpretation without an explicit method.
     pub(crate) fn builtin_predicate(&self) -> Option<&str> {
-        if self.has_science_rule() {
+        if self.has_science_rule() || self.has_role(science::CHECKER_ROLE) {
             return None;
         }
         self.text_field("predicate")
@@ -24,8 +29,26 @@ impl Document {
 }
 
 impl super::EvaluationContext<'_, '_> {
-    pub(super) fn imported_roots(&self, premises: &BTreeSet<Id>) -> BTreeMap<&str, Vec<Id>> {
-        let docs = &self.evidence.inventory.documents;
+    /// Reuse a local result only after checking the issuer's application and
+    /// resource grants. The preceding diagnostic branches are evidence too.
+    pub(super) fn same_computation(
+        &self,
+        id: Id,
+        issuer: &science::Grants,
+        required: &science::Requirements,
+        limit: usize,
+        recorded: &[ReceiptBranch],
+        local: &[ReceiptBranch],
+    ) -> Result<bool> {
+        use ReceiptBranch::Calculation;
+        issuer.application(&self.claim, self.doc(id, Kind::Argument)?, id)?;
+        Ok(matches!((recorded, local),
+            ([prior @ .., Calculation { calculation: a }], [checked @ .., Calculation { calculation: b }])
+            if prior == checked && b.operations <= limit && a.same_evidence(b, issuer, self.documents(), required)))
+    }
+
+    pub(super) fn imported_roots(&self, premises: &IdSet) -> BTreeMap<&str, Vec<Id>> {
+        let docs = self.documents();
         let mut roots = BTreeSet::new();
         for doc in premises.iter().filter_map(|id| docs.get(id)) {
             doc.study_imports(docs, &mut roots);
@@ -43,31 +66,26 @@ impl super::EvaluationContext<'_, '_> {
 
     pub(super) fn imported_premises(
         &self,
-        premises: &BTreeSet<Id>,
+        premises: &IdSet,
         roots: &[Id],
         remaining: &mut usize,
-    ) -> Result<BTreeSet<Id>> {
-        let docs = &self.evidence.inventory.documents;
-        let walk =
-            crate::store::Archive::walk_inputs(roots, *remaining, self.query.budget, |id| {
-                Ok(docs
-                    .get(&id)
-                    .into_iter()
-                    .flat_map(Document::active_links)
-                    .map(|edge| edge.target)
-                    .filter(|id| premises.contains(id))
-                    .collect())
-            })?;
-        ensure!(walk.frontier.is_empty(), Problem::Budget);
+    ) -> Result<IdSet> {
+        let docs = self.documents();
+        let walk = Archive::walk_inputs(roots, *remaining, self.query.budget, |id| {
+            Ok(docs
+                .get(&id)
+                .into_iter()
+                .flat_map(Document::active_links)
+                .map(|edge| edge.target)
+                .filter(|id| premises.contains(id))
+                .collect())
+        })?;
+        ensure!(walk.frontier.is_empty(), Budget);
         *remaining -= walk.visited.len();
         Ok(walk.visited)
     }
 
-    fn check_calculation(
-        &self,
-        calculation: &science::Calculation,
-        enclosing: usize,
-    ) -> Result<()> {
+    fn check_calculation(&self, calculation: &Calculation, enclosing: usize) -> Result<()> {
         calculation.value.check_json_depth(enclosing)?;
         for value in calculation.derivations.values() {
             value.check_json_depth(enclosing + 1)?;
@@ -77,14 +95,14 @@ impl super::EvaluationContext<'_, '_> {
                 .sources
                 .iter()
                 .all(|&(_, source)| source != self.query.target && source != self.query.policy),
-            Problem::Invalid
+            Invalid
         );
         Ok(())
     }
 
-    fn engine(&self, budget: usize) -> Result<science::Engine<'_>> {
-        Ok(science::Engine::new(
-            &self.evidence.inventory.documents,
+    fn engine(&self, budget: usize) -> Result<Engine<'_>> {
+        Ok(Engine::new(
+            self.documents(),
             self.science_grants()?,
             &self.claim,
             budget,
@@ -96,63 +114,74 @@ impl super::EvaluationContext<'_, '_> {
         argument: &'a Document,
         id: Id,
         budget: usize,
-    ) -> Result<science::BoundRule<'a>> {
+    ) -> Result<BoundRule<'a>> {
         science::bind_rule(self.engine(budget)?, argument, id)
     }
 
     pub(super) fn defined_rule(
         &self,
         argument: &Document,
-        binding: Result<science::BoundRule<'_>>,
+        binding: Result<BoundRule<'_>>,
         proof: &mut ArgumentEvidence,
-        trace: &mut super::Trace,
+        trace: &mut Trace,
         bytes: &mut ReadBudget,
         forwarded: Option<&mut usize>,
-    ) -> Result<(CaseWarrant, BTreeSet<Id>)> {
+    ) -> Result<(CaseWarrant, science::Requirements)> {
         let claim = &self.claim;
         // Equating two calibration events requires its own authority.
         ensure!(
-            claim.builtin_predicate() != Some(crate::profile::CALIBRATION_EVENT_IDENTITY),
-            Problem::Incompatible
+            claim.builtin_predicate() != Some(CALIBRATION_EVENT_IDENTITY),
+            Incompatible
         );
         if claim.report_rule() {
             ensure!(
-                !claim.has_role(crate::profile::MEASUREMENT_PROFILE) || claim.measures(),
-                Problem::Invalid
+                !claim.has_role(MEASUREMENT_PROFILE) || claim.measures(),
+                Invalid
             );
-            ensure!(
-                argument.roles("outcome").count() <= science::MAX_ITEMS,
-                Problem::Limit
-            );
+            ensure!(argument.roles("outcome").count() <= MAX_ITEMS, Limit);
             for id in argument.roles("outcome") {
-                let report = self.doc(id, crate::profile::Kind::Occurrence)?;
+                let report = self.doc(id, Kind::Occurrence)?;
                 let coordinates = super::MeasurementUse::from_reading(report);
                 ensure!(
                     !claim.measures() || coordinates.matches_declared_coordinates(claim),
-                    Problem::OutsideScope
+                    OutsideScope
                 );
                 let signature =
                     self.warrant_signature(id, &claim.scope, "outcome", coordinates, trace)?;
-                trace.receipt.check(
+                trace.receipt.pass(
                     "report authority",
-                    Status::Pass,
                     "verified the signed observation",
                     &[proof.argument, id, signature],
                 );
             }
         }
-        let observations = binding
-            .as_ref()
-            .ok()
-            .and_then(science::BoundRule::observations);
+        let observations = binding.as_ref().ok().and_then(BoundRule::observations);
         let corrections = self.calibration_cases(argument, observations, trace)?;
-        let out = &mut trace.receipt;
-        let (calculation, verdict, inspected_only) = science::evaluate(
+        let (calculation, verdict, requirements) = science::evaluate(
             binding?,
             &mut (self.evidence.horizon, bytes),
             &corrections,
-            out,
+            trace,
+            |trace, profile, name, witness, role| {
+                let review = self.doc(witness, Kind::Assessment)?;
+                ensure!(
+                    self.targets_claim(review)?
+                        && review.unqualified(science::CHECKER_ROLE)? == Some(profile)
+                        && review.text_field("criterion") == Some(name),
+                    OutsideScope
+                );
+                let signature = self.signed_review(witness, review, role, trace)?;
+                let source = review.one("source-input")?;
+                self.doc(source, Kind::Occurrence)?;
+                trace.receipt.pass(
+                    "criterion witness",
+                    "verified the signed criterion and its typed input",
+                    &[proof.argument, profile, witness, signature, source],
+                );
+                Ok(source)
+            },
         )?;
+        let out = &mut trace.receipt;
         // Body, fields, transcript, branches, branch, calculation.
         self.check_calculation(&calculation, 6)?;
         for &(record, source) in &calculation.sources {
@@ -163,6 +192,14 @@ impl super::EvaluationContext<'_, '_> {
             ensure!(
                 !verdict.is_empty(),
                 "typed judgments require their own evaluation"
+            );
+        } else if argument.argument_method() == Some(Method::Custom) {
+            proof.result = None;
+            proof.basis = Some(WarrantBasis::Computed);
+            out.pass(
+                science::CHECKER_ROLE,
+                "reproduced the registered contribution",
+                &[proof.argument, argument.one(science::CHECKER_ROLE)?],
             );
         } else {
             if verdict.is_empty() {
@@ -179,10 +216,10 @@ impl super::EvaluationContext<'_, '_> {
                 &[proof.argument, argument.one(science::RULE_ROLE)?],
             );
         }
-        out.branches.push(super::ReceiptBranch::Calculation {
+        out.branches.push(ReceiptBranch::Calculation {
             calculation: Box::new(calculation),
         });
-        Ok((verdict.alternatives(), inspected_only))
+        Ok((verdict.alternatives(), requirements))
     }
 
     /// Interpretations can introduce their own premises. Resolve their notices
@@ -191,92 +228,247 @@ impl super::EvaluationContext<'_, '_> {
         &self,
         slot: &Interpretation,
         id: Id,
-        assessment: &mut super::Assessment,
-    ) -> bool {
+        assessment: &mut Assessment,
+    ) -> Option<Vec<(Id, Id)>> {
         let run = (|| -> Result<_> {
-            let out = &mut assessment.trace.receipt;
-            if *slot == Interpretation::Judgment {
+            let trace = &mut assessment.trace;
+            let out = &mut trace.receipt;
+            let primary = *slot == Interpretation::Judgment;
+            if primary {
                 ensure!(
                     out.notice_scan_complete()
                         && out.frontier.is_empty()
                         && assessment.checked_arguments.len() == out.argument_evidence.len(),
-                    Problem::JudgmentIncomplete
+                    JudgmentIncomplete
                 );
             }
-            let (full, independent) = self.premise_walk(
-                id,
-                self.evidence.inventory.documents.get(&id),
-                None,
-                Some(&assessment.checked_arguments),
-            )?;
+            let docs = self.documents();
+            let (full, independent) =
+                self.premise_walk(id, docs.get(&id), None, Some(&assessment.checked_arguments))?;
             out.dependencies.extend(&full.visited);
             let walk = independent.as_ref().unwrap_or(&full);
-            if let Some(missing) = assessment.trace.record_gaps(walk) {
-                let out = &mut assessment.trace.receipt;
-                if out.judgment.is_some() && *slot != Interpretation::Judgment {
-                    out.synthesis_frontier
+            if let Some(missing) = trace.record_gaps(walk) {
+                if trace.receipt.judgment.is_some() && !primary {
+                    trace
+                        .receipt
+                        .synthesis_frontier
                         .insert(id, walk.frontier.keys().copied().collect());
                 }
-                bail!(Problem::Unavailable(missing));
+                bail!(Unavailable(missing));
             }
+            let scope = &self.claim.scope;
+            let usage = Default::default();
             ensure!(
-                !self.blocked(
-                    id,
-                    walk,
-                    &self.claim.scope,
-                    Default::default(),
-                    &mut Vec::new(),
-                    &mut assessment.trace
-                )?,
-                Problem::Challenged
+                !self.blocked(id, walk, scope, usage, &mut Vec::new(), trace)?,
+                Challenged
             );
-            Ok(())
+            // A signed interpretation is an instruction to reproduce a result
+            // on the selected arguments. It cannot supply an argument or a vote.
+            let mut chain = Vec::new();
+            let mut current = id;
+            while let Some(d) = docs.get(&current)
+                && d.has_role("receipt")
+            {
+                ensure!(
+                    d.kind == Kind::Derivation
+                        && d.same_context(&self.claim)
+                        && d.inputs.len() == 2
+                        && d.fields.is_empty()
+                        && d.unqualified("receipt")?.is_some(),
+                    Invalid
+                );
+                let selected = d.unqualified("interpretation")?.context(Invalid)?;
+                let (signed, _) = self.delegated_assessment(d)?;
+                let sig = self.warrant_signature(signed, scope, "assessor", usage, trace)?;
+                trace.receipt.pass(
+                    "delegated interpretation",
+                    "verified the assessor signature on the selected receipt",
+                    &[current, signed, sig, selected],
+                );
+                chain.push((signed, selected));
+                current = selected;
+                ensure!(chain.len() <= EVIDENCE_DEPTH, Depth);
+            }
+            Ok(chain)
         })();
-        if let Err(error) = run {
+        run.map_err(|error| {
             assessment
                 .trace
-                .interpretation_error(slot.role(), id, error);
-            return false;
+                .interpretation_error(slot.role(), id, error)
+        })
+        .ok()
+    }
+
+    fn verify_interpretation(
+        &self,
+        signed: Id,
+        expected: &Synthesis,
+        assessment: &Assessment,
+        required: &science::Requirements,
+    ) -> Result<()> {
+        let checked = &assessment.trace.receipt;
+        let arguments = assessment
+            .requirements
+            .as_ref()
+            .context(ConclusionMismatch)?;
+        let document = self.doc(signed, Kind::Assessment)?;
+        let report = ReportedAssessment::read(document)?.context(Invalid)?;
+        let mut r = report.receipt;
+        let scope = report.scope;
+        let view = self.evidence.horizon;
+        let head = view.linked_snapshot(scope.evidence_head)?;
+        ensure!(view.covers(&head)?, Unavailable(scope.evidence_head));
+        let original = InventoryReader::materialized(view.archive, &head);
+        let mut budget = assessment.read_budget.shared_allowance();
+        let limit = scope.budget.min(self.query.budget);
+        ensure!(expected.calculation.operations <= limit, Budget);
+        // Any completed assessment had to inspect the whole original record set.
+        let scan = ReadBudget::new(scope.byte_limit);
+        for (i, id) in head.records().enumerate() {
+            ensure!(i < limit, Budget);
+            let size = self
+                .evidence
+                .inventory
+                .inspected_size(id)
+                .context(Unavailable(id))?;
+            scan.charge(size).context(ByteBudget(id))?;
         }
-        true
+        // The signed dependency list alone cannot establish that its inputs
+        // were readable at issuance. Rebuild the closure from the actual roots.
+        let mut roots = self.query.arguments.to_vec();
+        roots.push(expected.derivation);
+        let historical = science::load_inputs(&original, &roots, limit, &mut budget)?;
+        // The historical walk verifies access through previous versions.
+        // Active links include blobs. Record profiles and grants are
+        // implicit inputs in the archive and must be present in the proof.
+        let mut active = active_inputs(roots, |id| historical.get(&id));
+        let deps = &r.dependencies;
+        active.insert(*PROFILE_ID);
+        ensure!(active.is_subset(deps), ConclusionMismatch);
+        for &id in deps {
+            let grant = original
+                .readable_bounded(id, &mut budget)
+                .map_err(|e| science::read_error(id, e))?;
+            if id.is_record() && active.contains(&id) {
+                ensure!(deps.contains(&grant), ConclusionMismatch);
+            }
+        }
+        let issuer = self.doc(scope.policy, Kind::Policy)?;
+        let grants = science::Grants::read(issuer)?;
+        let selected = issuer
+            .interpretations()?
+            .into_iter()
+            .filter(|&(_, id)| id == expected.derivation)
+            .find_map(|(slot, id)| {
+                match slot {
+                    Interpretation::Judgment => r.judgment.as_ref()?.issued(),
+                    Interpretation::Synthesis => r.synthesis.as_ref(),
+                    Interpretation::Named(name) => r.interpretations.get(&name)?.issued(),
+                }
+                .filter(|v| v.derivation == id)
+            })
+            .context(ConclusionMismatch)?;
+        let Synthesis {
+            derivation,
+            condition,
+            facts,
+            series,
+            calculation,
+        } = selected;
+        ensure!(
+            r.frontier.is_empty()
+                && deps.contains(&scope.policy)
+                && condition == &expected.condition
+                && facts == &expected.facts
+                && series == &expected.series
+                && calculation.same_evidence(
+                    &expected.calculation,
+                    &grants,
+                    self.documents(),
+                    required
+                )
+                && r.typed_results()
+                    .all(|value| &value.derivation != derivation || value == selected)
+                && r.argument_evidence.len() == checked.argument_evidence.len()
+                && r.branches.len() == checked.branches.len(),
+            ConclusionMismatch
+        );
+        for (prior, local) in r
+            .argument_evidence
+            .iter_mut()
+            .zip(&checked.argument_evidence)
+        {
+            let recorded = &r.branches[prior.branches.clone()];
+            let verified = local.branches_in(checked)?;
+            if local.basis == Some(WarrantBasis::Computed) {
+                let id = local.argument;
+                let required = arguments.get(&id).context(ConclusionMismatch)?;
+                ensure!(
+                    self.same_computation(id, &grants, required, limit, recorded, verified)?,
+                    ConclusionMismatch
+                );
+            } else {
+                ensure!(recorded == verified, ConclusionMismatch);
+            }
+            // Whole-query checks before the arguments can have different offsets.
+            let checks = &r.checks[prior.checks.clone()];
+            ensure!(
+                checks == &checked.checks[local.checks.clone()]
+                    && checks
+                        .iter()
+                        .flat_map(|c| &c.inputs)
+                        .all(|id| deps.contains(id)),
+                ConclusionMismatch
+            );
+            prior.checks = local.checks.clone();
+            ensure!(prior == local, ConclusionMismatch);
+        }
+        Ok(())
     }
 
     pub(super) fn interpret_arguments(
         &self,
-        (slot, id): (Interpretation, Id),
-        assessment: &mut super::Assessment,
+        (slot, id, chain): (Interpretation, Id, Vec<(Id, Id)>),
+        assessment: &mut Assessment,
         remaining: &mut usize,
     ) {
-        let out = &mut assessment.trace.receipt;
         let role = slot.role();
         let mut available = *remaining;
         let run = (|| -> Result<_> {
+            let out = &assessment.trace.receipt;
             let mut reader = (self.evidence.horizon, &mut assessment.read_budget);
             let engine = self.engine(self.query.budget)?;
-            let interpretation = science::synthesize(
+            let (mut interpretation, required) = science::synthesize(
                 engine.reading(&mut reader),
-                id,
+                chain.last().map_or(id, |&(_, selected)| selected),
                 out,
                 &assessment.checked_arguments,
                 &mut available,
             )?;
+            for (signed, selected) in chain {
+                ensure!(
+                    out.frontier.is_empty()
+                        && assessment.checked_arguments.len() == out.argument_evidence.len()
+                        && interpretation.calculation.value.closed(),
+                    JudgmentIncomplete
+                );
+                interpretation.derivation = selected;
+                self.verify_interpretation(signed, &interpretation, assessment, &required)?;
+            }
+            interpretation.derivation = id;
             // Named judgments are nested one level deeper in the interpretations map.
             let enclosing = 5 + usize::from(matches!(slot, Interpretation::Named(_)));
             self.check_calculation(&interpretation.calculation, enclosing)?;
             ensure!(
                 slot == Interpretation::Synthesis || interpretation.calculation.value.closed(),
-                Problem::JudgmentIncomplete
+                JudgmentIncomplete
             );
             Ok(interpretation)
         })();
         match run {
             Ok(value) => {
-                out.check(
-                    role,
-                    Status::Pass,
-                    "interpreted the selected arguments",
-                    &[id],
-                );
+                let out = &mut assessment.trace.receipt;
+                out.pass(role, "interpreted the selected arguments", &[id]);
                 *remaining = available;
                 match slot {
                     Interpretation::Judgment => {
@@ -294,17 +486,14 @@ impl super::EvaluationContext<'_, '_> {
     }
 }
 
-impl super::Trace {
+impl Trace {
     fn interpretation_error(&mut self, role: &str, id: Id, error: anyhow::Error) {
-        let reason = error
-            .downcast_ref::<Problem>()
-            .copied()
-            .unwrap_or(Problem::Invalid);
+        let reason = error.downcast_ref::<Problem>().copied().unwrap_or(Invalid);
         self.coverage.record_limit(id, reason);
         let mut inputs = vec![id];
         inputs.extend(reason.input().filter(|input| *input != id));
         self.receipt.open(
-            super::OpenTaskKey::new(role, None, &inputs).criterion(None, reason.code()),
+            OpenTaskKey::new(role, None, &inputs).criterion(None, reason.code()),
             reason.code(),
         );
         self.receipt
@@ -312,43 +501,56 @@ impl super::Trace {
     }
 }
 
-impl super::AssessmentCoverage {
+impl AssessmentCoverage {
     fn record_limit(&mut self, input: Id, problem: Problem) {
         match problem {
-            Problem::Budget => {
-                self.step_budget.insert(input);
-            }
-            Problem::Depth => {
-                self.depth_limit.insert(input);
-            }
-            Problem::ByteBudget(source) => {
-                self.byte_budget.insert(source);
-            }
-            _ => {}
-        }
+            Budget => self.step_budget.insert(input),
+            Depth => self.depth_limit.insert(input),
+            ByteBudget(source) => self.byte_budget.insert(source),
+            _ => return,
+        };
     }
 }
 
 impl Receipt {
+    /// Judgment slots can be open. The supplementary synthesis is optional.
+    pub(crate) fn judgments(&self) -> impl Iterator<Item = &Judgment> {
+        self.judgment.iter().chain(self.interpretations.values())
+    }
+
+    /// Issued primary, named and supplementary results in deterministic order.
+    /// A caller can retain every reading for one condition without inferring a vote.
+    pub fn typed_results(&self) -> impl Iterator<Item = &Synthesis> {
+        self.judgments()
+            .filter_map(Judgment::issued)
+            .chain(&self.synthesis)
+    }
+
+    pub(crate) fn calculations(&self) -> impl Iterator<Item = &Calculation> {
+        self.typed_results()
+            .map(|r| &r.calculation)
+            .chain(self.branches.iter().filter_map(ReceiptBranch::calculation))
+    }
+
     /// Validate the shape of an issuer's report. Only historical replay verifies
     /// the selections, the actual frontier and every calculation against the archive.
     pub(crate) fn validate_interpretations(&self) -> Result<()> {
-        let complete = |value: &science::Synthesis| {
-            self.horizon_complete && self.dependencies.contains(&value.derivation)
+        let count = self.judgments().count() + usize::from(self.synthesis.is_some());
+        let included = |value: &Synthesis| {
+            self.horizon_complete
+                && self.dependencies.contains(&value.derivation)
+                && value
+                    .condition
+                    .is_none_or(|id| self.dependencies.contains(&id))
         };
         ensure!(
-            self.interpretations.len()
-                + usize::from(self.judgment.is_some())
-                + usize::from(self.synthesis.is_some())
-                <= science::MAX_ITEMS
+            count <= MAX_ITEMS
                 && self.interpretations.keys().all(|name| science::label(name))
-                && self.synthesis.as_ref().is_none_or(complete)
+                && self.typed_results().all(included)
                 && self
-                    .interpretations
-                    .values()
-                    .chain(&self.judgment)
+                    .judgments()
                     .filter_map(Judgment::issued)
-                    .all(|value| complete(value) && value.calculation.value.closed()),
+                    .all(|r| r.calculation.value.closed()),
             "inconsistent scientific interpretation"
         );
         let mut secondary = BTreeSet::new();
@@ -379,18 +581,12 @@ impl Receipt {
     /// inspection. Equality confers no additional standing or endorsement.
     pub(super) fn compare_interpretations(&mut self) {
         let mut groups = BTreeMap::new();
-        let issued = self
-            .judgment
-            .iter()
-            .chain(self.interpretations.values())
-            .filter_map(Judgment::issued);
-        for result in issued.chain(&self.synthesis) {
+        for result in self.typed_results() {
             let value = &result.calculation.value;
             if value.closed() {
-                let (first, ids, different) =
-                    groups
-                        .entry(value.kind())
-                        .or_insert((value, Vec::new(), false));
+                let (first, ids, different) = groups
+                    .entry((result.condition, value.kind()))
+                    .or_insert((value, Vec::new(), false));
                 ids.push(result.derivation);
                 *different |= *first != value;
             }
@@ -412,7 +608,7 @@ impl Receipt {
         &mut self,
         argument: Id,
         error: &anyhow::Error,
-        reasons: &mut super::AssessmentCoverage,
+        reasons: &mut AssessmentCoverage,
     ) {
         let Some(problem) = error.downcast_ref::<Problem>() else {
             return self.unknown("argument warrant", &error.to_string(), &[argument]);

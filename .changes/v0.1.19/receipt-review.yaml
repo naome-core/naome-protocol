@@ -1,5 +1,5 @@
 kind: upgrade
-body: Review checks receipt origin, replay and current standing without requiring features or partitions. Cutoff inputs and controlled release checks remain available.
+body: Review checks origin, replay and standing for any receipt. The recipient can also pin previously available argument links, check independence across groups and require concealed outcomes under a signed release.
 custom:
   area: Evidence review
-  action: In Rust, wrap a supplied Case.partition and ReviewRequest.feature_cutoff in Some. In JSON, omit unused fields. Supply a cutoff for features and label every case when checking partitions.
+  action: Use Case.inputs and Case.group in place of features and partition. Replace feature_cutoff and forecast_plan with commitment.cutoff and commitment.plan. Use commitment.bindings to require particular links and concealed_roles for additional outcomes.

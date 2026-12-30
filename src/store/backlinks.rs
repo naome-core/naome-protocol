@@ -1,8 +1,6 @@
 //! Candidate reverse links for locally verified custody trees.
-use super::{Archive, InventoryReader};
-use crate::wire::Id;
-use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use super::InventoryReader;
+use crate::prelude::*;
 
 pub(crate) struct BacklinkIndex {
     root: Id,
@@ -11,6 +9,24 @@ pub(crate) struct BacklinkIndex {
 }
 
 impl BacklinkIndex {
+    /// Rebuild the relevant postings for an authorized, already metered scan.
+    /// Owners arrive in ID order, even when one cites a target several times.
+    pub(crate) fn from_documents(
+        documents: &Documents,
+        include: impl Fn(&Document, &Link) -> bool,
+    ) -> BTreeMap<Id, Vec<Id>> {
+        let mut postings = BTreeMap::<Id, Vec<_>>::new();
+        for (&id, doc) in documents {
+            for edge in doc.inputs.iter().filter(|edge| include(doc, edge)) {
+                let owners = postings.entry(edge.target).or_default();
+                if owners.last() != Some(&id) {
+                    owners.push(id);
+                }
+            }
+        }
+        postings
+    }
+
     /// The forward side of the same authenticated index. As with reverse
     /// candidates, verify the input tuple on its readable owner before use.
     pub(crate) fn inputs(
@@ -43,7 +59,7 @@ impl BacklinkIndex {
     pub(crate) fn ordered_candidates<'a>(
         &'a self,
         inventory: &'a InventoryReader<'_>,
-        targets: &BTreeSet<Id>,
+        targets: &IdSet,
     ) -> impl Iterator<Item = Result<Id>> + 'a {
         let mut targets = targets.iter().copied().collect::<Vec<_>>();
         let mut next = BTreeMap::<Id, Vec<Id>>::new();
@@ -65,9 +81,18 @@ impl BacklinkIndex {
     }
 }
 
-impl Archive {
-    pub(crate) fn backlink_index(&self, head: Id) -> Result<Option<BacklinkIndex>> {
+impl InventoryReader<'_> {
+    /// A descendant can reconstruct an earlier index without supplying its
+    /// owners at this pin. Even a candidate position would disclose a link.
+    pub(crate) fn backlink_index(&self) -> Result<Option<BacklinkIndex>> {
+        let head = self.id()?;
+        for pin in std::iter::once(head).chain(self.enclosing_heads().iter().copied()) {
+            if self.archive.has_omissions(pin)? {
+                return Ok(None);
+            }
+        }
         Ok(self
+            .archive
             .custody_head_if_present(head)?
             .map(|proof| BacklinkIndex {
                 root: proof.tree,
@@ -75,17 +100,15 @@ impl Archive {
                 missing: proof.missing != 0,
             }))
     }
-}
 
-impl InventoryReader<'_> {
     /// After a complete custody review, look up all notices citing the
     /// supplied premises, followed by candidate signing records.
     pub(crate) fn notice_witnesses(
         &self,
         root: Id,
-        inputs: &BTreeSet<Id>,
+        inputs: &IdSet,
         mut remaining: usize,
-    ) -> Result<Option<BTreeSet<Id>>> {
+    ) -> Result<Option<IdSet>> {
         let mut witnesses = BTreeSet::new();
         let mut queue = inputs.clone();
         let mut tree = self.tree.borrow_mut();

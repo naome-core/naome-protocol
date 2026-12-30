@@ -1,35 +1,42 @@
+use crate::prelude::*;
 use crate::{
-    evaluation::{Query, Receipt, ReceiptBranch, Status, default_byte_limit},
+    evaluation::{Query, RebuiltReceipt, Receipt, ReceiptBranch, Status, default_byte_limit},
     profile::{
-        Document, FieldPart, Kind, MAX_JSON_DEPTH, PROFILE_ID, PUBLIC, PublicKey, RESEARCH_POLICY,
-        attest, link,
+        FieldPart, MAX_JSON_DEPTH, PROFILE_ID, PUBLIC, PublicKey, RESEARCH_POLICY, attest, link,
     },
     science::Comparison,
     store::{Archive, ArchiveError, InventoryReader, ObjectAvailability, ReadBudget, Snapshot},
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::Value;
 
 /// Signature role for a field selection. It confers no scoring authority.
 pub const SELECTED_FIELDS: &str = "selected-fields";
 /// The registered profile name is committed by signed arguments and receipts.
 pub(crate) const REGISTERED: &str = "certified-hull";
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// Public labels and an explicit allowlist. Paths remain in the private mapping.
     #[derive(Debug, Clone)]
     pub struct DisclosureSelection {
         pub subject: String,
         pub scope: String,
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub fields: BTreeMap<String, DisclosureField>,
+        /// Reproduce a private interpretation using only these published fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub preserves: Option<Preservation>,
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
+    #[derive(Debug, Clone)]
+    pub struct Preservation {
+        pub interpretation: Id,
+        pub method: Id,
+    }
+}
+
+json_object! {
     #[derive(Debug, Clone)]
     pub struct DisclosureField {
         pub source: DisclosureSource,
@@ -46,23 +53,22 @@ pub enum DisclosureSource {
 }
 
 impl DisclosureSelection {
-    fn values(
+    fn projection(
         &self,
         receipt: &Document,
         evidence: &Receipt,
         horizon: &InventoryReader<'_>,
         budget: &mut ReadBudget,
         registered: Option<&Document>,
-    ) -> Result<Value> {
+    ) -> Result<Document> {
         use ArchiveError::{DisclosureLimit, InvalidDisclosureSelection};
-        if registered.is_none() {
-            ensure!(
-                !self.fields.is_empty()
+        ensure!(
+            registered.is_some()
+                || !self.fields.is_empty()
                     && !self.subject.trim().is_empty()
                     && !self.scope.trim().is_empty(),
-                InvalidDisclosureSelection
-            );
-        }
+            InvalidDisclosureSelection
+        );
         ensure!(
             self.fields.len() <= crate::science::MAX_ITEMS,
             DisclosureLimit
@@ -108,7 +114,16 @@ impl DisclosureSelection {
                 values.insert(name.clone(), value.clone());
             }
         }
-        Ok(Value::Object(values))
+        let fields = if registered.is_some() {
+            values.insert(
+                "omissions".into(),
+                json!(["readings", "guarantees", "calibration", "physical verdicts"]),
+            );
+            Value::Object(values)
+        } else {
+            json!({"method":SELECTED_FIELDS,"values":values})
+        };
+        Document::new(Kind::Projection, &self.subject, &self.scope, fields, vec![])
     }
 }
 
@@ -126,28 +141,22 @@ pub struct Projection {
 
 /// Only this registration can authorize a criterion. A user-supplied selection
 /// of the same fields has no such authority.
-fn criteria() -> [(&'static str, Comparison); 2] {
+static CRITERIA: std::sync::LazyLock<[(&str, Comparison); 2]> = std::sync::LazyLock::new(|| {
     [
         ("above", Comparison::Above("threshold".into())),
         ("within", Comparison::Within("band".into())),
     ]
-}
+});
 
 impl Comparison {
-    fn field(&self) -> &str {
-        match self {
-            Self::Above(name) | Self::Within(name) | Self::Equal(name) => name,
-        }
-    }
-
     pub(crate) fn disclosable(&self) -> bool {
-        criteria().iter().any(|(_, allowed)| allowed == self)
+        CRITERIA.iter().any(|(_, allowed)| allowed == self)
     }
 }
 
 pub(crate) fn registered(claim: &Document, source: &Document) -> bool {
     claim.agrees_on(source, &["unit"])
-        && criteria()
+        && CRITERIA
             .iter()
             .all(|(_, rule)| claim.agrees_on(source, &[rule.field()]))
 }
@@ -155,19 +164,17 @@ pub(crate) fn registered(claim: &Document, source: &Document) -> bool {
 impl DisclosureSelection {
     /// Compile the restricted registration to the same field paths as any other
     /// disclosure. Read the branch from the verified receipt at its own horizon.
-    fn registered(
-        view: &InventoryReader<'_>,
-        query: &Query,
-        verified: &Receipt,
-        claim: &Document,
-    ) -> Result<Self> {
+    fn registered(mut documents: Documents, replay: &RebuiltReceipt) -> Result<(Self, Document)> {
+        use DisclosureSource::{Claim, Receipt};
         use FieldPart::{Index, Key};
         use ReceiptBranch::*;
         let incomplete = "projection needs one reproducible, complete measurement branch";
+        let verified = &replay.receipt;
         ensure!(
             verified.horizon_complete && verified.argument_evidence.len() == 1,
             incomplete
         );
+        let claim = documents.remove(&replay.query.target).context(incomplete)?;
         match verified.branches.as_slice() {
             [
                 Measurement {
@@ -178,11 +185,13 @@ impl DisclosureSelection {
                 },
                 Calculation { .. },
             ] => {
-                let argument = view.read(query.arguments[0])?;
-                let plan = view.read(argument.one("plan")?)?;
+                let argument = documents
+                    .get(&verified.argument_evidence[0].argument)
+                    .context(incomplete)?;
+                let plan = documents.get(&argument.one("plan")?).context(incomplete)?;
                 let release = argument.one("release")?;
                 ensure!(
-                    registered(claim, &plan)
+                    registered(&claim, plan)
                         && verified
                             .checks
                             .iter()
@@ -193,41 +202,42 @@ impl DisclosureSelection {
                 );
             }
             [CertifiedHull { .. }] => {}
-            _ => anyhow::bail!(incomplete),
+            _ => bail!(incomplete),
         }
         ensure!(
             !claim.field::<&str>("unit")?.trim().is_empty(),
             "missing hull unit"
         );
         let mut fields = BTreeMap::new();
-        let mut add = |name: &str, source, path| {
-            fields.insert(name.to_owned(), DisclosureField { source, path });
-        };
-        for name in ["event", "mode", "hull"] {
-            add(
-                name,
-                DisclosureSource::Receipt,
-                vec![
+        let mut include = |name: &str, source| {
+            let path = match source {
+                Receipt => vec![
                     Key("original_transcript".into()),
                     Key("branches".into()),
                     Index(0),
                     Key(name.into()),
                 ],
-            );
+                _ => vec![Key(name.into())],
+            };
+            fields.insert(name.into(), DisclosureField { source, path });
+        };
+        for name in ["event", "mode", "hull"] {
+            include(name, Receipt);
         }
-        add("unit", DisclosureSource::Claim, vec![Key("unit".into())]);
-        for (_, test) in criteria() {
-            let name = test.field();
-            if claim.fields.contains_key(name) {
-                test.resolve(claim)?;
-                add(name, DisclosureSource::Claim, vec![Key(name.into())]);
+        include("unit", Claim);
+        for (_, test) in CRITERIA.iter() {
+            if claim.fields.contains_key(test.field()) {
+                test.resolve(&claim)?;
+                include(test.field(), Claim);
             }
         }
-        Ok(Self {
+        let selection = Self {
             subject: claim.subject.clone(),
             scope: claim.scope.clone(),
+            preserves: None,
             fields,
-        })
+        };
+        Ok((selection, claim))
     }
 }
 
@@ -238,8 +248,8 @@ fn registered_queries(
     signer: &str,
     access: Id,
 ) -> Result<(Vec<Query>, Value)> {
-    let rules = criteria()
-        .into_iter()
+    let rules = CRITERIA
+        .iter()
         .filter(|(_, r)| disclosure.fields.contains_key(r.field()))
         .collect::<Vec<_>>();
     ensure!(!rules.is_empty(), "no registered hull criterion");
@@ -249,26 +259,23 @@ fn registered_queries(
     });
     let policy = Document::new(Kind::Policy, signer, RESEARCH_POLICY, trust, vec![])?;
     let policy = archive.document(&policy, access)?;
-    let mut context = disclosure.clone();
-    context.kind = Kind::Claim;
-    context.fields.remove("hull");
-    context.fields.remove("omissions");
+    // The score and the independent physical question use identical operands.
+    let mut claim = disclosure.clone();
+    claim.kind = Kind::Claim;
+    claim.fields.remove("hull");
+    claim.fields.remove("omissions");
     let mut queries = vec![];
-    for score in [true, false] {
-        for (name, rule) in &rules {
-            let mut claim = context.clone();
-            let predicate = if score {
-                format!("score-{name}")
-            } else {
-                name.to_string()
-            };
+    for (prefix, score) in [("score-", true), ("", false)] {
+        if score {
+            claim.fields.insert("score_only".into(), json!(true));
+        } else {
+            claim.fields.remove("score_only");
+        }
+        for &(name, rule) in &rules {
             claim
                 .fields
-                .insert("predicate".into(), Value::String(predicate));
+                .insert("predicate".into(), json!(format!("{prefix}{name}")));
             claim.fields.insert("compare".into(), json!(rule));
-            if score {
-                claim.fields.insert("score_only".into(), json!(true));
-            }
             let target = archive.document(&claim, access)?;
             let arg = archive.document(
                 &Document::new(
@@ -301,6 +308,45 @@ fn registered_queries(
 }
 
 impl Archive {
+    /// Authenticate and recompute the stated equation on public values. This
+    /// does not verify withheld inputs, present standing or absence of notices.
+    pub fn verify_disclosure(
+        &self,
+        head: Id,
+        policy: Id,
+        projection: Id,
+        attestation: Id,
+        budget: usize,
+    ) -> Result<crate::science::Calculation> {
+        use crate::science::Problem::{ConclusionMismatch, Invalid};
+        self.with_read_view(|| {
+            let view = self.inventory_reader(head)?;
+            let mut bytes = ReadBudget::standard();
+            let doc = view.read_bounded(projection, &mut bytes)?;
+            ensure!(
+                doc.kind == Kind::Projection
+                    && doc.inputs.is_empty()
+                    && doc.fields.len() == 3
+                    && doc.text_field("method") == Some(SELECTED_FIELDS),
+                Invalid
+            );
+            let policy = view.read_bounded(policy, &mut bytes)?;
+            let keys = policy.role_keys()?;
+            view.read_bounded(attestation, &mut bytes)?.attested_by(
+                projection,
+                &doc.scope,
+                SELECTED_FIELDS,
+                Some(keys.get(SELECTED_FIELDS).context(Invalid)?),
+            )?;
+            let proof = doc.raw_field("preserves")?;
+            let method = Id::deserialize(&proof["method"]).context(Invalid)?;
+            let (expected, result) =
+                doc.disclosure_proof(&view, method, &policy, budget, &mut bytes)?;
+            ensure!(proof == &expected, ConclusionMismatch);
+            Ok(result)
+        })
+    }
+
     /// Sign selected values or the registered scoring hull of a verified receipt.
     /// The caller retains the private mapping and publishes only the new archive.
     pub fn project(
@@ -323,7 +369,7 @@ impl Archive {
         selection: Option<&DisclosureSelection>,
     ) -> Result<Projection> {
         debug_assert!(!self.db.is_autocommit());
-        let (recorded, horizon, replay) = self.verified_receipt(s, receipt)?;
+        let (recorded, horizon, replay, documents) = self.verified_receipt(s, receipt)?;
         let mut budget = ReadBudget::new(replay.bytes_left);
         let grant = InventoryReader::materialized(self, s).projection_grant(
             receipt,
@@ -331,38 +377,36 @@ impl Archive {
             &mut budget,
         )?;
         let reader = InventoryReader::materialized(self, &horizon);
-        let claim;
-        let preset;
-        let (fields, registration) = if let Some(custom) = selection {
-            (custom, None)
-        } else {
-            claim = reader.read(replay.query.target)?;
-            preset =
-                DisclosureSelection::registered(&reader, &replay.query, &replay.receipt, &claim)?;
-            (&preset, Some(&claim))
+        let evidence = &replay.receipt;
+        let (preset, claim);
+        let (fields, registration, role, title) = match (selection, documents) {
+            (Some(fields), _) => (fields, None, SELECTED_FIELDS, SELECTED_FIELDS),
+            (None, records) => {
+                (preset, claim) = DisclosureSelection::registered(records, &replay)?;
+                (&preset, Some(&claim), "projection", "certified hull")
+            }
         };
-        let mut values = fields.values(
-            &recorded,
-            &replay.receipt,
-            &reader,
-            &mut budget,
-            registration,
-        )?;
-        let (role, title) = if selection.is_some() {
-            values = json!({"method":SELECTED_FIELDS,"values":values});
-            (SELECTED_FIELDS, SELECTED_FIELDS)
-        } else {
-            values["omissions"] =
-                json!(["readings", "guarantees", "calibration", "physical verdicts"]);
-            ("projection", "certified hull")
-        };
-        let doc = Document::new(
-            Kind::Projection,
-            &fields.subject,
-            &fields.scope,
-            values,
-            vec![],
-        )?;
+        let mut doc = fields.projection(&recorded, evidence, &reader, &mut budget, registration)?;
+        if let Some(proof) = &fields.preserves {
+            let policy = reader.read_bounded(replay.query.policy, &mut budget)?;
+            let (statement, calculation) = doc.disclosure_proof(
+                &reader,
+                proof.method,
+                &policy,
+                replay.query.budget,
+                &mut budget,
+            )?;
+            ensure!(
+                evidence.frontier.is_empty()
+                    && evidence.horizon_complete
+                    && evidence
+                        .typed_results()
+                        .any(|r| r.derivation == proof.interpretation
+                            && r.calculation.value == calculation.value),
+                crate::science::Problem::ConclusionMismatch
+            );
+            doc.fields.insert("preserves".into(), statement);
+        }
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
         let access = archive.blob(&grant, public)?.id;

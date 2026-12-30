@@ -51,26 +51,26 @@ impl std::str::FromStr for Position {
 }
 
 pub(super) fn run(db: &Archive, args: SearchArguments, effect: Effect) -> Result<()> {
+    let (record, hit) = match (args.inventory, args.after) {
+        (_, None) => (None, None),
+        (Some(_), Some(Position::Record(cursor))) => (Some(cursor), None),
+        (None, Some(Position::Hit(cursor))) => (None, Some(cursor)),
+        _ => return Err(SearchError::InvalidSearchCursor.into()),
+    };
     if let Some(budget) = args.inventory {
-        let after = match args.after {
-            Some(Position::Record(cursor)) => Some(cursor),
-            None => None,
-            _ => return Err(SearchError::InvalidSearchCursor.into()),
-        };
         let filter = match args.filter {
             Some(path) => super::input(&path)?,
             None => Filter::All(vec![]),
         };
         let page = db.at_head(&args.head, |head| {
-            db.search_records(head, &filter, "read", budget, after)
+            db.search_records(head, &filter, "read", budget, record)
         })?;
-        return effect.send(&page, Decision::inventory(&page));
+        let decision = match page.after {
+            Some(_) => Decision::page(page.after),
+            None => Decision::coverage(page.excluded > 0),
+        };
+        return effect.send(&page, decision);
     }
-    let after = match args.after {
-        Some(Position::Hit(cursor)) => Some(cursor),
-        None => None,
-        _ => return Err(SearchError::InvalidSearchCursor.into()),
-    };
     let path = args.query.ok_or(SearchError::InvalidSearch)?;
     let mut query: SearchQuery = serde_json::from_slice(&load_json(&path, MAX_QUERY_BYTES)?)?;
     let page = db.at_head(&args.head, |head| {
@@ -79,24 +79,22 @@ pub(super) fn run(db: &Archive, args: SearchArguments, effect: Effect) -> Result
             query.since = Some(db.resolve_head_ref(&since)?);
         }
         query.scan |= args.scan;
-        db.search(head, &query, after)
+        db.search(head, &query, hit)
     })?;
     let decision = if page.after.is_some() {
         Decision::page(page.after)
     } else if let Some(stop) = page.stop {
-        Decision::partial(match stop {
-            SearchStop::Steps if query.budget < MAX_STEPS => NextAction::IncreaseBudget,
-            SearchStop::Bytes if query.byte_limit < MAX_READ_BYTES => {
-                NextAction::IncreaseByteBudget
+        Decision::Partial(match stop {
+            SearchStop::Steps => NextAction::IncreaseBudget.below(query.budget, MAX_STEPS),
+            SearchStop::Bytes => {
+                NextAction::IncreaseByteBudget.below(query.byte_limit, MAX_READ_BYTES)
             }
-            _ => NextAction::CheckLimits,
+            SearchStop::Page => NextAction::CheckLimits,
         })
-    } else if page.limited {
-        Decision::partial(NextAction::ObtainReadableInput)
-    } else if page.index == SearchIndex::Invalid {
-        Decision::open(NextAction::RebuildSearchIndex)
+    } else if !page.limited && page.index == SearchIndex::Invalid {
+        Decision::Open(NextAction::RebuildSearchIndex)
     } else {
-        Decision::complete()
+        Decision::coverage(page.limited)
     };
     effect.send(&page, decision)
 }

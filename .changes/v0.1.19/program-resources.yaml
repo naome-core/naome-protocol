@@ -1,0 +1,4 @@
+kind: change
+body: An executable definition can pin a versioned resources profile. Its operation and result node limits apply across nested calls. The recipient admits each profile and can impose lower limits. Profiled calculations report the expanded result node count. Delegation checks the actual program size, arity, depth and source windows against each issuer’s limits. Typed results can pass between recipients with different machine or portable limits when each permits the same verified work.
+custom:
+  area: Resource accounting

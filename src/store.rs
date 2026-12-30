@@ -23,21 +23,17 @@ pub(crate) use backlinks::BacklinkIndex;
 pub use snapshot::{Inventory, InventoryBudgetExceeded, Snapshot};
 pub(crate) use snapshot::{InventoryReader, ReadBudget};
 
+use crate::prelude::*;
 pub(crate) use crate::profile::AccessUse;
 use crate::{
-    profile::{Document, PROFILE, PROFILE_ID, PUBLIC, allows},
-    wire::{Id, MAX_BYTES, Record},
+    profile::{PROFILE, PROFILE_ID, PUBLIC, PUBLIC_ID, allows},
+    wire::{MAX_BYTES, Record},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::Error;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    path::Path,
-    time::Duration,
-};
+use std::{collections::VecDeque, path::Path, time::Duration};
 
 /// A bounded dependency walk can stop on both limits at the same input.
 /// Missing, restricted and unreadable inputs share one reason.
@@ -62,7 +58,7 @@ impl DependencyGap {
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Closure {
-    pub visited: BTreeSet<Id>,
+    pub visited: IdSet,
     pub frontier: BTreeMap<Id, Vec<DependencyGap>>,
 }
 
@@ -70,7 +66,7 @@ pub(crate) const EVIDENCE_DEPTH: usize = 48;
 
 /// A custom grant is itself a member under the public, self-bound grant.
 fn grant_chain(access: Id) -> impl Iterator<Item = Id> {
-    let public = Id::blob(PUBLIC);
+    let public = *PUBLIC_ID;
     std::iter::once(access).chain((access != public).then_some(public))
 }
 
@@ -79,7 +75,7 @@ fn grant_chain(access: Id) -> impl Iterator<Item = Id> {
 pub(crate) fn reachable(
     roots: impl IntoIterator<Item = Id>,
     mut visit: impl FnMut(Id, &mut Vec<Id>) -> Result<()>,
-) -> Result<BTreeSet<Id>> {
+) -> Result<IdSet> {
     let mut pending: Vec<_> = roots.into_iter().collect();
     let mut seen = BTreeSet::new();
     while let Some(id) = pending.pop() {
@@ -88,6 +84,42 @@ pub(crate) fn reachable(
         }
     }
     Ok(seen)
+}
+
+/// Schedule each premise once per distinct use, at its minimum depth.
+/// Callers decide which edges to follow and how to account for them.
+pub(crate) struct BreadthFirst<T> {
+    pub seen: BTreeSet<T>,
+    queue: VecDeque<(T, usize)>,
+    depth: usize,
+}
+
+impl<T: Copy + Ord> BreadthFirst<T> {
+    pub fn new(roots: impl IntoIterator<Item = T>) -> Self {
+        let mut walk = Self {
+            seen: BTreeSet::new(),
+            queue: VecDeque::new(),
+            depth: 0,
+        };
+        walk.extend(roots);
+        walk
+    }
+
+    pub fn pop(&mut self) -> Option<(T, usize)> {
+        let (id, depth) = self.queue.pop_front()?;
+        self.depth = depth + 1;
+        Some((id, depth))
+    }
+}
+
+impl<T: Copy + Ord> Extend<T> for BreadthFirst<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, children: I) {
+        for child in children {
+            if self.seen.insert(child) {
+                self.queue.push_back((child, self.depth));
+            }
+        }
+    }
 }
 
 /// A suffix of the record order in the report's immutable snapshot.
@@ -312,7 +344,7 @@ impl rusqlite::types::FromSql for Id {
         value
             .as_str()?
             .parse()
-            .map_err(|e: anyhow::Error| rusqlite::types::FromSqlError::Other(e.into()))
+            .map_err(|e: Error| rusqlite::types::FromSqlError::Other(e.into()))
     }
 }
 
@@ -432,7 +464,7 @@ impl Archive {
             db.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
             db.execute_batch(schema::ARCHIVE)?;
             for bytes in [PUBLIC, PROFILE] {
-                archive.blob(bytes, Id::blob(PUBLIC))?;
+                archive.blob(bytes, *PUBLIC_ID)?;
             }
             Ok(())
         })?;
@@ -471,6 +503,26 @@ impl Archive {
         }
     }
 
+    /// Hold one view per distinct connection, including when a source supplies
+    /// several pins. Keep the caller's input position for any opening failure.
+    fn read_sources<'a>(sources: &[(&'a Archive, Id)]) -> Result<Vec<Transaction<'a>>> {
+        let mut guards = Vec::new();
+        for (source_index, &(source, expected_head)) in sources.iter().enumerate() {
+            if source.db.is_autocommit() {
+                let guard = source
+                    .db
+                    .unchecked_transaction()
+                    .context(ArchiveError::ArchiveReadFailed)
+                    .context(ArchiveInput {
+                        source_index,
+                        expected_head,
+                    })?;
+                guards.push(guard);
+            }
+        }
+        Ok(guards)
+    }
+
     /// Deposit bytes and report whether the archive can supply them under their original access policy.
     pub fn blob(&self, bytes: &[u8], access: Id) -> Result<BlobDeposit> {
         check_object_bounds(bytes, access)?;
@@ -496,7 +548,7 @@ impl Archive {
     }
     pub fn withdraw(&self, id: Id) -> Result<()> {
         ensure!(
-            !id.is_record() && ![Id::blob(PUBLIC), *PROFILE_ID].contains(&id),
+            !id.is_record() && ![*PUBLIC_ID, *PROFILE_ID].contains(&id),
             ArchiveError::InvalidWithdrawal
         );
         self.write_batch(|| {
@@ -509,16 +561,31 @@ impl Archive {
             Ok(())
         })
     }
+    /// Stop at the first qualifying row. A failed read cannot establish absence.
+    fn exists(&self, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
+        Ok(self.db.prepare_cached(sql)?.exists(params)?)
+    }
+
+    /// Distinguish an absent catalog row from a row with an invalid value.
+    fn lookup<T: rusqlite::types::FromSql>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<T>> {
+        Ok(scalar(&self.db, sql, params).optional()?)
+    }
+
+    /// The catalog retains the original access binding after withdrawal.
+    fn catalog_access(&self, id: Id) -> Result<Option<Id>> {
+        self.lookup("SELECT access FROM objects WHERE id=?", [id])
+    }
+
     pub(crate) fn size(&self, id: Id) -> Result<usize> {
-        Ok(usize::try_from(
-            scalar::<i64>(
-                &self.db,
-                "SELECT coalesce(length(data),0) FROM objects WHERE id=?",
-                [id],
-            )
-            .optional()?
-            .unwrap_or(0),
-        )?)
+        let length: Option<i64> = self.lookup(
+            "SELECT coalesce(length(data),0) FROM objects WHERE id=?",
+            [id],
+        )?;
+        Ok(length.unwrap_or(0).try_into()?)
     }
     pub(crate) fn raw(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
         if self.point_only(id)? {
@@ -550,27 +617,37 @@ impl Archive {
 
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
         let (bytes, access) = self.raw(id)?.context(NotVisible("unavailable"))?;
-        self.check_access(access, |policy| allows(policy, "read"))?;
+        self.check_access(access, "read")?;
         Ok(bytes)
     }
-    pub(crate) fn check_access(&self, acl: Id, allows: impl FnOnce(&[u8]) -> bool) -> Result<()> {
+    pub(crate) fn check_access(&self, acl: Id, purpose: &str) -> Result<()> {
         ensure!(
             !self.point_only(acl)?,
             NotVisible("policy requires a scoped read")
         );
-        self.check_scoped_access(acl, allows)
+        self.check_scoped_access(acl, purpose)
     }
 
     // Only the pinned inventory path can authorize a point-disclosed policy.
-    fn check_scoped_access(&self, acl: Id, allows: impl FnOnce(&[u8]) -> bool) -> Result<()> {
+    fn check_scoped_access(&self, acl: Id, purpose: &str) -> Result<()> {
+        ensure!(
+            allows(&self.policy_bytes(acl)?, purpose),
+            NotVisible("use withheld")
+        );
+        Ok(())
+    }
+
+    /// Check the binding for inventory exchange. Reading a member additionally
+    /// requires the requested purpose on this exact descriptor.
+    fn policy_bytes(&self, acl: Id) -> Result<Vec<u8>> {
         let (policy, parent) = self
             .raw_catalog_bytes(acl)?
             .context(NotVisible("unavailable access policy"))?;
         ensure!(
-            !acl.is_record() && parent == Id::blob(PUBLIC) && allows(&policy),
+            !acl.is_record() && parent == *PUBLIC_ID,
             NotVisible("use withheld")
         );
-        Ok(())
+        Ok(policy)
     }
     /// Decode both the record and its profile within the same access scope.
     pub fn read<'a>(
@@ -581,48 +658,56 @@ impl Archive {
     ) -> Result<Document> {
         let pin = pin.into();
         self.with_read_view(|| {
-            Self::read_document_for(id, purpose, |key, usage| self.member(pin, key, usage))
+            Self::read_document_for(id, purpose, &mut false, |key, usage| {
+                self.member(pin, key, usage)
+            })
         })
     }
 
     fn read_document_for(
         id: Id,
         purpose: &str,
+        profile_read: &mut bool,
         mut resolve: impl FnMut(Id, &str) -> Result<(Vec<u8>, Id)>,
     ) -> Result<Document> {
-        Self::read_with(id, |input| {
-            // decode_document only requests a supported profile after resolving the record.
+        Self::read_checked(id, profile_read, |input| {
             // Public syntax is readable when interpreting a record for a custom purpose.
-            if input != id
+            if input == *PROFILE_ID
                 && purpose != "read"
-                && let Ok((bytes, grant)) = resolve(input, "read")
-                && grant == Id::blob(PUBLIC)
+                && let Ok(pair @ (_, grant)) = resolve(input, "read")
+                && grant == *PUBLIC_ID
             {
-                return Ok(bytes);
+                return Ok(pair);
             }
-            Ok(resolve(input, purpose)?.0)
+            resolve(input, purpose)
         })
+        .map(|(doc, _)| doc)
     }
     pub(crate) fn read_with(
         id: Id,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
-        ensure!(id.is_record(), ArchiveError::ExpectedRecord);
-        let bytes = resolve(id)?;
-        Self::decode_document(&bytes, resolve)
+        Self::read_checked(id, &mut false, |key| Ok((resolve(key)?, ()))).map(|(doc, _)| doc)
     }
 
-    fn decode_document(
-        bytes: &[u8],
-        resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
-    ) -> Result<Document> {
-        let r = Record::decode(bytes)?;
+    /// Only a single transaction, horizon and purpose can share a profile check.
+    pub(crate) fn read_checked<T>(
+        id: Id,
+        profile_read: &mut bool,
+        mut resolve: impl FnMut(Id) -> Result<(Vec<u8>, T)>,
+    ) -> Result<(Document, T)> {
+        ensure!(id.is_record(), ArchiveError::ExpectedRecord);
+        let (bytes, binding) = resolve(id)?;
+        let r = Record::decode(&bytes)?;
         ensure!(r.profile == *PROFILE_ID, ArchiveError::UnsupportedProfile);
-        ensure!(
-            resolve_profile(r.profile)? == PROFILE,
-            "inconsistent profile bytes"
-        );
-        Document::decode(&r)
+        if !*profile_read {
+            ensure!(
+                resolve(r.profile)?.0 == PROFILE,
+                "inconsistent profile bytes"
+            );
+            *profile_read = true;
+        }
+        Ok((Document::decode(&r)?, binding))
     }
     /// Resolve the graph under one read transaction, including all access checks.
     pub fn explain(
@@ -635,15 +720,14 @@ impl Archive {
     ) -> Closure {
         InventoryReader::materialized(self, s).explain(roots, purpose, budget, depth)
     }
-    pub(crate) fn dependency_walk(
+    fn dependency_walk(
         &self,
         roots: &[Id],
         budget: usize,
         depth: usize,
-        value_only: impl FnMut(Id, &Record) -> bool,
         resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Closure {
-        self.with_read_view(|| Self::walk_dependencies(roots, budget, depth, value_only, resolve))
+        self.with_read_view(|| Self::walk_dependencies(roots, budget, depth, |_, _| false, resolve))
             .unwrap_or_else(|_| Closure {
                 visited: BTreeSet::new(),
                 frontier: roots
@@ -682,45 +766,30 @@ impl Archive {
         depth: usize,
         mut inputs: impl FnMut(Id) -> Result<Vec<Id>>,
     ) -> Result<Closure> {
-        let mut result = Closure::default();
-        // The first breadth-first encounter has minimum depth. Schedule it
-        // once even when many records share a source or a grant.
-        let mut scheduled = BTreeSet::new();
-        let mut first = |id: &Id| scheduled.insert(*id);
-        let mut queue: VecDeque<_> = roots
-            .iter()
-            .copied()
-            .filter(&mut first)
-            .map(|id| (id, 0))
-            .collect();
+        let mut frontier = BTreeMap::new();
         let mut examined = 0;
-        while let Some((id, d)) = queue.pop_front() {
+        let mut walk = BreadthFirst::new(roots.iter().copied());
+        while let Some((id, d)) = walk.pop() {
             if examined >= budget || d > depth {
-                result
-                    .frontier
-                    .insert(id, DependencyGap::reasons(examined >= budget, d > depth));
+                frontier.insert(id, DependencyGap::reasons(examined >= budget, d > depth));
                 continue;
             }
             examined += 1;
             match inputs(id) {
-                Ok(inputs) => {
-                    queue.extend(inputs.into_iter().filter(&mut first).map(|i| (i, d + 1)))
-                }
+                Ok(inputs) => walk.extend(inputs),
                 Err(e) if e.is::<InventoryBudgetExceeded>() || e.is::<ArchiveFailure>() => {
                     return Err(e);
                 }
                 Err(_) => {
-                    result
-                        .frontier
-                        .insert(id, vec![DependencyGap::UnavailableInput]);
+                    frontier.insert(id, vec![DependencyGap::UnavailableInput]);
                 }
             }
         }
-        for id in result.frontier.keys() {
-            scheduled.remove(id);
+        let mut visited = walk.seen;
+        for id in frontier.keys() {
+            visited.remove(id);
         }
-        result.visited = scheduled;
-        Ok(result)
+        Ok(Closure { visited, frontier })
     }
 }
 
@@ -789,7 +858,7 @@ fn insert_bytes(
         )?
         .query_row(params![id, access, b], |row| row.try_into())?;
     if !same {
-        return Err(anyhow::Error::new(ArchiveError::ObjectConflict).context(id));
+        return Err(Error::new(ArchiveError::ObjectConflict).context(id));
     }
     if scoped && !point_only && !withdrawn {
         // Promotion is a new ordinary deposit, even if a full snapshot was

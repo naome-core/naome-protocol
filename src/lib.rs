@@ -5,6 +5,23 @@
 pub const SPECIFICATION: &[u8] = include_bytes!("../spec/protocol.json");
 pub const SPECIFICATION_PATH: &str = "spec/protocol.json";
 
+// Shared record vocabulary. Import operations, policy and storage explicitly
+// at the call site so their dependencies stay visible.
+mod prelude {
+    pub(crate) use crate::{
+        profile::{
+            Document, Kind, Link,
+            unique_json::{self, exact_enum, json_object},
+        },
+        wire::{Id, IdSet},
+    };
+    pub(crate) use anyhow::{Context, Result, bail, ensure};
+    pub(crate) use serde::{Deserialize, Serialize};
+    pub(crate) use serde_json::json;
+    pub(crate) use std::collections::{BTreeMap, BTreeSet};
+    pub(crate) type Documents = BTreeMap<Id, Document>;
+}
+
 // Declare each typed failure, its diagnostic and its agent recovery action
 // together. Library builds without the CLI keep only the original error type.
 macro_rules! failures {

@@ -13,51 +13,51 @@
   "format": "naome-protocol/1",
   "modules": {
     "archive": {
-      "id": "1:1:d835bb09cb7540de8e88a201609ec84bf3673f46a8810421fc8b01220c591374",
+      "id": "1:1:c21e4cb1eda6a4f94e3baa93176b6724b75fc4e2da8e77e459aff429288807d7",
       "path": "modules/archive.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "0256a4567b4a5732affacb14621d5b87505f484b5b1ecbd8f33dde12d8b855ac"
+      "sha256": "b254ca3a138c8e35d233acbeea3366a777366f7f259b03dd278d327caef95abc"
     },
     "assessment": {
-      "id": "1:1:f5a60a0338bfd73502c747babab3d2fac947ead7c816a81fab575c2d4f241f3c",
+      "id": "1:1:fffbde3bb6c95d46315a9d57141c7e48a1a43e81e7354664d497d93cf95f19de",
       "path": "modules/assessment.json",
       "requires": [
         "corrections",
         "archive"
       ],
       "resources": [],
-      "sha256": "1237b427180185291ce66096a294d81d828e838b7da0d2d8540f00287935002b"
+      "sha256": "43023a11a031fba9ab3af6ab371f746eb8e36304a8776cce146325bf26ff864e"
     },
     "cli": {
-      "id": "1:1:43377055a0028eac9cfeed7aa72f4f3b3f6705c0d4fdb2785658529b2ea8c7f5",
+      "id": "1:1:3b84adfd444c68e059b7a7e9ac5ee736dd806bad64da2bc86fdcb388aede3023",
       "path": "modules/cli.json",
       "requires": [
         "conformance",
         "search"
       ],
       "resources": [],
-      "sha256": "a819da4135d846229712b33966bfbecb02a0e3e95352206f460f51fac448647b"
+      "sha256": "0a0510f92c632f327ed406560572b915c4c71837a528599f1ab08a947269c32c"
     },
     "conformance": {
-      "id": "1:1:9ce810ab53acc55e1d1a174d6efc6ad3f9dfe42cb2ed32843070fc59a7419ead",
+      "id": "1:1:212bb86c9c169842c5758f207aa26e5488582f4f52961d180a42dbb3618f710c",
       "path": "modules/conformance.json",
       "requires": [
         "assessment"
       ],
       "resources": [],
-      "sha256": "887b513479747821ddfd9c606538b7be24629fbe3ff1eb969df57a24b43c1d82"
+      "sha256": "6536d7e29306f2a33d78dad5f29e987d2c34f6484697b98ef6f6ab179d7a77d0"
     },
     "corrections": {
-      "id": "1:1:f976fb1f6700582b601da53dcd52c516701a0ec6e81c2fa353605617fe67e9ee",
+      "id": "1:1:a7fa6cc4b99a9d434a1938a90bf42b46b4961e2fc8607b28033c1402d1209e3c",
       "path": "modules/corrections.json",
       "requires": [
         "science"
       ],
       "resources": [],
-      "sha256": "c873a14e6aaae0be72ff17598b35b825d3ab0d00dd55c25f31855b7315cb9096"
+      "sha256": "bfc3a3520434a1d9f0a59a556c4b15020dc5c91f0f869f75cc49a9f46413123b"
     },
     "encoding": {
       "id": "1:1:7ac328c2f70a452373daccb9f74173b0555d7e356804f52fadf1eea8a878c925",
@@ -79,22 +79,22 @@
       "sha256": "60c032b81a9bccc45ade90db9f003f2faaa87ed4dec564e2d964ad8878581cdb"
     },
     "science": {
-      "id": "1:1:4c4bc06278f16960df8a06a32981076dffaa11d3957c137c94c34ac9bac89016",
+      "id": "1:1:9ee84206e7e897d9ccfe63fea6b69d540ade3a5e44a946abea32fe7ceb377c22",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "a930fe862230069ff4f3951afcf6929d84c55f9d2e7ecb91294f64f817d13909"
+      "sha256": "e94fe30a7af73699a5ecb1bb4cfbaf5dc6ceb097ac26d5e77b08b8daa7539757"
     },
     "search": {
-      "id": "1:1:1001edf921f123990b2fcb8d4d3e5986a1117cd5c9c8f9d5ce9de4b0e2f36b98",
+      "id": "1:1:8877b3c65904685326222e0cb9ba2e14916c8e05fb17a09dae85d8624a34665a",
       "path": "modules/search.json",
       "requires": [
         "archive"
       ],
       "resources": [],
-      "sha256": "d4a43aaad570b4e49f8e218c92c50a942bb6aa685d617303c27c45eff4edafe9"
+      "sha256": "6b954e90bd7901466217b6b1ec6bbdec930415a4f3e22e86ace80bb7ff168065"
     }
   },
   "resources": {

@@ -1,11 +1,11 @@
 //! Two explicit boundaries for typed data. A source interpreter sees bytes of
 //! the cited object only. A mapping imports one value under its original scope.
 use super::{
-    Bindings, Document, Documents, Engine, Fraction, Id, Kind, MAX_ITEMS, MAX_VALUE_BYTES,
-    Problem::*, Type, Value, check_record, check_type,
+    Bindings, Documents, Engine, Fraction, MAX_ITEMS, MAX_VALUE_BYTES, Problem::*, Type, Value,
+    check_record, check_type,
 };
+use crate::prelude::*;
 use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
-use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 /// A source has no path to a different archive view or an unmetered content read.
@@ -30,7 +30,7 @@ impl SourceReader for (&InventoryReader<'_>, &mut ReadBudget) {
     }
 }
 
-fn read_error(id: Id, error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn read_error(id: Id, error: anyhow::Error) -> anyhow::Error {
     if error.is::<InventoryBudgetExceeded>() {
         ByteBudget(id).into()
     } else {
@@ -38,7 +38,7 @@ fn read_error(id: Id, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SourceRead {
         pub byte_range: [usize; 2],
@@ -188,7 +188,7 @@ impl<'a> Engine<'a> {
     /// Limit what the method sees. The reader separately charges each
     /// complete blob it fetches, including intersecting file blocks.
     pub(super) fn check_source_bytes(&self, bytes: usize) -> Result<()> {
-        ensure!(bytes <= self.grants.limits.source_bytes, Limit);
+        ensure!(self.meter.source_bytes.permits(bytes), Limit);
         Ok(())
     }
 

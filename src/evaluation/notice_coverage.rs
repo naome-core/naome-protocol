@@ -1,13 +1,11 @@
 //! Content-bound classifications for the notice search in a partial archive.
 
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, PUBLIC, PublicKey, RESEARCH_POLICY, attest},
+    profile::{PUBLIC, PublicKey, RESEARCH_POLICY, attest},
     store::{Archive, InventoryReader, Snapshot},
-    wire::Id,
 };
-use anyhow::{Result, ensure};
 use ed25519_dalek::SigningKey;
-use std::collections::BTreeSet;
 
 pub(crate) const SCOPE: &str = "notice-coverage";
 pub(crate) const ROLE: &str = "notice-search-exclusion";
@@ -29,7 +27,7 @@ pub(super) fn trusted_keys(policy: &Document) -> Result<Option<BTreeSet<PublicKe
         .fields
         .get("keys")
         .and_then(|keys| keys.get(ROLE))
-        .map(crate::profile::unique_json::set)
+        .map(unique_json::set)
         .transpose()?;
     Ok(keys.filter(|keys| !keys.is_empty()))
 }

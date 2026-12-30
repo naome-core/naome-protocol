@@ -4,10 +4,10 @@ use super::{
     Problem::{Arithmetic, Invalid},
     check_record,
 };
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use serde::{Deserializer, de::Error};
 use serde_json::{Number, Value};
 use std::cmp::Ordering;
 
@@ -45,7 +45,7 @@ impl Fraction {
         if let Some(i) = n.as_i128() {
             return Ok(Self::integer(i));
         }
-        let (digits, power) = crate::profile::unique_json::decimal_parts(n)?;
+        let (digits, power) = unique_json::decimal_parts(n)?;
         if digits.is_empty() {
             return Ok(Self::ZERO);
         }
@@ -157,17 +157,17 @@ impl From<Fraction> for [i128; 2] {
 
 impl<'de> Deserialize<'de> for Fraction {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::decode(crate::profile::unique_json::value(d)?)
+        Self::decode(unique_json::value(d)?)
     }
 }
 
 impl Fraction {
     pub(super) fn buffered<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::decode(crate::profile::unique_json::buffered(d)?)
+        Self::decode(unique_json::buffered(d)?)
     }
 
     pub(super) fn optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
-        let value = crate::profile::unique_json::buffered(d)?;
+        let value = unique_json::buffered(d)?;
         (!value.is_null()).then(|| Self::decode(value)).transpose()
     }
 

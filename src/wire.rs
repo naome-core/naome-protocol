@@ -27,6 +27,9 @@ pub struct Id {
     digest: [u8; 32],
 }
 
+/// A set of full identifiers in canonical order, as used in pinned inventories and receipts.
+pub type IdSet = std::collections::BTreeSet<Id>;
+
 #[derive(thiserror::Error, Debug)]
 #[error("identity mismatch for {0}")]
 pub(crate) struct IdentityMismatch(pub(crate) Id);

@@ -1,21 +1,21 @@
 //! Match each submitted witness against the caller’s adjudicated evidence.
-use super::{EvidenceFailure, ExpectedArgument, ExpectedEvidence, assign};
-use crate::{
-    evaluation::{ArgumentEvidence, Check, Method, Receipt, Status, WarrantReview},
-    wire::Id,
+use super::{
+    EvidenceFailure::{self, *},
+    ExpectedArgument, ExpectedEvidence, assign,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use crate::evaluation::{ArgumentEvidence, Check, Method, Receipt, Status, WarrantReview};
+use crate::prelude::*;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     pub(super) struct ExpectedNotice {
         notice: Id,
         report: Option<Id>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        signatures: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        signatures: IdSet,
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     pub(super) struct ExpectedReview {
         review: Id,
         profile: Id,
@@ -23,8 +23,8 @@ crate::profile::unique_json::json_object! {
         criterion: String,
         status: Status,
         polarity: String,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        signatures: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        signatures: IdSet,
     }
 }
 
@@ -54,7 +54,7 @@ impl ExpectedNotice {
     }
 }
 
-fn witness_check(check: &Check) -> bool {
+pub(super) fn witness_check(check: &Check) -> bool {
     // Applicability can contradict an otherwise valid authority check. Reserve
     // the protocol's notice and review checks, leaving other tests to the caller.
     matches!(
@@ -94,7 +94,7 @@ impl ExpectedArgument {
         if reviews.len() != self.reviews.len() {
             return false;
         }
-        let mut profiles = BTreeMap::<Id, BTreeSet<Id>>::new();
+        let mut profiles = BTreeMap::<Id, IdSet>::new();
         let mut matched = vec![None; reviews.len()];
         for actual in reviews {
             let profile = actual.profile;
@@ -129,13 +129,13 @@ impl ExpectedArgument {
             .iter()
             .filter(|task| task.argument == Some(self.id) && task.code == "review-criterion")
         {
-            let (Some(&profile), Some(name)) = (task.inputs.first(), task.criterion.as_deref())
-            else {
+            let (Some(&profile), 1, Some(name)) = (
+                task.inputs.first(),
+                task.inputs.len(),
+                task.criterion.as_deref(),
+            ) else {
                 return false;
             };
-            if task.inputs.len() != 1 {
-                return false;
-            }
             if let Some(review) = self.reviews.iter().find(|r| {
                 r.profile == profile && r.condition == task.condition && r.criterion == name
             }) {
@@ -186,11 +186,21 @@ impl ExpectedArgument {
 }
 
 impl ExpectedEvidence {
-    pub(super) fn witness_failure<'a>(
+    // Signed assessments may use protocol test names. Only an adjudicated
+    // assessment can be local, and a visible notice always needs a witness.
+    pub(super) fn local_test(&self, method: Option<&str>, inputs: &[Id]) -> bool {
+        method.map(Method::identify) == Some(Method::SignedTests)
+            && inputs
+                .first()
+                .is_some_and(|id| !self.visible_notices.contains(id))
+    }
+
+    pub(super) fn validate_witnesses<'a>(
         &self,
         receipt: &Receipt,
         pairs: impl Iterator<Item = (&'a ExpectedArgument, &'a ArgumentEvidence)>,
-    ) -> Option<EvidenceFailure> {
+        remaining: &mut [Option<&Check>],
+    ) -> Result<(), EvidenceFailure> {
         let reported = receipt
             .notice_search
             .as_ref()
@@ -204,7 +214,7 @@ impl ExpectedEvidence {
                         .is_some_and(|s| s.contains(signature))
             })
         {
-            return Some(EvidenceFailure::NoticeClassificationMismatch);
+            return Err(NoticeClassificationMismatch);
         }
         let applied = self
             .arguments
@@ -215,40 +225,16 @@ impl ExpectedEvidence {
             || receipt.applicable_notices != applied
             || !applied.is_subset(&self.visible_notices)
         {
-            return Some(EvidenceFailure::NoticesMismatch);
+            return Err(NoticesMismatch);
         }
-        let mut remaining: Vec<_> = receipt
-            .checks
-            .iter()
-            .map(|check| witness_check(check).then_some(check))
-            .collect();
         for (expected, arg) in pairs {
             let checks = &mut remaining[arg.checks.clone()];
-            // A locally named signed assessment can share a protocol test name.
-            // Only its adjudicated check can be local. Actual notices still
-            // need their own witnesses, even under a signed-test method.
-            let local = |inputs: &[Id]| {
-                Method::identify(&expected.method) == Method::SignedTests
-                    && inputs
-                        .first()
-                        .is_some_and(|id| !self.visible_notices.contains(id))
-            };
-            for entry in checks.iter_mut() {
-                entry.take_if(|check| {
-                    local(&check.inputs)
-                        && self.checks.iter().any(|required| {
-                            required.argument == expected.id
-                                && required.status == check.status
-                                && required.concerns(check)
-                        })
-                });
-            }
             // An exclusion is evidence about this argument only. Another argument
             // can still apply the same notice to a different measurement.
             for exclusion in self.checks.iter().filter(|check| {
                 check.argument == expected.id
                     && check.status == Status::NotApplicable
-                    && !local(&check.inputs)
+                    && !self.local_test(arg.method.as_deref(), &check.inputs)
                     && matches!(
                         check.test.as_str(),
                         "notice applicability" | "withdrawal applicability"
@@ -259,7 +245,7 @@ impl ExpectedEvidence {
                         && !expected.applicable_notices.iter().any(|n| n.notice == *id)
                 }) || !take_check(checks, &exclusion.test, exclusion.status, &exclusion.inputs)
                 {
-                    return Some(EvidenceFailure::InvalidNoticeExclusion {
+                    return Err(InvalidNoticeExclusion {
                         argument: expected.id,
                     });
                 }
@@ -274,7 +260,7 @@ impl ExpectedEvidence {
                 });
             }
             if let Some(slot) = authorities.iter().position(Option::is_none) {
-                return Some(EvidenceFailure::InvalidNoticeAuthority {
+                return Err(InvalidNoticeAuthority {
                     notice: notices[slot].notice,
                 });
             }
@@ -285,14 +271,14 @@ impl ExpectedEvidence {
                 .any(|id| !receipt.dependencies.contains(id))
                 || !expected.review_checks(self, &arg.reviews, checks)
             {
-                return Some(EvidenceFailure::ReviewMismatch {
+                return Err(ReviewMismatch {
                     argument: arg.argument,
                 });
             }
         }
-        remaining
-            .iter()
-            .any(Option::is_some)
-            .then_some(EvidenceFailure::UnexpectedWitnessCheck)
+        if remaining.iter().any(Option::is_some) {
+            return Err(UnexpectedWitnessCheck);
+        }
+        Ok(())
     }
 }

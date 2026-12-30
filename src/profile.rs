@@ -36,6 +36,8 @@ pub fn integer_estimates() -> Link {
 }
 
 pub const PUBLIC: &[u8] = br#"{"purposes":["read"],"version":1}"#;
+pub(crate) static PUBLIC_ID: std::sync::LazyLock<Id> =
+    std::sync::LazyLock::new(|| Id::blob(PUBLIC));
 
 pub(crate) type RoleKeys = BTreeMap<String, BTreeSet<PublicKey>>;
 
@@ -119,15 +121,6 @@ json_object! {
         #[serde(default)]
         pub qualifier: String,
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DependencyRole {
-    Outcome,
-    Evidence,
-    Audit,
-    History,
-    ReceiptContext,
 }
 
 /// Audit links do not participate in source-correction propagation. They
@@ -259,58 +252,49 @@ impl Document {
         ensure!(canonical == *bytes, "noncanonical research record");
         Ok(d)
     }
-    pub(crate) fn dependency_role(&self, link: &Link) -> DependencyRole {
-        match link.role.as_str() {
-            role if outcome_role(role) => DependencyRole::Outcome,
-            "previous-version"
-                if self.kind == Kind::Profile
-                    && self.scope == crate::science::SCOPE
-                    && link.qualifier.is_empty() =>
-            {
-                DependencyRole::History
-            }
-            role if audit_role(role) => DependencyRole::Audit,
-            role if self.kind == Kind::Assessment
-                && self.fields.contains_key("original_transcript") =>
-            {
-                match role {
-                    "visible-notice" | "previous-receipt" | "reassessed-from" => {
-                        DependencyRole::History
-                    }
-                    "dependency" | "required-notice" => DependencyRole::ReceiptContext,
-                    _ => DependencyRole::Evidence,
-                }
-            }
-            _ => DependencyRole::Evidence,
-        }
+    /// Decide once per argument whether its witnesses are controlled outcomes.
+    /// Both ordinary and concealed inputs remain evidentiary premises.
+    pub(crate) fn outcome_test(&self) -> impl Fn(&Link) -> bool {
+        let checker = self.kind == Kind::Argument && self.has_role(crate::science::CHECKER_ROLE);
+        move |edge| outcome_role(&edge.role) || checker && edge.role == "witness"
+    }
+
+    pub(crate) fn has_transcript(&self) -> bool {
+        self.kind == Kind::Assessment && self.fields.contains_key("original_transcript")
+    }
+
+    pub(crate) fn receipt_context(&self, role: &str) -> bool {
+        matches!(role, "dependency" | "required-notice") && self.has_transcript()
+    }
+
+    fn receipt_history(&self, role: &str) -> bool {
+        matches!(
+            role,
+            "visible-notice" | "previous-receipt" | "reassessed-from"
+        ) && self.has_transcript()
+    }
+
+    pub(crate) fn historical(&self, edge: &Link) -> bool {
+        self.receipt_history(&edge.role)
+            || edge.role == "previous-version"
+                && self.kind == Kind::Profile
+                && self.scope == crate::science::SCOPE
+                && edge.qualifier.is_empty()
+    }
+
+    pub(crate) fn has_history(&self) -> bool {
+        self.inputs.iter().any(|edge| self.historical(edge))
     }
 
     /// Comparison history still constrains access. It cannot alone make a
     /// previous use current. Keep recorded dependencies and required notices.
     pub(crate) fn active_links(&self) -> impl Iterator<Item = &Link> {
-        self.inputs
-            .iter()
-            .filter(|edge| self.dependency_role(edge) != DependencyRole::History)
+        self.inputs.iter().filter(|edge| !self.historical(edge))
     }
 
-    pub(crate) fn is_premise(&self, edge: &Link) -> bool {
-        matches!(
-            self.dependency_role(edge),
-            DependencyRole::Evidence | DependencyRole::Outcome
-        )
-    }
-
-    /// Follow scientific outcome inputs and the complete payload of a captured observation.
-    pub(crate) fn outcome_inputs(&self) -> impl Iterator<Item = Id> + '_ {
-        self.inputs
-            .iter()
-            .filter(move |link| {
-                self.dependency_role(link) == DependencyRole::Outcome
-                    || (self.kind == Kind::Occurrence
-                        && self.scope == crate::payload::CAPTURED_EVIDENCE_SCOPE
-                        && link.role == "payload")
-            })
-            .map(|link| link.target)
+    /// Previous-version is always an audit role, even outside definition history.
+    pub(crate) fn is_premise(&self, role: &str) -> bool {
+        !audit_role(role) && !self.receipt_history(role) && !self.receipt_context(role)
     }
 
     pub(crate) fn links(&self, role: &str) -> impl Iterator<Item = &Link> {
@@ -348,6 +332,15 @@ impl Document {
 
     pub(crate) fn same_context(&self, other: &Self) -> bool {
         self.subject == other.subject && self.scope == other.scope
+    }
+
+    /// A declaration of release. Scope, custody, cutoff, signatures and
+    /// absence of prior exposure require the caller's independent evidence.
+    pub(crate) fn released(&self, plan: Id) -> Result<bool> {
+        Ok(self.kind == Kind::Occurrence
+            && self.one("plan")? == plan
+            && self.field::<u64>("sealed")? < self.field::<u64>("released")?
+            && self.field::<bool>("concealed")?)
     }
 
     pub(crate) fn is_research_policy(&self) -> bool {
@@ -416,11 +409,18 @@ impl Document {
         &'a self,
         key: &str,
     ) -> Result<T> {
+        self.optional_field(key).map(Option::unwrap_or_default)
+    }
+
+    /// Missing and present-but-invalid fields always have distinct outcomes.
+    pub(crate) fn optional_field<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        key: &str,
+    ) -> Result<Option<T>> {
         self.fields
             .get(key)
             .map(T::deserialize)
             .transpose()
-            .map(Option::unwrap_or_default)
             .with_context(|| format!("invalid {key}"))
     }
 
@@ -484,15 +484,12 @@ pub(crate) enum AccessUse<'a> {
     ReviewRead,
 }
 
-impl AccessUse<'_> {
-    pub(crate) fn permits(self, bytes: &[u8]) -> bool {
-        allows(
-            bytes,
-            match self {
-                Self::Purpose(name) => name,
-                Self::ReviewRead => "read",
-            },
-        )
+impl<'a> AccessUse<'a> {
+    pub(crate) fn purpose(self) -> &'a str {
+        match self {
+            Self::Purpose(name) => name,
+            Self::ReviewRead => "read",
+        }
     }
 }
 

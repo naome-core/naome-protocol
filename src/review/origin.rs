@@ -1,22 +1,16 @@
 //! Provenance of the arguments behind a verified receipt.
-use super::OriginExpectation;
+use super::{OriginExpectation, ReviewView};
+use crate::prelude::*;
 use crate::{
     evaluation::{
-        Method,
-        correction::{MeasurementUse, Notice},
+        Method, RebuiltReceipt,
+        correction::{Challenge, MeasurementUse, Notice, Survival, survives},
     },
-    profile::{Document, Kind},
-    store::{Archive, InventoryBudgetExceeded, InventoryReader, ReadBudget, Snapshot},
-    wire::Id,
+    store::{BacklinkIndex, InventoryBudgetExceeded, ReadBudget},
 };
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::borrow::Cow;
 
-fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
+fn origin_arguments(receipt: &Document, claim: Id) -> Result<IdSet> {
     let arguments: BTreeSet<_> = receipt.roles("argument").collect();
     if receipt.fields.contains_key("original_query") {
         let query: crate::evaluation::Query = receipt.field("original_query")?;
@@ -49,7 +43,7 @@ fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
 #[derive(Clone, Default)]
 pub(super) struct Verified {
     pub arguments: BTreeMap<Id, String>,
-    pub witnesses: BTreeSet<Id>,
+    pub witnesses: IdSet,
 }
 
 pub(super) fn declared_arguments(
@@ -84,13 +78,7 @@ pub(super) fn declared_arguments(
                 "delegated origin belongs to a different claim"
             );
             pending.extend(origin_arguments(&prior, claim)?);
-            slot.insert(
-                prior
-                    .fields
-                    .get("origin")
-                    .map(String::deserialize)
-                    .transpose()?,
-            );
+            slot.insert(prior.optional_field::<String>("origin")?);
         }
         ensure!(
             receipts[&original]
@@ -112,196 +100,164 @@ pub(super) fn declared_arguments(
     Ok(arguments)
 }
 
-/// All discovery paths supply candidates in record ID order. Only an
-/// unindexed horizon with notice keys needs a complete scan before selection.
-enum OriginLookup<'a> {
-    Indexed(crate::store::BacklinkIndex),
-    Direct(&'a Snapshot),
-    Scanned {
-        links: BTreeMap<Id, BTreeSet<Id>>,
-        documents: BTreeMap<Id, Document>,
-    },
-}
-
-impl OriginLookup<'_> {
-    fn candidates<'a>(
-        &'a self,
-        view: &'a InventoryReader<'_>,
-        targets: &BTreeSet<Id>,
-    ) -> Box<dyn Iterator<Item = Result<Id>> + 'a> {
-        match self {
-            Self::Indexed(index) => Box::new(index.ordered_candidates(view, targets)),
-            Self::Direct(head) => Box::new(head.records().map(Ok)),
-            Self::Scanned { links, .. } => {
-                let hits = targets
-                    .iter()
-                    .filter_map(|id| links.get(id))
-                    .flatten()
-                    .copied()
-                    .collect::<BTreeSet<_>>();
-                Box::new(hits.into_iter().map(Ok))
-            }
+/// Only scoped withdrawals require coordinates. These are fresh metered
+/// reads even when an observation was also seen during candidate discovery.
+fn challenge(
+    id: Id,
+    notice: Notice<'_>,
+    argument: Id,
+    read: impl Fn(Id) -> Result<Option<Document>>,
+) -> Result<Option<Challenge>> {
+    let fields = &notice.0.fields;
+    if notice.action() != Some("withdraw")
+        || !(fields.contains_key("mode") || fields.contains_key("interval"))
+    {
+        return Ok(notice.signature_challenge(id, MeasurementUse::default()));
+    }
+    let argument = read(argument)?.context("missing origin argument")?;
+    let mut inputs = BTreeMap::new();
+    // A missing binding cannot exclude a withdrawal. Budget errors still stop the search.
+    let failure = std::cell::Cell::new(None);
+    let observations = MeasurementUse::coordinate_inputs(Cow::Borrowed(&argument), |id| {
+        read(id)
+            .unwrap_or_else(|e| {
+                failure.set(Some(e));
+                None
+            })
+            .map(Cow::Owned)
+    });
+    if let Some(e) = failure.into_inner() {
+        return Err(e);
+    }
+    for &(id, _) in &observations {
+        if let Some(input) = read(id)? {
+            inputs.insert(id, input);
         }
     }
-
-    fn candidate(
-        &self,
-        id: Id,
-        read: &mut impl FnMut(Id) -> Result<Option<Document>>,
-    ) -> Result<Option<Cow<'_, Document>>> {
-        match self {
-            Self::Scanned { documents, .. } => Ok(documents.get(&id).map(Cow::Borrowed)),
-            _ => Ok(read(id)?.map(Cow::Owned)),
-        }
-    }
-
-    fn challenged(
-        &self,
-        witness: Id,
-        argument: Id,
-        scope: &str,
-        keys: &BTreeSet<crate::profile::PublicKey>,
-        view: &InventoryReader<'_>,
-        read: &mut impl FnMut(Id) -> Result<Option<Document>>,
-    ) -> Result<bool> {
-        let intact =
-            crate::evaluation::correction::survives::<anyhow::Error>(witness, |witness| {
-                let mut blockers = Vec::new();
-                for id in self.candidates(view, &[witness].into()) {
-                    let id = id?;
-                    let Some(doc) = self.candidate(id, read)? else {
-                        continue;
-                    };
-                    let notice = Notice(&doc);
-                    if doc.kind != Kind::Notice
-                        || !notice.in_scope(scope)
-                        || !doc.links_to("target", witness)
-                    {
-                        continue;
-                    }
-                    let challenge = if notice.action() == Some("withdraw")
-                        && (doc.fields.contains_key("mode") || doc.fields.contains_key("interval"))
-                    {
-                        // Coordinate reads are separately charged even in the scanned view.
-                        let argument = read(argument)?.context("missing origin argument")?;
-                        let mut inputs = BTreeMap::new();
-                        let observations = MeasurementUse::resolve_inputs(&argument, &mut *read)?;
-                        for &(id, _) in &observations {
-                            if let Some(input) = read(id)? {
-                                inputs.insert(id, input);
-                            }
-                        }
-                        let measurement =
-                            MeasurementUse::for_inputs(&argument, observations, |id| {
-                                inputs.get(&id)
-                            })
-                            .unwrap_or_default();
-                        notice.signature_challenge(id, measurement)
-                    } else {
-                        notice.signature_challenge(id, MeasurementUse::default())
-                    };
-                    let Some(effect) = challenge else {
-                        continue;
-                    };
-                    for signer in self.candidates(view, &[id].into()) {
-                        let signer = signer?;
-                        if self.candidate(signer, read)?.is_some_and(|sig| {
-                            sig.attested_by(id, scope, "notice", Some(keys)).is_ok()
-                        }) {
-                            blockers.push((signer, effect));
-                        }
-                    }
-                }
-                Ok(blockers)
-            })?;
-        Ok(!matches!(
-            intact,
-            crate::evaluation::correction::Survival::Intact
-        ))
-    }
+    let measurement = MeasurementUse::for_inputs(&argument, observations, |id| inputs.get(&id))
+        .unwrap_or_default();
+    Ok(notice.signature_challenge(id, measurement))
 }
 
 /// Find the first surviving admitted witness in record ID order for each origin.
 pub(super) fn attestations(
-    store: &Archive,
-    head: &Snapshot,
+    ReviewView {
+        reader: view,
+        snapshot: head,
+    }: &ReviewView<'_>,
     receipt: &Document,
     origin: &OriginExpectation,
-    budget: &mut ReadBudget,
-    mut steps: usize,
+    verified: &RebuiltReceipt,
 ) -> Result<Verified> {
-    let view = InventoryReader::materialized(store, head);
-    let mut read = |id| {
+    let budget = &mut ReadBudget::new(verified.bytes_left);
+    let mut steps = verified.query.budget;
+    let mut required = |id| {
         steps = steps
             .checked_sub(1)
             .context("origin record budget exhausted")?;
         view.read_bounded(id, budget)
     };
-    let policy = read(receipt.one("policy")?)?;
+    let policy = required(receipt.one("policy")?)?;
     let keys = super::policy_keys(&policy)?;
     let admitted = keys
         .get("data-origin")
         .context("no admitted data-origin keys")?;
     let notice_keys = keys.get("notice").filter(|keys| !keys.is_empty());
-    let arguments = declared_arguments(read, receipt, origin)?;
+    let arguments = declared_arguments(required, receipt, origin)?;
     let mut remaining = arguments.keys().copied().collect();
 
-    let mut read = |id| {
-        steps = steps
+    // Nested witness searches share the remaining allowance, not a cursor.
+    let remaining_budget = std::cell::RefCell::new((steps, budget));
+    let read = |id| {
+        let (steps, bytes) = &mut *remaining_budget.borrow_mut();
+        *steps = steps
             .checked_sub(1)
             .context("origin candidate budget exhausted")?;
-        match view.read_bounded(id, budget) {
+        match view.read_bounded(id, bytes) {
             Ok(doc) => Ok(Some(doc)),
             Err(error) if error.is::<InventoryBudgetExceeded>() => Err(error),
             Err(_) => Ok(None),
         }
     };
-    let lookup = match store
-        .backlink_index(head.id()?)?
-        .filter(|index| index.complete)
-    {
-        Some(index) => OriginLookup::Indexed(index),
-        None if notice_keys.is_none() => OriginLookup::Direct(head),
-        None => {
-            let mut documents = BTreeMap::new();
-            let mut links = BTreeMap::<Id, BTreeSet<Id>>::new();
-            for id in head.records() {
-                if let Some(doc) = read(id)?
-                    && matches!(doc.kind, Kind::Attestation | Kind::Notice)
+    // Only an unindexed horizon with notice keys needs a complete scan
+    // before selection. Coordinate reads always spend their own allowance.
+    let index = view.backlink_index()?.filter(|i| i.complete);
+    let scan = index.is_none() && notice_keys.is_some();
+    let mut documents = BTreeMap::new();
+    if scan {
+        for id in head.records() {
+            if let Some(doc) = read(id)?
+                && matches!(doc.kind, Kind::Attestation | Kind::Notice)
+            {
+                documents.insert(id, doc);
+            }
+        }
+    }
+    let links = BacklinkIndex::from_documents(&documents, |_, edge| {
+        matches!(edge.role.as_str(), "target" | "signed-original")
+    });
+    let candidates = |targets: &IdSet| {
+        let ids: Box<dyn Iterator<Item = Result<Id>>> = if let Some(index) = &index {
+            Box::new(index.ordered_candidates(view, targets))
+        } else if scan {
+            let hits = targets
+                .iter()
+                .filter_map(|id| links.get(id))
+                .flatten()
+                .copied()
+                .collect::<BTreeSet<_>>();
+            Box::new(hits.into_iter().map(Ok))
+        } else {
+            Box::new(head.records().map(Ok))
+        };
+        ids.filter_map(|item| {
+            item.and_then(|id| {
+                if scan {
+                    Ok(Some((id, Cow::Borrowed(&documents[&id]))))
+                } else {
+                    Ok(read(id)?.map(|doc| (id, Cow::Owned(doc))))
+                }
+            })
+            .transpose()
+        })
+    };
+    let scope = receipt.scope.as_str();
+    let intact = |witness, argument| -> Result<bool> {
+        let Some(keys) = notice_keys else {
+            return Ok(true);
+        };
+        let state = survives::<anyhow::Error>(witness, |target| {
+            let mut blockers = Vec::new();
+            for entry in candidates(&[target].into()) {
+                let (id, doc) = entry?;
+                let notice = Notice(&doc);
+                if doc.kind == Kind::Notice
+                    && notice.in_scope(scope)
+                    && doc.links_to("target", target)
+                    && let Some(effect) = challenge(id, notice, argument, read)?
                 {
-                    for edge in &doc.inputs {
-                        if matches!(edge.role.as_str(), "target" | "signed-original") {
-                            links.entry(edge.target).or_default().insert(id);
+                    for signature in candidates(&[id].into()) {
+                        let (signer, sig) = signature?;
+                        if sig.attested_by(id, scope, "notice", Some(keys)).is_ok() {
+                            blockers.push((signer, effect));
                         }
                     }
-                    documents.insert(id, doc);
                 }
             }
-            OriginLookup::Scanned { links, documents }
-        }
+            Ok(blockers)
+        })?;
+        Ok(matches!(state, Survival::Intact))
     };
     let mut witnesses = BTreeSet::new();
-    for id in lookup.candidates(&view, &remaining) {
-        let id = id?;
-        let Some(document) = lookup.candidate(id, &mut read)? else {
-            continue;
-        };
-        if document.kind != Kind::Attestation {
-            continue;
-        }
-        let Ok(target) = document.one("signed-original") else {
-            continue;
-        };
-        if remaining.contains(&target)
+    for entry in candidates(&remaining) {
+        let (id, document) = entry?;
+        if let Ok(target) = document.one("signed-original")
+            && remaining.contains(&target)
             && document
-                .attested_by(target, &receipt.scope, "data-origin", Some(admitted))
+                .attested_by(target, scope, "data-origin", Some(admitted))
                 .is_ok()
+            && intact(id, target)?
         {
-            if let Some(notice_keys) = notice_keys
-                && lookup.challenged(id, target, &receipt.scope, notice_keys, &view, &mut read)?
-            {
-                continue;
-            }
             witnesses.insert(id);
             remaining.remove(&target);
             if remaining.is_empty() {
@@ -312,5 +268,5 @@ pub(super) fn attestations(
             }
         }
     }
-    anyhow::bail!("missing bound, admitted data-origin attestation")
+    bail!("missing bound, admitted data-origin attestation")
 }

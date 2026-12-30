@@ -1421,7 +1421,7 @@ fn scoped_withdrawal_rechecks_result_and_feature_uses_independently() -> Result<
     );
 
     request.cases[0].receipt = radial_receipt;
-    request.cases[0].features.push(case.calibration);
+    request.cases[0].inputs.push(case.calibration);
     assert_rejected(
         &archive.review_evidence(&request)?.rows[0],
         RejectionCode::ReassessmentRequired,
@@ -1529,7 +1529,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
         decisions,
         expected,
         "cutoff {}, result head {}, policy {}",
-        request.feature_cutoff.unwrap(),
+        request.commitment.as_ref().unwrap().cutoff,
         request.horizon,
         request.policy
     );
@@ -1686,7 +1686,7 @@ fn check_feature_withdrawal_rows(
         .collect();
     eprintln!(
         "cutoff {}, result head {}, policy {}, historical {historical}, current {decisions:?}",
-        request.feature_cutoff.unwrap(),
+        request.commitment.as_ref().unwrap().cutoff,
         request.horizon,
         request.policy
     );

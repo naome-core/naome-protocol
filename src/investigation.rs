@@ -1,22 +1,18 @@
 //! Record proposed plans without choosing or carrying them out.
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, link, qualified_link},
+    profile::{link, qualified_link},
     store::{Archive, ReadBudget},
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::BTreeSet;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// Run a generator on one question and any explicitly bound observations.
     /// No list of candidate experiments is needed.
     #[derive(Debug)]
     pub struct ProposalRequest {
         pub question: Id,
         pub generator: Id,
-        #[serde(default, deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(default, deserialize_with = "unique_json::named")]
         pub inputs: std::collections::BTreeMap<String, Id>,
         pub limit: usize,
         pub budget: usize,
@@ -47,7 +43,7 @@ impl Archive {
         );
         self.with_writer(|| {
             let inventory = self.inventory_reader(head)?;
-            let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
+            let mut bytes = ReadBudget::standard();
             let grants = inventory
                 .read_bounded(policy, &mut bytes)
                 .context(Problem::Unavailable(policy))?;

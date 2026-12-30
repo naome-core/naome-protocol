@@ -7,20 +7,16 @@ use super::{
     },
     inventory::Page,
 };
-use crate::profile::{PUBLIC, allows};
+use crate::profile::PUBLIC_ID;
 use crate::store::scalar;
 use crate::wire::Id;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use std::collections::btree_map::Entry;
 
 impl Archive {
     pub(super) fn point_only(&self, id: Id) -> Result<bool> {
-        Ok(scalar(
-            &self.db,
-            "SELECT EXISTS(SELECT 1 FROM objects WHERE point_only AND id=?)",
-            [id],
-        )?)
+        self.exists("SELECT 1 FROM objects WHERE point_only AND id=?", [id])
     }
 
     pub(super) fn member(
@@ -42,35 +38,28 @@ impl Archive {
                 .descriptor(head, Descriptor::Header)?
                 .context("missing point descriptor")?;
             Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))?;
-            self.check_scoped_access(access, |p| allows(p, purpose))?;
+            self.check_scoped_access(access, purpose)?;
             return Ok((bytes, access));
         }
         self.inventory(pin)?.resolve_for(id, purpose)
     }
 
     pub(super) fn point_access(&self, head: Id, member: Id) -> Result<Option<Id>> {
-        Ok(scalar(
-            &self.db,
+        self.lookup(
             "SELECT access FROM archive_point_access WHERE head=? AND member=?",
             params![head, member],
         )
-        .optional()?)
     }
 
     pub(super) fn omitted(&self, head: Id, member: Id) -> Result<bool> {
-        Ok(scalar(
-            &self.db,
-            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=? AND member=?)",
+        self.exists(
+            "SELECT 1 FROM archive_omissions WHERE head=? AND member=?",
             params![head, member],
-        )?)
+        )
     }
 
     pub(super) fn has_omissions(&self, head: Id) -> Result<bool> {
-        Ok(scalar(
-            &self.db,
-            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?)",
-            [head],
-        )?)
+        self.exists("SELECT 1 FROM archive_omissions WHERE head=?", [head])
     }
 
     pub(super) fn mark_supplied(&self, head: Id, member: Id) -> Result<()> {
@@ -97,7 +86,7 @@ impl InventoryReader<'_> {
             db,
             "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?1 AND member IN (?2,?3,?4))
              OR EXISTS(SELECT 1 FROM objects WHERE point_only AND id IN (?2,?3))",
-            params![head, id, access, Id::blob(PUBLIC)],
+            params![head, id, access, *PUBLIC_ID],
         )?;
         if scoped {
             ensure!(
@@ -121,15 +110,15 @@ impl InventoryReader<'_> {
     fn scope_proof(&self, head: Id, enclosing: bool) -> Result<Option<Head>> {
         // An explicitly absent member is both restricted and opaque. Check
         // its committed binding even in a locally constructed inventory.
-        let direct = scalar::<bool>(
-            &self.archive.db,
-            "SELECT rebuilt AND NOT (json_extract(CAST(data AS TEXT),'$.restricted')
+        let direct = self
+            .archive
+            .lookup::<bool>(
+                "SELECT rebuilt AND NOT (json_extract(CAST(data AS TEXT),'$.restricted')
                                    AND json_extract(CAST(data AS TEXT),'$.opaque')>0)
              FROM custody_heads WHERE id=? AND rebuilt IN (0,1)",
-            [head],
-        )
-        .optional()?
-        .context(NotVisible("missing custody commitment"))?;
+                [head],
+            )?
+            .context(NotVisible("missing custody commitment"))?;
         if direct && !enclosing {
             return Ok(None);
         }
@@ -162,7 +151,7 @@ impl Tree<'_> {
         for grant in super::grant_chain(access) {
             ensure!(
                 super::inventory::prove(h.inventory, grant, &mut load)? == grant
-                    && path(h.tree, &object(grant), &mut load)? == Id::blob(PUBLIC),
+                    && path(h.tree, &object(grant), &mut load)? == *PUBLIC_ID,
                 NotVisible("policy differs from the custody commitment")
             );
         }

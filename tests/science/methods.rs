@@ -36,7 +36,7 @@ impl Study {
         )
     }
 
-    fn interpreter(&mut self, kind: Id, identity: Id, step: Id, stop: Id) -> Result<Id> {
+    pub(super) fn interpreter(&mut self, kind: Id, identity: Id, step: Id, stop: Id) -> Result<Id> {
         self.define(
             json!({"type":"machine","parameters":["x"]}),
             vec![
@@ -50,7 +50,7 @@ impl Study {
         )
     }
 
-    fn counter(&mut self, qty: Id, unit: Id, threshold: i64) -> Result<(Id, Id, Id)> {
+    pub(super) fn counter(&mut self, qty: Id, unit: Id, threshold: i64) -> Result<(Id, Id, Id)> {
         let stop = self.above(qty, unit, threshold)?;
         let step = self.program(
             &[("x", qty)],
@@ -284,6 +284,92 @@ fn empty_and_pending_folds_check_the_step_without_executing_it() -> Result<()> {
             assert_eq!(checked.operations, operations);
         }
         rejects(compute(execute, operations - 1), Problem::Budget)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn aligned_folds_keep_fixed_operands_in_order_even_with_a_pending_parameter() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let seq = s.sequence(qty)?;
+    let unknown = s.undecided(qty)?;
+    let step = s.program(
+        &[
+            ("state", qty),
+            ("left", qty),
+            ("right", qty),
+            ("offset", qty),
+        ],
+        json!({"type":"method","steps":[
+            {"op":"input","name":"state"},{"op":"input","name":"left"},
+            {"op":"input","name":"right"},{"op":"input","name":"offset"},
+            {"op":"subtract","left":0,"right":1},{"op":"add","left":4,"right":2},
+            {"op":"subtract","left":5,"right":3}
+        ]}),
+        vec![link("result-type", qty)],
+    )?;
+    let initial = s.number(unit, 9)?;
+    let offset = s.number(unit, 7)?;
+    for pending in [false, true] {
+        let mut steps = vec![
+            json!({"op":"input","name":"a"}),
+            json!({"op":"input","name":"b"}),
+            json!({"op":"input","name":"start"}),
+            json!({"op":"input","name":"extra"}),
+        ];
+        let mut links = vec![link("result-type", qty)];
+        if pending {
+            steps.push(json!({"op":"call","args":[3]}));
+            links.push(named("function", "4", unknown));
+        }
+        links.push(named("function", steps.len().to_string(), step));
+        steps.push(
+            json!({"op":"fold","sequence":0,"aligned":[1],"initial":2,"args":[steps.len()-1]}),
+        );
+        let method = s.program(
+            &[("a", seq), ("b", seq), ("start", qty), ("extra", qty)],
+            json!({"type":"method","steps":steps}),
+            links,
+        )?;
+        let approved = s.policy(None)?;
+        let inspect = s.policy(Some(step))?;
+        for (left, right) in [
+            (vec![2, 3], vec![4, 8]),
+            (vec![], vec![]),
+            (vec![2], vec![4, 8]),
+        ] {
+            let a = s.typed_reading(seq, s.source, json!({"value":left}))?;
+            let b = s.typed_reading(seq, s.source, json!({"value":right}))?;
+            let id = s.derive(
+                method,
+                &[("a", a), ("b", b), ("start", initial), ("extra", offset)],
+            )?;
+            let head = s.db.snapshot_id("paired series", Default::default())?;
+            let compute = |policy, budget| s.db.compute(head, policy, id, None, budget);
+            if left.len() != right.len() {
+                rejects(compute(approved, 1000), Problem::Incompatible)?;
+                continue;
+            }
+            let result = compute(approved, 1000)?;
+            let expected = left
+                .iter()
+                .zip(&right)
+                .fold(9, |state, (x, y)| state - x + y - 7);
+            assert_eq!(
+                json!(result.value),
+                if pending {
+                    json!({"type":"unknown"})
+                } else {
+                    json!({"type":"number","quantity":qty,"value":[expected,1]})
+                }
+            );
+            rejects(compute(approved, result.operations - 1), Problem::Budget)?;
+            if pending || left.is_empty() {
+                assert_eq!(compute(inspect, result.operations)?.value, result.value);
+            } else {
+                rejects(compute(inspect, 1000), Problem::Unadmitted(step))?;
+            }
+        }
     }
     Ok(())
 }

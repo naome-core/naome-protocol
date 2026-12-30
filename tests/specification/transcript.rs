@@ -36,7 +36,8 @@ impl Contract<'_> {
             return;
         }
         let unknown = call.method == "unknown" && args.len() == 3;
-        if !unknown && !(call.method == "check" && args.len() == 4) {
+        let passed = call.method == "pass" && args.len() == 3;
+        if !unknown && !passed && !(call.method == "check" && args.len() == 4) {
             return;
         }
         let name = match &args[0] {
@@ -50,7 +51,9 @@ impl Contract<'_> {
             }
             other => literal(other),
         };
-        let status = if unknown {
+        let status = if passed {
+            Some("pass")
+        } else if unknown {
             Some("unknown")
         } else if let Expr::Path(p) = &args[1] {
             match p.path.segments.last().unwrap().ident.to_string().as_str() {
@@ -150,6 +153,7 @@ pub fn catalogue(receipt: &Value) -> Value {
         }
     }
     for file in [
+        "science",
         "evaluation",
         "evaluation/argument_evidence",
         "evaluation/measurement",
@@ -160,7 +164,6 @@ pub fn catalogue(receipt: &Value) -> Value {
         "evaluation/reviewed_warrant",
         "evaluation/science",
         "evaluation/outcomes",
-        "science",
         "science/evidence",
         "science/program",
     ] {

@@ -10,16 +10,11 @@ pub use query::*;
 
 use super::{
     Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReader, ReadBudget,
-    custody::tree::Tree,
+    custody::tree::Tree, references::visible,
 };
-use crate::{
-    profile::{Document, Kind},
-    wire::Id,
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use planner::{Batch, Planner};
-use serde::Serialize;
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 failures! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
@@ -233,18 +228,6 @@ impl Archive {
         })
     }
 
-    // A fully admitted descendant can reconstruct a predecessor's custody
-    // tree without disclosing the missing records at that earlier pin.
-    // Never use those raw owners, even as a source of candidate positions.
-    fn search_coverage(&self, head: Id) -> Result<(Option<BacklinkIndex>, bool)> {
-        if self.has_omissions(head)? {
-            return Ok((None, true));
-        }
-        let links = self.backlink_index(head)?;
-        let limited = links.as_ref().is_none_or(|b| b.missing);
-        Ok((links.filter(|b| b.complete), limited))
-    }
-
     /// Find structural candidates in one immutable inventory under current
     /// read permissions. Follow every cursor and retain gaps across pages.
     pub fn search(
@@ -261,39 +244,41 @@ impl Archive {
         self.with_read_view(|| {
             let view = self.inventory_reader(head)?;
             let bytes = ReadBudget::new(query.byte_limit);
-            let (backlinks, mut limited) = self.search_coverage(head)?;
+            let (backlinks, mut limited) = view.search_coverage()?;
             let prior = if let Some(since) = query.since {
                 // Treat a restricted baseline as a visibility comparison. Never
                 // report whether a particular missing match was withheld there.
                 limited |= self.has_omissions(since)?
                     || self
                         .custody_head_if_present(since)?
-                        .is_none_or(|h| h.restricted || h.opaque != 0 || h.missing != 0);
+                        .is_none_or(|h| h.limited());
                 Some((self.inventory_reader(since)?, bytes.shared_allowance()))
             } else {
                 None
             };
-            let visibility = || -> Result<Id> {
+            let position = |record| -> Result<_> {
                 let here = index::visibility(&self.db, head)?;
                 let prior = query
                     .since
                     .map(|id| index::visibility(&self.db, id))
                     .transpose()?;
-                Ok(Id::blob(&serde_json::to_vec(&(identity, here, prior))?))
+                let view = Id::blob(&serde_json::to_vec(&(identity, here, prior))?);
+                Ok(SearchCursor {
+                    head,
+                    query: identity,
+                    view,
+                    record,
+                })
             };
-            let cursor = if let Some(position) = after {
+            let cursor = after.map(|p| p.record);
+            if let Some(p) = after {
                 ensure!(
-                    position.head == head
-                        && position.query == identity
-                        && position.view == visibility()?
-                        && position.record.is_record()
-                        && view.readable(position.record).is_ok(),
+                    p == position(p.record)?
+                        && p.record.is_record()
+                        && view.readable(p.record).is_ok(),
                     SearchError::InvalidSearchCursor
                 );
-                Some(position.record)
-            } else {
-                None
-            };
+            }
             let mut tree = Tree::search(&self.db);
             let (root, mut index) = if !query.scan {
                 match index::Root::load(&mut tree, head, backlinks.is_none()) {
@@ -353,31 +338,37 @@ impl Archive {
                     return Err(error);
                 };
                 search.page.stop = Some(stop);
-                if let Some(record) = search.last {
-                    search.page.after = Some(SearchCursor {
-                        head,
-                        query: identity,
-                        view: visibility()?,
-                        record,
-                    });
-                }
+                search.page.after = search.last.map(position).transpose()?;
             }
             Ok(search.page)
         })
     }
 }
 
-impl SearchPage {
-    // The evaluator reports unreadable content as a coverage gap, but a
-    // budget stop must retry the same candidate, including its inputs.
-    fn available<T>(&mut self, result: Result<T>) -> Result<Option<T>> {
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(error) if error.is::<InventoryBudgetExceeded>() => Err(SearchStop::Bytes.into()),
-            Err(_) => {
-                self.limited = true;
-                Ok(None)
-            }
+impl InventoryReader<'_> {
+    fn search_coverage(&self) -> Result<(Option<BacklinkIndex>, bool)> {
+        let links = self.backlink_index()?;
+        let limited = links.as_ref().is_none_or(|b| b.missing);
+        Ok((links.filter(|b| b.complete), limited))
+    }
+}
+
+// A withheld or unsupported input leaves a gap. A damaged original or
+// storage failure aborts both search and publication without identifying it.
+fn available<T>(
+    result: Result<T>,
+    limited: &mut bool,
+    exhausted: impl Into<anyhow::Error>,
+) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.is::<InventoryBudgetExceeded>() => Err(exhausted.into()),
+        Err(e) if e.is::<crate::wire::IdentityMismatch>() || e.is::<rusqlite::Error>() => {
+            Err(super::ArchiveError::ArchiveReadFailed.into())
+        }
+        Err(_) => {
+            *limited = true;
+            Ok(None)
         }
     }
 }
@@ -399,21 +390,20 @@ impl Search<'_, '_> {
     }
 
     fn visible(&mut self, id: Id) -> Result<bool> {
-        match self.plan.view.readable_bounded(id, &mut self.permissions) {
-            Ok(()) => Ok(true),
-            Err(error) if error.is::<InventoryBudgetExceeded>() => {
-                Err(SearchError::SearchLimit.into())
-            }
-            Err(error) if error.is::<super::NotVisible>() => {
-                self.rejected = self
-                    .rejected
-                    .checked_sub(1)
-                    .context(SearchError::SearchLimit)?;
-                self.page.limited = true;
-                Ok(false)
-            }
-            Err(_) => Err(super::ArchiveError::ArchiveReadFailed.into()),
+        // Only documents already verified at this pin can enter this page's cache.
+        if self.cache.contains_key(&id) {
+            return Ok(true);
         }
+        let read = self.plan.view.readable_bounded(id, &mut self.permissions);
+        let allowed = visible(read, SearchError::SearchLimit)?;
+        if !allowed {
+            self.rejected = self
+                .rejected
+                .checked_sub(1)
+                .context(SearchError::SearchLimit)?;
+            self.page.limited = true;
+        }
+        Ok(allowed)
     }
 
     fn step(&mut self) -> Result<()> {
@@ -427,7 +417,8 @@ impl Search<'_, '_> {
             return Ok(Some(doc.clone()));
         }
         let read = self.plan.view.read_bounded(id, &mut self.bytes);
-        let Some(doc) = self.page.available(read)?.map(Rc::new) else {
+        let Some(doc) = available(read, &mut self.page.limited, SearchStop::Bytes)?.map(Rc::new)
+        else {
             return Ok(None);
         };
         if self.cache.len() == 64 {
@@ -456,18 +447,12 @@ impl Search<'_, '_> {
             return Ok(());
         };
         self.page.examined += 1;
-        let mut skip = false;
-        if let Some((prior, bytes)) = &mut self.prior {
+        let skip = if let Some((prior, bytes)) = &mut self.prior {
             self.steps = self.steps.checked_sub(1).context(SearchStop::Steps)?;
-            match prior.read_bounded(id, bytes) {
-                Ok(_) => skip = true,
-                Err(error) if error.is::<InventoryBudgetExceeded>() => {
-                    return Err(SearchStop::Bytes.into());
-                }
-                Err(error) if error.is::<super::NotVisible>() => {}
-                Err(_) => return Err(super::ArchiveError::ArchiveReadFailed.into()),
-            }
-        }
+            visible(prior.read_bounded(id, bytes), SearchStop::Bytes)?
+        } else {
+            false
+        };
         if !skip && let Some(proof) = self.query.filter.evaluate(0, id, &doc, Some(self))? {
             let label = |s: &str| (s.len() <= LABEL_BYTES).then(|| s.to_owned());
             self.page.hits.push(SearchHit {
@@ -522,7 +507,7 @@ impl Search<'_, '_> {
                 (target, Some(peer.as_ref()))
             } else {
                 let read = self.plan.view.resolve_bounded(target, &mut self.bytes);
-                if self.page.available(read)?.is_none() {
+                if available(read, &mut self.page.limited, SearchStop::Bytes)?.is_none() {
                     continue;
                 }
                 (target, None)
@@ -612,7 +597,7 @@ mod tests {
                 reader.search(head, &query, None)?.index,
                 SearchIndex::Missing
             );
-            anyhow::bail!("interrupted before commit")
+            bail!("interrupted before commit")
         });
         assert!(aborted.is_err());
         assert_eq!(

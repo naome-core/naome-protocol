@@ -1,12 +1,10 @@
 use super::{EvidenceView, Method};
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, Link, PublicKey},
+    profile::PublicKey,
     science::{SelectorRule, SelectorScope as Scope},
     store::{Closure, InventoryReader, ReadBudget},
-    wire::Id,
 };
-use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
 
 const ACTION: &str = "correct-input";
 
@@ -31,7 +29,7 @@ impl<'a> DependencyCorrection<'a> {
     }
 
     pub(crate) fn parse(notice: &'a Document, horizon: &InventoryReader<'_>) -> Result<Self> {
-        anyhow::ensure!(Self::is_correction(notice), "expected an input correction");
+        ensure!(Self::is_correction(notice), "expected an input correction");
         let source = notice.one("source-version")?;
         let source_readable = horizon.readable(source).is_ok();
         let evidence_readable = notice
@@ -64,7 +62,7 @@ impl<'a> DependencyCorrection<'a> {
         horizon: &InventoryReader<'_>,
         policy: &Document,
         budget: usize,
-    ) -> Option<BTreeSet<Id>> {
+    ) -> Option<IdSet> {
         let method = self.scope.as_ref()?.profile;
         if !policy.links_to(crate::science::SELECTOR_ROLE, method) {
             return None;
@@ -75,17 +73,13 @@ impl<'a> DependencyCorrection<'a> {
 
     /// Full lineage is required to read a selector. A superseded definition
     /// only affects today's comparison if another active edge also reaches it.
-    fn selector_premises(
-        &self,
-        view: EvidenceView<'_, '_>,
-        inputs: BTreeSet<Id>,
-    ) -> Option<BTreeSet<Id>> {
+    fn selector_premises(&self, view: EvidenceView<'_, '_>, inputs: IdSet) -> Option<IdSet> {
         let docs = &view.inventory.documents;
-        if !inputs.iter().filter_map(|id| docs.get(id)).any(|doc| {
-            doc.inputs
-                .iter()
-                .any(|e| doc.dependency_role(e) == crate::profile::DependencyRole::History)
-        }) {
+        if !inputs
+            .iter()
+            .filter_map(|id| docs.get(id))
+            .any(Document::has_history)
+        {
             return Some(inputs);
         }
         let active = crate::store::Archive::walk_inputs(
@@ -99,11 +93,13 @@ impl<'a> DependencyCorrection<'a> {
                 let doc = docs
                     .get(&id)
                     .ok_or_else(|| anyhow::anyhow!("missing selector input"))?;
-                let grant = view.horizon.read_access(id, true)?;
-                Ok([*crate::profile::PROFILE_ID, grant]
-                    .into_iter()
-                    .chain(doc.active_links().map(|edge| edge.target))
-                    .collect())
+                Ok([
+                    *crate::profile::PROFILE_ID,
+                    view.horizon.read_access(id, true)?,
+                ]
+                .into_iter()
+                .chain(doc.active_links().map(|edge| edge.target))
+                .collect())
             },
         )
         .ok()?;
@@ -117,9 +113,9 @@ impl<'a> DependencyCorrection<'a> {
         view: EvidenceView<'a, '_>,
         policy: &Document,
         budget: usize,
-        inputs: BTreeSet<Id>,
+        inputs: IdSet,
         bytes: &ReadBudget,
-        corrected: impl FnOnce(&BTreeSet<Id>) -> bool,
+        corrected: impl FnOnce(&IdSet) -> bool,
     ) {
         let notice = self.notice;
         let Some(scope) = &self.scope else {
@@ -158,7 +154,7 @@ impl<'a> DependencyCorrection<'a> {
         &self,
         id: Id,
         doc: &Document,
-        docs: &BTreeMap<Id, Document>,
+        docs: &Documents,
         readable: impl Fn(Id) -> bool,
         mut follow: impl FnMut(&Link) -> bool,
         mut descend: impl FnMut(Id),
@@ -181,7 +177,7 @@ impl<'a> DependencyCorrection<'a> {
         };
         let mut direct = None;
         for edge in &doc.inputs {
-            if !doc.is_premise(edge) || !follow(edge) {
+            if !doc.is_premise(&edge.role) || !follow(edge) {
                 continue;
             }
             // An audit can read more than the observation's declared locator.
@@ -212,8 +208,8 @@ impl<'a> DependencyCorrection<'a> {
     /// either checked directly or proved by the caller's complete, public custody traversal.
     pub(super) fn trace_documents(
         &self,
-        docs: &BTreeMap<Id, Document>,
-        frontier: &mut BTreeSet<Id>,
+        docs: &Documents,
+        frontier: &mut IdSet,
         available: impl Fn(Id) -> bool,
     ) -> BTreeMap<Id, CorrectionImpact> {
         let mut impacts = BTreeMap::new();
@@ -337,8 +333,7 @@ impl<'a> DependencyCorrection<'a> {
     }
 }
 
-pub(crate) type CorrectionKeys =
-    BTreeMap<String, BTreeMap<Id, crate::profile::unique_json::UniqueSet<PublicKey>>>;
+pub(crate) type CorrectionKeys = BTreeMap<String, BTreeMap<Id, unique_json::UniqueSet<PublicKey>>>;
 
 pub(crate) fn correction_keys(policy: &Document) -> Result<CorrectionKeys> {
     policy.field_or_default("input_correction_keys")
@@ -354,7 +349,8 @@ impl<'a> EvidenceView<'a, '_> {
         let trusted = keys
             .get(&notice.scope)?
             .get(&notice.one("source-version").ok()?)?;
-        self.signature(id, &notice.scope, "input-correction", &trusted.0)
+        self.signatures(id, &notice.scope, "input-correction", &trusted.0)
+            .next()
     }
 
     /// Keep a signed amendment of a definition or its sources from justifying
@@ -362,7 +358,7 @@ impl<'a> EvidenceView<'a, '_> {
     pub(super) fn signed_corrections<'b>(
         &'b self,
         keys: &'b CorrectionKeys,
-        inputs: Option<&'b BTreeSet<Id>>,
+        inputs: Option<&'b IdSet>,
     ) -> impl Iterator<Item = (Id, Id, &'a Document)> + 'b {
         self.inventory.notices.iter().filter_map(move |&id| {
             let notice = &self.inventory.documents[&id];
@@ -520,12 +516,9 @@ impl AdmittedCorrection<'_> {
         };
         if impact == CorrectionImpact::Affected {
             trace.receipt.applicable_notices.insert(self.id);
-            trace.receipt.check(
-                "input correction applicability",
-                super::Status::Pass,
-                overlap,
-                &inputs,
-            );
+            trace
+                .receipt
+                .pass("input correction applicability", overlap, &inputs);
         } else {
             trace.coverage.unresolved_notice.insert(self.id);
             trace.receipt.frontier.extend(premises.frontier.keys());
@@ -544,7 +537,7 @@ impl AdmittedCorrection<'_> {
         reviews: &super::ReviewDependencies,
         premises: &Closure,
         trace: &mut super::Trace,
-        pending: &mut BTreeSet<Id>,
+        pending: &mut IdSet,
     ) -> Result<bool> {
         let mut roots = vec![reviews.argument];
         for (&condition, records) in &reviews.cases {

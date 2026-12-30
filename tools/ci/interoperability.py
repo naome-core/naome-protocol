@@ -1,5 +1,6 @@
 """Exercise two implementations over public interfaces in disposable archives."""
 
+from fractions import Fraction
 import hashlib
 import json
 import sqlite3
@@ -87,6 +88,181 @@ def interpretation_selection(p, invoke, work):
             set(errors) == {"primary", "secondary", "named"} and
             all(e.startswith("NotImplementedError:") for e in errors.values()),
             "the independent ordinary-claim reader must decline unsupported policy selections")
+
+
+def checked_recipient(study, work, invoke, name, claim, default_argument):
+    """Import an independently written study and replay each new recipient decision."""
+    study.commit()
+    head = study.archive.head
+    path = work / f"{name}.nao"
+    write(path, study.archive)
+    db = f"{name}-recipient.nao"
+    invoke(work, db, "merge", "--source", path, head)
+
+    def evaluate(policy, arg=default_argument):
+        query = dict(target=claim, policy=policy, arguments=[arg], budget=1000)
+        report = invoke(work, db, "assess", head, "-", data=compact(query))
+        replayed = invoke(work, db, "replay", report["id"], "--require-match")
+        require(replayed["replayed"] == report["receipt"], f"{name} replay")
+        return report["receipt"]
+
+    return evaluate
+
+
+def registered_checker(p, invoke, work):
+    """Author a new checker in the independent writer. Check the recipient's exact answer."""
+    example = p.spec["examples"]["ring_width_change"]
+    study = Study(p, "dendrochronology")
+    study.scope, study.subject = example["scope"], example["subject"]
+    define = study.scientific_definitions(study.add(b"Adjacent widths in mm"), study.add(b"Field lab"))
+    axis = define("length", dict(type="base_dimension"))
+    width = define("ring width", dict(type="quantity"), link("dimension", axis))
+    unit = define("millimetre", example["unit"], link("quantity", width))
+
+    def method(name):
+        body = example[name]
+        return define(name, body, link("result-type", width),
+                      *(link("parameter", width, key) for key in body["parameters"]))
+
+    profile = example["checker"]
+    checker = define("width change", profile, link("method", method("method")))
+    claim = study.document("claim", dict(predicate=profile["predicate"]), [link("checker", checker)])
+
+    def reading(name):
+        value = example[name]
+        source = study.add(compact({name: value}))
+        return study.document("occurrence", dict(value=value),
+                              [link("unit", unit), link("source-input", source)])
+
+    inputs = [link("claim", claim), link("checker", checker),
+              link("input", reading("earlier"), "earlier"), link("witness", reading("later"), "later")]
+
+    def argument(result):
+        return study.document("argument", dict(method=profile["method"], result=result), inputs)
+
+    observed = argument(example["reported"])
+    incorrect = argument([1, 4])
+    result = study.document("derivation", dict(facts=example["facts"]),
+                            [link("method", method("interpretation")), link("argument", observed, "change")])
+    grants = study.admissions() + [link("admit-checker", checker)]
+    accepted = study.research_policy({}, grants + [link("judgment", result)])
+    ordinary = study.research_policy({}, grants)
+    withheld = study.research_policy({}, study.admissions() + [link("judgment", result)])
+    evaluate = checked_recipient(study, work, invoke, "ring-width", claim, observed)
+
+    expected = Fraction(*example["later"]) - Fraction(*example["earlier"])
+    value = dict(type="number", quantity=width, value=[expected.numerator, expected.denominator])
+    answer = evaluate(accepted)
+    require(answer["result"] is None and answer["judgment"]["status"] == "issued" and
+            answer["judgment"]["calculation"]["value"] == value, "wrong ring width change")
+    direct = evaluate(ordinary)
+    require(direct["result"] == "unresolved" and direct["branches"] == answer["branches"],
+            "a computed contribution must not vote")
+    denied = evaluate(withheld)
+    require(denied["judgment"] == dict(status="open", derivation=result) and
+            any(t["key"]["code"] == "unadmitted_checker" for t in denied["open_tasks"]),
+            "definition admission alone cannot authorize a checker")
+    wrong = evaluate(ordinary, incorrect)
+    require(wrong["result"] == "unresolved" and not wrong["branches"] and
+            any(t["key"]["code"] == "conclusion_mismatch" and t["key"].get("argument") == incorrect
+                for t in wrong["open_tasks"]),
+            "incorrect reported change")
+
+
+def spectral_window(p, invoke, work):
+    """Use a new structured type in a checker and retain two readings of its result."""
+    study = Study(p, "optical measurements")
+    study.scope, study.subject = "spectrometry", "filter 3"
+    define = study.scientific_definitions(study.add(b"Band edge readings"), study.add(b"Instrument team"))
+    axis = define("length", dict(type="base_dimension"))
+    width = define("wavelength", dict(type="quantity"), link("dimension", axis))
+    unit = define("half nanometre", dict(type="unit", symbol="half-nm", factor=[1, 2]), link("quantity", width))
+    plan = study.document("plan", dict(instrument="S3"))
+    relation = define("acquisition", {
+        "type": "relation", "role": "scan", "from": "derivation", "to": "plan",
+        "meaning": "Instrument settings for this pass",
+    })
+    ordered = define("ordered edges", dict(type="rule", parameters=["high", "low"], steps=[
+        dict(op="input", name="high"), dict(op="input", name="low"), dict(op="greater", left=0, right=1)]),
+        link("parameter", width, "low"), link("parameter", width, "high"))
+    window = define("spectral window", dict(type="structure"), link("field-type", width, "low"),
+                    link("field-type", width, "high"), link("validator", ordered), link("relation-type", relation, "scan"))
+    method = define("clearance", dict(type="method", parameters=["window", "margin"], steps=[
+        dict(op="input", name="window"), dict(op="field", record=0, name="high"), dict(op="field", record=0, name="low"),
+        dict(op="subtract", left=1, right=2), dict(op="input", name="margin"), dict(op="subtract", left=3, right=4)]),
+                    link("parameter", window, "window"), link("parameter", width, "margin"), link("result-type", width))
+    name, predicate = "bandwidth clearance", "usable width"
+    checker = define("margin test", dict(type="checker", method=name, predicate=predicate, witnesses=dict(margin=None)),
+                     link("method", method))
+    claim = study.document("claim", dict(predicate=predicate), [link("checker", checker)])
+
+    originals = {}
+
+    def reading(tag, number):
+        source = study.add(compact({tag: number}))
+        item = study.document("occurrence", dict(value=[number, 1]), [link("unit", unit), link("source-input", source)])
+        originals[item] = source
+        return item
+
+    low, high, margin = 12, 21, 4
+    lower, upper, allowance = reading("lower", low), reading("upper", high), reading("allowance", margin)
+    value = Fraction(high - low - margin, 2)
+
+    def measure(left, right, context, change=value):
+        edges = [link("type", window), link("field", left, "low"), link("field", right, "high")]
+        if context:
+            edges.extend([link("relation-type", relation, "scan"), link("scan", context)])
+        span = study.document("derivation", {}, edges)
+        fields = dict(method=name, result=[change.numerator, change.denominator])
+        return study.document("argument", fields, [
+            link("claim", claim), link("checker", checker),
+            link("input", span, "window"), link("witness", allowance, "margin"),
+        ])
+
+    acceptable = measure(lower, upper, plan)
+    # Even a correct arithmetic answer cannot satisfy a failed invariant or replace a missing relation.
+    inadmissible = [
+        (measure(lower, lower, plan, Fraction(-margin, 2)), "unmet_prerequisite"),
+        (measure(upper, lower, plan, Fraction(low - high - margin, 2)), "unmet_prerequisite"),
+        (measure(lower, upper, None), "invalid_science_record"),
+        (measure(lower, upper, allowance), "unmet_prerequisite"),
+    ]
+
+    def interpretation(label, extra):
+        program = define(label, dict(type="method", parameters=["width"], steps=[dict(op="input", name="width"), *extra]),
+                         link("result-type", width), link("parameter", width, "width"))
+        return study.document("derivation", dict(facts=dict(width=["value", "clearance"])),
+                              [link("method", program), link("argument", acceptable, "clearance")])
+
+    primary = interpretation("excess", [])
+    opposite = interpretation("deficit", [dict(op="subtract", left=0, right=0), dict(op="subtract", left=1, right=0)])
+    admitted = [link("admit-checker", checker)]
+    selection = [link("judgment", primary), link("synthesis", opposite, "deficit")]
+    positive = study.research_policy({}, study.admissions() + admitted + selection)
+    basic = study.research_policy({}, study.admissions() + admitted)
+    excluded = [study.research_policy({}, study.admissions(i) + admitted + selection) for i in [ordered, relation, window]]
+    evaluate = checked_recipient(study, work, invoke, "spectral-window", claim, acceptable)
+    answer = evaluate(positive)
+    excess = dict(type="number", quantity=width, value=[value.numerator, value.denominator])
+    deficit = dict(excess, value=[-value.numerator, value.denominator])
+    calculation = answer["branches"][0]["calculation"]
+    require(answer["result"] is None and answer["argument_evidence"][0]["result"] is None and
+            calculation["value"] == answer["judgment"]["calculation"]["value"] == excess and
+            answer["interpretations"]["deficit"]["calculation"]["value"] == deficit and
+            any(t["key"]["code"] == "compare-interpretations" and set(t["key"]["inputs"]) == {primary, opposite}
+                for t in answer["open_tasks"]), "lost a competing interpretation of the window")
+    require(dict(calculation["sources"]) == originals and plan in answer["dependencies"] and
+            {ordered, relation, window, checker, method} <= set(calculation["definitions"]),
+            "missing structured input evidence")
+    for arg, reason in inadmissible:
+        bad = evaluate(basic, arg)
+        require(bad["result"] == "unresolved" and not bad["branches"] and
+                any(t["key"]["code"] == reason and t["key"].get("argument") == arg for t in bad["open_tasks"]), "invalid spectral window accepted")
+    for policy in excluded:
+        denied = evaluate(policy)
+        require(denied["judgment"]["status"] == denied["interpretations"]["deficit"]["status"] == "open" and
+                not denied["branches"] and any(t["key"]["code"] == "unadmitted_definition"
+                                               for t in denied["open_tasks"]), "missing object admission")
 
 
 def historical_absence(p, invoke, work):
@@ -262,6 +438,8 @@ def verify(nao, work):
     stream_history(p, invoke, work)
     historical_absence(p, invoke, work)
     interpretation_selection(p, invoke, work)
+    registered_checker(p, invoke, work)
+    spectral_window(p, invoke, work)
     index = json.loads((work / "index.json").read_bytes())
     for case in index["invalid"]:
         path = work / case["path"]

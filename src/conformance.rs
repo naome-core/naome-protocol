@@ -1,24 +1,23 @@
 mod witnesses;
 use witnesses::{ExpectedNotice, ExpectedReview};
 
+use crate::prelude::*;
 use crate::{
     evaluation::{
         Check, OpenTaskKey, Query, ReadInventory, Receipt, ReceiptBranch, SourceUse, Standing,
         Status, WarrantBasis, assess_with_inventory, validate_query,
     },
     store::Archive,
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde::{Serializer, ser::SerializeMap};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::VecDeque,
     fs::File,
     io::{Read, Write},
     path::Path,
 };
 
-crate::profile::unique_json::json_object! {
+json_object! {
     pub struct Case {
         pub family: String,
         pub archive: String,
@@ -51,9 +50,7 @@ impl Case {
 /// A conformance document keyed by case name. Duplicate names make an input ambiguous.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
-pub struct CaseMap<T>(
-    #[serde(deserialize_with = "crate::profile::unique_json::named")] BTreeMap<String, T>,
-);
+pub struct CaseMap<T>(#[serde(deserialize_with = "unique_json::named")] BTreeMap<String, T>);
 
 impl<T> Default for CaseMap<T> {
     fn default() -> Self {
@@ -98,7 +95,7 @@ impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
 }
 
 pub type Cases = CaseMap<Case>;
-crate::profile::unique_json::json_object! {
+json_object! {
     /// An independently specified observation in the checks for one submitted argument.
     struct RequiredCheck {
         argument: Id,
@@ -106,7 +103,7 @@ crate::profile::unique_json::json_object! {
         status: Status,
         inputs: Vec<Id>,
         /// Scientific values this check contributes to its argument's branch range.
-        #[serde(serialize_with = "crate::profile::unique_json::sorted_fields")]
+        #[serde(serialize_with = "unique_json::sorted_fields")]
         branches: Vec<ReceiptBranch>,
     }
 }
@@ -117,11 +114,13 @@ impl RequiredCheck {
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     struct ExpectedArgument {
         id: Id,
-        method: String,
-        basis: WarrantBasis,
+        #[serde(deserialize_with = "Option::deserialize")]
+        method: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        basis: Option<WarrantBasis>,
         result: Option<Standing>,
         #[serde(default)]
         conditional_result: Option<Standing>,
@@ -135,27 +134,27 @@ crate::profile::unique_json::json_object! {
         report_cases_checked: bool,
         source_required: bool,
         /// Adjudicated citations. When citations are optional, a report may name any subset.
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         sources: BTreeSet<SourceUse>,
         /// Required scientific tests that passed without a citation.
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         uncited_required_tests: BTreeSet<String>,
         applicable_notices: Vec<ExpectedNotice>,
         reviews: Vec<ExpectedReview>,
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// The adjudicated expectations for one case in a suite key.
     pub struct ExpectedEvidence {
         verdict: String,
         head: Id,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        visible_notices: BTreeSet<Id>,
-        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-        notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
+        #[serde(deserialize_with = "unique_json::set")]
+        visible_notices: IdSet,
+        #[serde(deserialize_with = "unique_json::sets")]
+        notice_classifications: BTreeMap<Id, IdSet>,
         checks: Vec<RequiredCheck>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         tasks: BTreeSet<OpenTaskKey>,
         arguments: Vec<ExpectedArgument>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,7 +162,7 @@ crate::profile::unique_json::json_object! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         judgment: Option<crate::science::Judgment>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         interpretations: BTreeMap<String, crate::science::Judgment>,
     }
 }
@@ -259,6 +258,8 @@ fn assign<T: Copy>(
     false
 }
 
+use EvidenceFailure::*;
+
 impl ExpectedEvidence {
     fn evidence_failure(
         &self,
@@ -293,105 +294,111 @@ impl ExpectedEvidence {
                 || !receipt.frontier.is_empty()
                 || !receipt.notice_scan_complete()
             {
-                Some(EvidenceFailure::IncompleteHorizon)
+                Some(IncompleteHorizon)
             } else if !examined.eq(case.query.arguments.iter()) {
-                Some(EvidenceFailure::ExaminedArgumentsMismatch)
+                Some(ExaminedArgumentsMismatch)
             } else if entry.head != case.head
                 || entry.head != self.head
                 || entry.query != case.query
-                || ![case.query.target, case.query.policy]
-                    .iter()
-                    .all(|id| receipt.dependencies.contains(id))
+                || !receipt.dependencies.contains(&case.query.target)
+                || !receipt.dependencies.contains(&case.query.policy)
             {
-                Some(EvidenceFailure::QueryMismatch)
+                Some(QueryMismatch)
             } else if receipt.validate_argument_ranges().is_err() {
-                Some(EvidenceFailure::InvalidArgumentRanges)
+                Some(InvalidArgumentRanges)
             } else if receipt.validate_interpretations().is_err() {
-                Some(EvidenceFailure::InvalidInterpretation)
+                Some(InvalidInterpretation)
             } else if receipt.judgment != self.judgment {
-                Some(EvidenceFailure::JudgmentMismatch)
+                Some(JudgmentMismatch)
             } else if receipt.synthesis != self.synthesis
                 || receipt.interpretations != self.interpretations
             {
-                Some(EvidenceFailure::InterpretationMismatch)
+                Some(InterpretationMismatch)
             } else {
-                self.check_failure(receipt)
-                    .or_else(|| self.branch_failure(receipt))
-                    .or_else(|| self.obligation_failure(receipt))
-                    .or_else(|| self.argument_failure(receipt, &order))
+                self.contributions(receipt, &order).err()
             },
         )
     }
 
-    fn check_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
+    fn checked_witnesses<'a>(
+        &self,
+        receipt: &'a Receipt,
+    ) -> Result<Vec<Option<&'a Check>>, EvidenceFailure> {
         let inputs = receipt.checks.iter().flat_map(|c| &c.inputs);
         let arguments = receipt.argument_evidence.iter().map(|arg| &arg.argument);
         if inputs
             .chain(arguments)
             .any(|id| !receipt.dependencies.contains(id))
         {
-            return Some(EvidenceFailure::MissingDependency);
+            return Err(MissingDependency);
         }
 
         // Each obligation needs a distinct observation. An observation can meet
         // several input subsets, so its first possible assignment is provisional.
         let mut assigned = vec![None; self.checks.len()];
+        let evidence = &receipt.argument_evidence;
+        let mut witnesses = Vec::with_capacity(receipt.checks.len());
         for (index, check) in receipt.checks.iter().enumerate() {
-            if !self.checks.iter().any(|required| required.concerns(check)) {
-                continue;
-            }
+            let mut witness = witnesses::witness_check(check).then_some(check);
             // validate_argument_ranges established disjoint, ordered check ranges.
-            let evidence = &receipt.argument_evidence;
-            let position = evidence.partition_point(|arg| arg.checks.end <= index);
-            if !evidence.get(position).is_some_and(|arg| {
-                arg.checks.start <= index
-                    && assign(check, &mut assigned, |slot, candidate| {
-                        let required = &self.checks[slot];
-                        required.argument == arg.argument
-                            && required.status == candidate.status
-                            && required.concerns(candidate)
-                    })
-            }) {
-                return Some(EvidenceFailure::UnexpectedCheck {
+            if self.checks.iter().any(|required| required.concerns(check)) {
+                let position = evidence.partition_point(|arg| arg.checks.end <= index);
+                let unexpected = || UnexpectedCheck {
                     index,
                     test: check.test.clone(),
-                });
+                };
+                let arg = evidence
+                    .get(position)
+                    .filter(|a| a.checks.start <= index)
+                    .ok_or_else(unexpected)?;
+                if !assign(check, &mut assigned, |slot, candidate| {
+                    let required = &self.checks[slot];
+                    required.argument == arg.argument
+                        && required.status == candidate.status
+                        && required.concerns(candidate)
+                }) {
+                    return Err(unexpected());
+                }
+                if self.local_test(arg.method.as_deref(), &check.inputs) {
+                    witness = None;
+                }
             }
+            witnesses.push(witness);
         }
-        assigned.iter().position(Option::is_none).map(|index| {
+        if let Some(index) = assigned.iter().position(Option::is_none) {
             let check = &self.checks[index];
-            EvidenceFailure::MissingCheck {
+            return Err(MissingCheck {
                 argument: check.argument,
                 test: check.test.clone(),
                 status: check.status,
-            }
-        })
+            });
+        }
+        Ok(witnesses)
     }
 
-    fn obligation_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
+    fn contributions(&self, receipt: &Receipt, order: &[usize]) -> Result<(), EvidenceFailure> {
+        let mut witnesses = self.checked_witnesses(receipt)?;
+        self.validate_branches(receipt)?;
         let tasks = &receipt.open_tasks;
         if tasks.values().any(|message| message.trim().is_empty()) {
-            return Some(EvidenceFailure::EmptyTaskMessage);
+            return Err(EmptyTaskMessage);
         }
-        if tasks.keys().eq(self.tasks.iter()) {
-            return None;
+        if !tasks.keys().eq(self.tasks.iter()) {
+            let absent = |key: &&OpenTaskKey| !tasks.contains_key(*key);
+            let extra = |key: &&OpenTaskKey| !self.tasks.contains(*key);
+            return Err(OpenTasksMismatch {
+                missing: self.tasks.iter().filter(absent).cloned().collect(),
+                unexpected: tasks.keys().filter(extra).cloned().collect(),
+            });
         }
-        let absent = |key: &&OpenTaskKey| !tasks.contains_key(*key);
-        let extra = |key: &&OpenTaskKey| !self.tasks.contains(*key);
-        Some(EvidenceFailure::OpenTasksMismatch {
-            missing: self.tasks.iter().filter(absent).cloned().collect(),
-            unexpected: tasks.keys().filter(extra).cloned().collect(),
-        })
-    }
-
-    fn argument_failure(&self, receipt: &Receipt, order: &[usize]) -> Option<EvidenceFailure> {
         let pairs = self
             .arguments
             .iter()
             .zip(order.iter().map(|&i| &receipt.argument_evidence[i]));
         for (expected, arg) in pairs.clone() {
-            if arg.method.as_deref() != Some(&expected.method)
-                || arg.basis != Some(expected.basis)
+            let argument = expected.id;
+            if arg.method != expected.method
+                || arg.basis != expected.basis
                 || arg.result != expected.result
                 || arg.conditional_result != expected.conditional_result
                 || arg.unconditional_delegated_conflict != expected.unconditional_delegated_conflict
@@ -399,10 +406,8 @@ impl ExpectedEvidence {
                 || arg.qualitative_only != expected.qualitative_only
                 || arg.report_cases_checked != expected.report_cases_checked
             {
-                return Some(EvidenceFailure::ArgumentMismatch {
-                    argument: expected.id,
-                });
-            };
+                return Err(ArgumentMismatch { argument });
+            }
             let sources_match = if expected.source_required {
                 arg.sources == expected.sources
             } else {
@@ -416,21 +421,19 @@ impl ExpectedEvidence {
                 })
                 || arg.uncited_required_tests != expected.uncited_required_tests
             {
-                return Some(EvidenceFailure::SourceMismatch {
-                    argument: expected.id,
-                });
+                return Err(SourceMismatch { argument });
             }
         }
         if receipt
             .result
             .is_some_and(|result| receipt.claim_standing(None).ok() != Some(result))
         {
-            return Some(EvidenceFailure::ClaimStandingMismatch);
+            return Err(ClaimStandingMismatch);
         }
-        self.witness_failure(receipt, pairs)
+        self.validate_witnesses(receipt, pairs, &mut witnesses)
     }
 
-    fn branch_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
+    fn validate_branches(&self, receipt: &Receipt) -> Result<(), EvidenceFailure> {
         let mut expected = BTreeMap::<Id, Vec<&ReceiptBranch>>::new();
         for check in &self.checks {
             expected
@@ -439,32 +442,31 @@ impl ExpectedEvidence {
                 .extend(&check.branches);
         }
         if expected.values().map(Vec::len).sum::<usize>() != receipt.branches.len() {
-            return Some(EvidenceFailure::BranchCountMismatch { argument: None });
+            return Err(BranchCountMismatch { argument: None });
         }
         for entry in &receipt.argument_evidence {
-            let mut remaining = expected.remove(&entry.argument).unwrap_or_default();
+            let argument = entry.argument;
+            let mut remaining = expected.remove(&argument).unwrap_or_default();
             let branches = &receipt.branches[entry.branches.clone()];
             if remaining.len() != branches.len() {
-                return Some(EvidenceFailure::BranchCountMismatch {
-                    argument: Some(entry.argument),
+                return Err(BranchCountMismatch {
+                    argument: Some(argument),
                 });
             }
             for branch in branches {
                 let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
-                    return Some(EvidenceFailure::BranchMismatch {
-                        argument: entry.argument,
-                    });
+                    return Err(BranchMismatch { argument });
                 };
                 remaining.swap_remove(matched);
             }
         }
-        None
+        Ok(())
     }
 }
 /// Per-case expectations deserialized from the suite's adjudicated evidence key.
 pub type SuiteKey = CaseMap<ExpectedEvidence>;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     pub struct CaseReceipt {
         pub head: Id,
         pub query: Query,

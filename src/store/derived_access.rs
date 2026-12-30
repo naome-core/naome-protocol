@@ -1,7 +1,7 @@
 //! Rights of scientific values derived from a pinned evidence graph.
 use super::{Archive, Closure, InventoryReader, ObjectAvailability, ReadBudget, Snapshot};
 use crate::{
-    profile::{Access, AccessUse, Document, Kind, PROFILE_ID, PUBLIC},
+    profile::{Access, AccessUse, Document, Kind, PROFILE_ID, PUBLIC, PUBLIC_ID},
     wire::{Id, Record},
 };
 use anyhow::{Result, ensure};
@@ -75,11 +75,11 @@ impl InventoryReader<'_> {
         requested: Id,
         budget: &mut ReadBudget,
     ) -> Result<Vec<u8>> {
-        let policy = if requested == Id::blob(PUBLIC) {
+        let policy = if requested == *PUBLIC_ID {
             PUBLIC.to_vec()
         } else {
             ensure!(
-                !requested.is_record() && self.read_access(requested, false)? == Id::blob(PUBLIC),
+                !requested.is_record() && self.read_access(requested, false)? == *PUBLIC_ID,
                 "expected an admitted public access descriptor"
             );
             self.read_payload(requested, budget)?
@@ -123,7 +123,7 @@ impl Archive {
         let crate::store::BlobDeposit {
             id: acl,
             availability: state,
-        } = self.blob(bytes, Id::blob(PUBLIC))?;
+        } = self.blob(bytes, *PUBLIC_ID)?;
         ensure!(
             state == ObjectAvailability::Available,
             "derived access descriptor unavailable"

@@ -1,25 +1,25 @@
-use super::{Assessment, NoticeSearch, Query, coverage_session::CoverageCache, notice_coverage};
-use crate::{
-    profile::{Document, Kind, PublicKey, RoleKeys},
-    store::{Archive, InventoryReader, RecordCursor, Snapshot},
-    wire::Id,
+use super::{
+    Assessment, MeasurementUse, NoticeSearch, Query, coverage_session::CoverageCache,
+    notice_coverage,
 };
-use anyhow::{Result, ensure};
-
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
+use crate::{
+    profile::{PublicKey, RoleKeys},
+    store::{Archive, InventoryReader, RecordCursor, Snapshot},
+};
 
 /// Readable records and their indexes for one snapshot in the current archive transaction.
 #[derive(Default)]
 pub(crate) struct ReadInventory {
-    pub(crate) documents: BTreeMap<Id, Document>,
-    pub(crate) notices: BTreeSet<Id>,
+    pub(crate) documents: Documents,
+    pub(crate) notices: IdSet,
     inspected: BTreeMap<Id, Inspection>,
     remaining_cache_bytes: Option<usize>,
-    attestations: BTreeMap<Id, BTreeSet<Id>>,
+    attestations: BTreeMap<Id, IdSet>,
     // Keep edge positions so checks preserve the notice's declared target order.
     notice_targets: BTreeMap<Id, Vec<(Id, usize)>>,
-    pub(super) review_alternatives: BTreeMap<Id, BTreeSet<Id>>,
-    identity_checks: BTreeSet<Id>,
+    pub(super) review_alternatives: BTreeMap<Id, IdSet>,
+    identity_checks: IdSet,
     skipped_identity_checks: bool,
     complete_scan: Option<(usize, usize)>,
 }
@@ -47,21 +47,21 @@ impl ReadInventory {
     ) -> Result<Self> {
         let mut inventory = Self::for_replay();
         let horizon = InventoryReader::materialized(store, snapshot);
-        for id in snapshot.records() {
+        horizon.scan_documents(None, usize::MAX, "read", |id, read| {
             let bytes = retain_for_replay.then(|| store.size(id)).transpose()?;
-            let read = horizon.read(id);
             if let Ok(doc) = &read {
                 observe(id, doc);
             }
             inventory.record_read(&horizon, id, read, bytes);
-        }
+            Ok(())
+        })?;
         Ok(inventory)
     }
 
     pub(super) fn bounded(
         horizon: &InventoryReader<'_>,
         budget: usize,
-    ) -> Result<(Self, BTreeSet<Id>, Option<UnscannedRecords>)> {
+    ) -> Result<(Self, IdSet, Option<UnscannedRecords>)> {
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
         let unscanned = horizon.scan_documents(None, budget, "read", |id, read| {
@@ -82,15 +82,17 @@ impl ReadInventory {
         id: Id,
         scope: &'a str,
         role: &'a str,
-        trusted: &'a BTreeSet<PublicKey>,
+        trusted: impl Into<Option<&'a BTreeSet<PublicKey>>>,
     ) -> impl Iterator<Item = Id> + 'a {
-        self.attestations(id)
-            .filter_map(move |(signature, record)| {
-                record
-                    .attested_by(id, scope, role, Some(trusted))
-                    .ok()
-                    .map(|_| signature)
-            })
+        trusted.into().into_iter().flat_map(move |trusted| {
+            self.attestations(id)
+                .filter_map(move |(signature, record)| {
+                    record
+                        .attested_by(id, scope, role, Some(trusted))
+                        .ok()
+                        .map(|_| signature)
+                })
+        })
     }
 
     /// A review or proof of disjointness can only dismiss an issuer when
@@ -99,7 +101,7 @@ impl ReadInventory {
         &self,
         id: Id,
         keys: &RoleKeys,
-        measurement: super::MeasurementUse<'_>,
+        measurement: MeasurementUse<'_>,
     ) -> bool {
         !matches!(
             self.notice_signature(id, keys.get("notice"), measurement),
@@ -110,14 +112,14 @@ impl ReadInventory {
     /// A selector or identity proof has no measurement of its own.
     pub(super) fn challenged(
         &self,
-        inputs: &BTreeSet<Id>,
+        inputs: &IdSet,
         keys: &RoleKeys,
         relevant: impl Fn(&Document, &[Id]) -> bool,
     ) -> bool {
         keys.contains_key("notice")
-            && self.matching_notices(inputs).any(|(id, targets)| {
-                relevant(&self.documents[&id], &targets)
-                    && self.may_have_authority(id, keys, super::MeasurementUse::default())
+            && self.matching_notices(inputs).any(|(id, notice, targets)| {
+                relevant(notice, &targets)
+                    && self.may_have_authority(id, keys, MeasurementUse::default())
             })
     }
 
@@ -126,17 +128,17 @@ impl ReadInventory {
         &self,
         id: Id,
         trusted: Option<&BTreeSet<PublicKey>>,
-        measurement: super::MeasurementUse<'_>,
-    ) -> Result<Option<Id>, BTreeSet<Id>> {
+        measurement: MeasurementUse<'_>,
+    ) -> Result<Option<Id>, IdSet> {
         use super::correction::Survival;
         let Some(keys) = trusted else { return Ok(None) };
         let scope = &self.documents[&id].scope;
         let mut pending = BTreeSet::new();
         for signature in self.verified_signatures(id, scope, "notice", keys) {
-            let intact = super::correction::survives::<BTreeSet<Id>>(signature, |witness| {
+            let intact = super::correction::survives::<IdSet>(signature, |witness| {
                 let mut blockers = vec![];
-                for (other, _) in self.matching_notices(&[witness]) {
-                    let notice = super::Notice(&self.documents[&other]);
+                for (other, doc, _) in self.matching_notices(&[witness]) {
+                    let notice = super::Notice(doc);
                     if notice.in_scope(scope)
                         && let Some(effect) = notice.signature_challenge(other, measurement)
                     {
@@ -186,7 +188,7 @@ impl ReadInventory {
     pub(crate) fn matching_notices<'i>(
         &self,
         premises: impl IntoIterator<Item = &'i Id>,
-    ) -> impl Iterator<Item = (Id, Vec<Id>)> {
+    ) -> impl Iterator<Item = (Id, &Document, Vec<Id>)> {
         let mut matches = BTreeMap::<Id, Vec<(usize, Id)>>::new();
         for &target in premises {
             if let Some(postings) = self.notice_targets.get(&target) {
@@ -197,11 +199,15 @@ impl ReadInventory {
         }
         matches.into_iter().map(|(notice, mut targets)| {
             targets.sort_unstable();
-            (notice, targets.into_iter().map(|(_, id)| id).collect())
+            (
+                notice,
+                &self.documents[&notice],
+                targets.into_iter().map(|(_, id)| id).collect(),
+            )
         })
     }
 
-    pub(crate) fn identity_checks(&self) -> Result<&BTreeSet<Id>> {
+    pub(crate) fn identity_checks(&self) -> Result<&IdSet> {
         ensure!(
             !self.skipped_identity_checks,
             "identity check retention budget exhausted"
@@ -222,15 +228,13 @@ impl ReadInventory {
     ) -> bool {
         // Only a replay cache is bounded across assessments. An index-only
         // review skips body retention, but still records notice uncertainty.
-        let retain = match &mut self.remaining_cache_bytes {
-            None => true,
-            Some(left) => bytes.is_some_and(|size| {
-                if size > *left {
-                    return false;
-                }
+        let retain = match (&mut self.remaining_cache_bytes, bytes) {
+            (None, _) => true,
+            (Some(left), Some(size)) if *left >= size => {
                 *left -= size;
                 true
-            }),
+            }
+            _ => false,
         };
         let hidden = read.is_err() && horizon.may_be_notice(id);
         self.inspected.insert(id, Inspection { bytes, hidden });
@@ -268,6 +272,12 @@ impl ReadInventory {
         true
     }
 
+    /// Reuse a scan charge only for a record actually decoded in this view.
+    pub(super) fn inspected_size(&self, id: Id) -> Option<usize> {
+        self.documents.get(&id)?;
+        self.inspected.get(&id)?.bytes
+    }
+
     pub(super) fn search(
         &mut self,
         horizon: &InventoryReader<'_>,
@@ -294,13 +304,14 @@ impl ReadInventory {
         let mut hidden = BTreeSet::new();
         let starting_bytes = bytes_left.remaining();
         let mut records = 0;
+        let mut profile_read = false;
         let unscanned = horizon.scan_records(None, query.budget, |id| {
             if bytes_left.remaining() == 0 {
                 return Ok(false);
             }
             records += 1;
             let prior = self.inspected.get(&id);
-            let size = match prior.and_then(|entry| entry.bytes) {
+            let size = match self.inspected_size(id) {
                 Some(size) => size,
                 None => horizon.archive.size(id)?,
             };
@@ -312,7 +323,10 @@ impl ReadInventory {
             if prior.is_none() {
                 let read = match cache.as_deref_mut() {
                     Some(cache) => cache.read(horizon, id, size),
-                    None => horizon.read(id),
+                    None => {
+                        Archive::read_checked(id, &mut profile_read, |key| horizon.resolve(key))
+                            .map(|(doc, _)| doc)
+                    }
                 };
                 self.record_read(horizon, id, read, Some(size));
             }
@@ -372,7 +386,7 @@ impl ReadInventory {
     }
 }
 
-fn coverage_report(classified: BTreeMap<Id, Id>, unresolved_records: BTreeSet<Id>) -> NoticeSearch {
+fn coverage_report(classified: BTreeMap<Id, Id>, unresolved_records: IdSet) -> NoticeSearch {
     NoticeSearch {
         complete: unresolved_records.is_empty(),
         unresolved_records,
@@ -386,12 +400,12 @@ pub struct ArgumentGraph {
     pub budget_per_phase: usize,
     pub candidate_notices: Vec<Id>,
     pub dependencies: crate::store::Closure,
-    pub notice_targets: BTreeMap<Id, BTreeSet<Id>>,
+    pub notice_targets: BTreeMap<Id, IdSet>,
     pub snapshot: Id,
     pub source: String,
     pub target: Id,
     pub unscanned: Option<crate::store::UnscannedRecords>,
-    pub unsearched: BTreeSet<Id>,
+    pub unsearched: IdSet,
 }
 
 impl Archive {
@@ -462,28 +476,14 @@ pub(crate) struct EvidenceView<'a, 'db> {
 }
 
 impl EvidenceView<'_, '_> {
-    pub(crate) fn signature(
-        &self,
-        id: Id,
-        scope: &str,
-        role: &str,
-        trusted: &BTreeSet<PublicKey>,
-    ) -> Option<Id> {
-        self.signatures(id, scope, role, trusted).next()
-    }
-
     pub(super) fn signatures<'a>(
         &'a self,
         id: Id,
         scope: &'a str,
         role: &'a str,
-        trusted: &'a BTreeSet<PublicKey>,
+        trusted: impl Into<Option<&'a BTreeSet<PublicKey>>>,
     ) -> impl Iterator<Item = Id> + 'a {
-        self.horizon
-            .resolve(id)
-            .is_ok()
-            .then(|| self.inventory.verified_signatures(id, scope, role, trusted))
-            .into_iter()
-            .flatten()
+        let trusted = trusted.into().filter(|_| self.horizon.resolve(id).is_ok());
+        self.inventory.verified_signatures(id, scope, role, trusted)
     }
 }

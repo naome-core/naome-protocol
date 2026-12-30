@@ -1,14 +1,11 @@
 //! Check signed descriptions of procedures and observations, including after exchange.
 //! The signatures attest claims about a run. They cannot establish physical execution.
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, PublicKey},
+    profile::PublicKey,
     science::{self, Problem},
     store::{Archive, ReadBudget},
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize)]
 pub struct ReadbackAttestation {
@@ -55,8 +52,19 @@ failures! {
 }
 use Failure::*;
 
-type Costs = BTreeMap<String, u64>;
-type Documents = BTreeMap<Id, Document>;
+pub(crate) type Costs = BTreeMap<String, u64>;
+
+/// Every reported cost must name the same unit as its ceiling. A failed
+/// charge invalidates the run, so no remaining allowance can be reused.
+pub(crate) fn charge(remaining: &mut Costs, spent: &Costs) -> Option<()> {
+    if !remaining.keys().eq(spent.keys()) {
+        return None;
+    }
+    for (left, cost) in remaining.values_mut().zip(spent.values()) {
+        *left = left.checked_sub(*cost)?;
+    }
+    Some(())
+}
 
 pub const OBSERVED: &str = "observed";
 pub const NOT_EXECUTED: &str = "not-executed";
@@ -113,7 +121,7 @@ impl ExecutionEvidence {
 
 #[derive(Default)]
 pub(crate) struct ExecutionTrust {
-    plans: BTreeSet<Id>,
+    plans: IdSet,
     investigators: BTreeSet<PublicKey>,
     workers: BTreeSet<PublicKey>,
 }
@@ -121,15 +129,10 @@ pub(crate) struct ExecutionTrust {
 impl ExecutionTrust {
     pub fn read(policy: &Document) -> Result<Self> {
         ensure!(policy.is_research_policy(), Problem::Invalid);
-        let mut trust = Self::default();
-        for edge in policy.links(science::EXECUTION_ROLE) {
-            ensure!(
-                edge.target.is_record()
-                    && edge.qualifier.is_empty()
-                    && trust.plans.insert(edge.target),
-                Problem::Invalid
-            );
-        }
+        let mut trust = Self {
+            plans: policy.admissions(science::EXECUTION_ROLE)?,
+            ..Self::default()
+        };
         if !trust.plans.is_empty() {
             let mut keys = policy.role_keys()?;
             trust.investigators = keys.remove("procedure").unwrap_or_default();
@@ -225,16 +228,13 @@ impl ExecutionTrust {
             InvalidExecutionProof
         );
         let spent: Costs = report.field("spent")?;
-        let limits: Costs = procedure.field("limits")?;
+        let mut limits: Costs = procedure.field("limits")?;
         ensure!(
-            spent.keys().eq(limits.keys())
-                && spent.iter().all(|(unit, cost)| {
-                    !unit.trim().is_empty()
-                        && *cost <= limits[unit]
-                        && (execution != NOT_EXECUTED || *cost == 0)
-                }),
+            spent.keys().all(|unit| !unit.trim().is_empty())
+                && (execution != NOT_EXECUTED || spent.values().all(|&cost| cost == 0)),
             ExecutionCostMismatch
         );
+        charge(&mut limits, &spent).context(ExecutionCostMismatch)?;
         Ok(ExecutionEvidence {
             plan,
             procedure_signature,
@@ -265,7 +265,7 @@ impl Archive {
     ) -> Result<ExecutionEvidence> {
         self.with_read_view(|| {
             let horizon = self.inventory_reader(head)?;
-            let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
+            let mut bytes = ReadBudget::standard();
             let trust = ExecutionTrust::read(&horizon.read_bounded(policy, &mut bytes)?)?;
             let docs = science::load_inputs(
                 &horizon,

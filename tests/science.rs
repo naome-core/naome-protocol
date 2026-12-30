@@ -1002,6 +1002,9 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
     Ok(())
 }
 
+#[path = "science/checkers.rs"]
+mod checkers;
+
 #[path = "science/data.rs"]
 mod data;
 

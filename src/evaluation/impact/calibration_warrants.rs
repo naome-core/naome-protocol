@@ -1,10 +1,6 @@
 //! Dependencies introduced by a calibration correction after the original measurement.
-use super::{
-    CalibrationIdentities, DependencyCorrection, Document, EvidenceView, Id, Kind, MeasurementUse,
-    Notice,
-};
-use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use super::{CalibrationIdentities, DependencyCorrection, EvidenceView, MeasurementUse, Notice};
+use crate::prelude::*;
 
 pub(super) struct CalibrationWarrants<'a> {
     corrections: BTreeMap<Id, Vec<(Id, &'a Document)>>,
@@ -12,7 +8,7 @@ pub(super) struct CalibrationWarrants<'a> {
 }
 
 impl<'a> CalibrationWarrants<'a> {
-    pub(super) fn new(docs: &'a BTreeMap<Id, Document>, notice: Notice<'_>) -> Self {
+    pub(super) fn new(docs: &'a Documents, notice: Notice<'_>) -> Self {
         let mut corrections = BTreeMap::<_, Vec<_>>::new();
         let mut arguments = BTreeMap::<_, Vec<_>>::new();
         for (&id, doc) in docs {
@@ -43,8 +39,8 @@ impl<'a> CalibrationWarrants<'a> {
         evidence: &EvidenceView<'_, '_>,
         identities: &CalibrationIdentities,
         budget: usize,
-        frontier: &mut BTreeSet<Id>,
-    ) -> Result<BTreeSet<Id>> {
+        frontier: &mut IdSet,
+    ) -> Result<IdSet> {
         let mut users = BTreeSet::new();
         let docs = &evidence.inventory.documents;
         let signed_correction = docs.get(&premise).and_then(|signature| {

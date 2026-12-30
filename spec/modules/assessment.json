@@ -148,19 +148,26 @@
       "steps": "For assessment the inventory entries counted by the profile are record IDs only (class 0). Never charge a step for a blob during notice discovery. Start separate counters at budget for the scan, each argument premise walk, each argument calculation and each selected interpretation. A lower policy ceiling still applies to its particular resource. Before work reject limits over generated.capabilities.assessment_limits.",
       "walk": "Start a FIFO queue of (argument,0). At dequeue skip IDs already visited or in the frontier. If the step allowance is exhausted or depth exceeds assessment_limits.dependency_depth, add to frontier without charging a step. Else charge one step even for a missing object or a blob. Add each successfully resolved ID to visited. A record enqueues its profile, access, then edge targets in wire order at depth + 1. Blobs do not enqueue anything. Resolution failure adds the ID to frontier. This walk does not debit byte_limit. For scientific file inputs apply the deferred content checks in rules.sources.files. For a completed scientific or delegated walk, omit the unqualified previous-version of a scientific definition and the comparison history of a native Assessment from active premises. Follow any other current path to the same target. Keep the full graph for access checks. Use the stated independent counters for program costs in rules.resources. Apply rules.observation_binding.recorded to the visited graph per incoming use. Keep the provenance walk for dependencies and input corrections. A missing input on an active path stays in the frontier. The active walk cannot introduce unread objects or exceed the dependency depth limit. Recompute depths along active paths when a shorter historical path disappears. Carry binding costs into execution once per calculation."
     },
+    "checkers": [
+      "Require the exact checker ID under both admit-checker and admit-definition in the receiving policy. A Claim can pin that ID by one unqualified checker link. Otherwise require admit-argument for this application as well. A pinned checker excludes other warrant families. Its predicate is a local label even when spelled derivable or calibration-event-identity. A label alone cannot bind a formal goal or certify a calibration. Require a matching method and predicate and exclude formal goals, native computation bindings, unbound calibration-event-identity and score requests. The checker definition follows rules.definitions.checker.",
+      "Bind checker on the Argument, one witness link qualified by every declared witness name and the remaining parameters by input or claim-input as in rules.claims. Reject extra, overlapping and missing bindings. Match any Claim bindings for those roles exactly. Apply the same study, relation, source, execution, access, history and correction checks as for an ordinary function. Resolve the profile and method, charge for additional argument fields including result, then one operation per witness in UTF-8 name order. Bind actual parameter values in signature order.",
+      "For controlled release treat each witness edge on a checker Argument as an outcome, regardless of its qualifier. Before binding study links charge one operation for an optional unqualified release and require an Occurrence in the same context naming the exact plan of the Argument. This binding does not establish timely release or concealment. Require independent commitment and review under rules.review.",
+      "For a direct witness evaluate the linked typed datum. For a signed witness require an Assessment for the same Claim and context, with that exact unqualified checker, criterion equal to the parameter name and one source-input pointing to the typed Occurrence to consume. Require observation, reason and limits as nonblank strings, assumptions as an array of nonblank strings and a surviving signature under the named role and recipient keys. Emit criterion witness with [argument,checker,assessment,signature,occurrence]. It authenticates the submitted reading under that role. The signature cannot by itself establish independence or scientific correctness.",
+      "Run the admitted function. Decode the Argument result field as a closed reported value of the result type at depth zero. Require a closed matching computation by typed equality and at least one cited source outside the computation’s definitions or a used assumption. On success retain the full Calculation and its sources, set basis computed and argument result null, and emit checker with [argument,checker]. Only a separately selected interpretation can use this contribution for a typed conclusion. Reproduction alone never supplies a standing. Leave unknown, unadmitted and failed checks open."
+    ],
     "claims": [
       "Use a Claim with a predicate label. A defined-rule Argument has one claim link, one science-rule link to its program and a named input per parameter unless rules.reports or an evidence rule supplies the operands. An optional origin label makes a declaration for the usual data-origin attestation. It has no effect on the calculation or access rights. If the Claim fixes any inputs, require the same complete set of bindings on that Argument. Otherwise arguments may offer different observations.",
       "A predicate label alone does not select a measurement test or a prose template. Use the admitted rule to bind evidence, including matching fields if wording must agree with a source. Standing concerns the structured proposition. In a question view show a report-rule Claim as Reported values followed by a space and the compact values object, or “A source reports values under the declared rule.” without values. Show the reported values of typed Occurrences linked as outcomes of a visible matching defined-rule application in the same context. This identifies the reported content independently of verification. For a pinned science-rule or goal-type show the formal goal if selected, otherwise the predicate. Render a compare field as an interval test only on a Claim selecting measurement-profile. For an ordinary Claim with a predicate omit proposition, statement and title from the field map. If fields beyond predicate remain, display the compact JSON map in key order as text. For each structured display retain the first authored string in the omitted field order as authored_text. Otherwise retain the ordinary text fallback. Display an execution_status only for a procedure report or an Occurrence with a decision link qualified execution. A displayed status alone makes no verification claim.",
-      "For a method-independent proposition, omit science-rule, evidence-rule and report-rule on the Claim. Require a separate unqualified admit-argument edge in the selected Policy for each defined-rule Argument ID. The ID binds the exact target, method and observations. A missing grant yields unadmitted_argument. Admitting a program for reuse alone gives it no authority over a new proposition. A reviewed-warrant or signed-tests argument can address the same ordinary claim under its own admission rules. Keep each argument's checks, sources and result. Apply the usual standing rules to the complete selection. Only the unbound calibration-event-identity predicate is excluded from defined-rule by name.",
+      "For a method-independent proposition, omit science-rule, evidence-rule, report-rule and checker on the Claim. Require a separate unqualified admit-argument edge in the selected Policy for each defined-rule Argument ID. The ID binds the exact target, method and observations. A missing grant yields unadmitted_argument. Admitting a program for reuse alone gives it no authority over a new proposition. A reviewed-warrant or signed-tests argument can address the same ordinary claim under its own admission rules. Keep each argument's checks, sources and result. Apply the usual standing rules to the complete selection. Only the unbound calibration-event-identity predicate is excluded from defined-rule by name.",
       "To require one particular rule, bind it by an unqualified science-rule link on the Claim. Only a defined-rule argument with the same rule can then contribute. In this case the claim itself binds the application to the rule and no admit-argument edge is needed. A signature cannot replace a required computation.",
       "A formal Claim supplies a predicate label and a closed goal under rules.values.closed. Select a formal goal with one goal-type link or the predicate derivable for defined-rule. The default field is goal. To use another field, specify its label as the qualifier of that link. An additional field named goal then has no formal meaning. Exclude predicate, score_only, statement, title and proposition as qualifiers. Select goal with an empty qualifier or the explicit label goal. The question view presents the goal as compact JSON in text and keeps the first string among proposition, statement and title in authored_text. Other fields remain part of the Claim identity and supply no formal premise.",
       "Require goal-type pointing to the exact type of the goal unless the predicate is derivable with a fixed checker. In that case the result signature can supply the type. If both are present the types must agree. Require a value-returning function and a closed result with this type. Compare the computed result with the goal by typed equality. A match supports the formal proposition under the admitted rules and premises. A mismatch gives conclusion_mismatch. A Boolean verdict, unknown or group handle cannot establish a goal. A report, score request or assessment predicate cannot substitute for a proof.",
       "For nonformal claims without a report-rule, omit goal-type. A field named goal follows the ordinary field rules. An assessment rule can read the fields specified by its observation tests in rules.observations. For a program with named parameters, supply string Claim fields or bind the proposition itself. If it is unbound, also permit the descriptive annotations object for one operation. Apply the score request control in rules.receipt.score_request independently of this operand check. Reject other unbound structured fields to keep unchecked operands out of the proposition. To bind the proposition, replace an input link by claim-input with the parameter name as qualifier. Require its target to be the Argument's own Claim. Supply all Claim fields, including predicate, as JSON bytes (rules.portable) of the parameter's exact bytes, format or json type. For formal goals pass only predicate and the selected goal field under its original name. This permits nested fields. The program receives only the fields, without implicit access to records referenced by the Claim.",
       "For a formal Claim and a defined-rule Argument to an ordinary function or report validator allow additional fields under rules.values.fields. On the Claim the two required fields are predicate and its goal field. On the Argument method and the optional origin label are controls. Charge additional Claim fields before processing the Argument and additional Argument fields before binding its inputs. Keep these fields out of the computation.",
-      "True supports and false refutes the proposition under that rule. Unknown supplies neither verdict. With a primary judgment (rules.interpretation) a program can also return a closed value of its own type. In that case the Argument has a null result and retains the actual contribution in its calculation. The recipient judges whether the rule tests the claim.",
+      "True supports and false refutes the proposition under that rule. Unknown supplies neither verdict. When the recipient selects a judgment, synthesis or named interpretation (rules.interpretation), a program can also return a closed value of its own type. In that case the Argument has a null result and retains the actual contribution in its calculation. The recipient judges whether the rule tests the claim.",
       "Check all evidence and notices under rules.query. A failed prerequisite, incompatible type, unknown instruction, unavailable input, missing admission or exhausted limit supplies neither result. Inspect the argument's open tasks. A successful calculation records the actual value, definition IDs, intermediate derivation values, source pairs and operation count. A term result carries type \"term\", schema, constructor and ordered args. When nonempty, assumptions lists the premise IDs read during execution and matched_source_bytes lists the Occurrence IDs whose bytes matched whole sources under rules.sources. These are distinct from the full definition set, which includes imports in unselected cases. Include premise reads in guards even if they return false. When nonempty, unadmitted_imports is the sorted difference of definitions and the issuing Policy's admitted definitions. The program and argument identify the inputs for replay.",
       "An invalid_science_definition task identifies the definition with an unsupported or malformed body. An unadmitted_definition task identifies the exact definition needing local review. Neither blocks an unrelated calculation in the same archive.",
-      "When delegating a native verdict, recheck each contributing calculation under the recipient's grants. Compare the standing and source pairs. Require an original source-input witness on an Occurrence to match a citation from a rechecked calculation. Charge the distinct calculations to one shared verification budget in the delegated argument. Check unadmitted_imports against each issuer's Policy. Only assumptions never read and imported functions never called anywhere in the calculation may be absent. Count uses across both sides of every mapping, even when the recipient admits more definitions. Require an empty set for an issuer with require_all_imports. Require the recorded machine and module limits to equal that issuer's grants. Recheck actual use against the recipient's own limits."
+      "When delegating a native verdict, recheck each contributing calculation under the recipient's grants. Compare the standing and source pairs. Require an original source-input witness on an Occurrence to match a citation from a rechecked calculation. Charge the distinct calculations to one shared verification budget in the delegated argument. Check application permission, rules.definition_admission.issuer_sources and unadmitted_imports under each issuer's Policy, including when a previously checked calculation is reused. Apply rules.resources.delegation."
     ],
     "diagnostics": {
       "archive": "ArchiveError, ArchiveFailure and ProjectionError specify values of code. Use next_action to distinguish rechecking the file or pin, obtaining evidence, choosing a fresh output, increasing a budget and resolving a local conflict.",
@@ -171,9 +178,11 @@
     },
     "disclosure": {
       "custody": "Retain the selection only in a Mapping under the custody grant in the source archive. Use the signing public key as subject and the public scope. Set method to selected-fields, profile to the research profile ID and selection to the exact DisclosureSelection. Link source-inventory, target-inventory, source and target in that order to the requested head, new head, receipt and Projection. A custodian holding the original evidence can repeat the selection and check the published identity. Never copy private mapping or source links into the disclosure.",
+      "preservation": "Optionally supply preserves with interpretation and method IDs. Require a complete replay with empty frontier and an issued typed result under that interpretation ID. Under the original policy, budget and remaining byte allowance evaluate the method at the original horizon in the public scope. Use the ordinary admitted scientific functions and exact field names as parameters. Require at least one, no missing or extra parameters, and decode each value as closed reported data at depth zero in declared parameter order. Require a closed typed result exactly equal to the original interpretation's value. Add only {method,value} as preserves to the signed Projection. Retain the private derivation ID and paths only in the custody mapping. This equation over public values grants no authority over a hidden condition, input, selection or result.",
       "selection": "For a DisclosureSelection require a nonblank public subject and scope, and one through max_items distinct field labels. Each label names a DisclosureField. Select receipt from the original verified Assessment fields, claim from its target Claim or dependency by full record ID from the replayed dependencies. Read claim and dependency records at the receipt horizon. Group the requested paths by source, reading receipt, claim and then distinct dependencies in ascending ID order as requested. Share the remaining replay byte limit with the grant check and additional source reads. Resolve each path by rules.research.field_path. Reject a missing value or an unrelated record with invalid_disclosure_selection. Copy each selected subtree exactly, including nested values and IDs. Count repeated values in full against wire_limits.bytes. Enforce the ordinary record and depth bounds on the published result and private mapping.",
-      "signature": "Issue a Projection under the public subject and scope with no inputs. Give it only method equal to selected-fields and values mapping public labels to selected JSON. Sign this Projection under selected-fields in its public scope with the research-policy context. Seal the Projection and Attestation with their required bootstrap and access objects in a fresh snapshot named selected-fields with no parents. Return the new head, projection, attestation, private_mapping and an empty queries list. Verify the target identity and signature with an independently admitted public key. The signature authenticates the selected values and labels. It does not certify completeness, a claim, current standing or a scoring hull.",
-      "source": "Verify the native receipt at the requested inventory by replay at its recorded horizon, requiring the same identity. Derive a grant for disclosure from the receipt dependency closure under current permissions. A point read alone cannot authorize disclosure. Require a nonempty grant containing only read. Bind that grant into every disclosed scientific record. The custodian explicitly authorizes publication. Without a field selection use rules.metrology.projection."
+      "signature": "Issue a Projection under the public subject and scope with no inputs. Give it method equal to selected-fields and values mapping public labels to selected JSON. Only rules.disclosure.preservation may add a preserves field. Sign this Projection under selected-fields in its public scope with the research-policy context. Seal the Projection and Attestation with their required bootstrap and access objects in a fresh snapshot named selected-fields with no parents. Return the new head, projection, attestation, private_mapping and an empty queries list. Verify the target identity and signature with an independently admitted public key. The signature authenticates the selected values and labels. It does not certify completeness, a claim, current standing or a scoring hull.",
+      "source": "Verify the native receipt at the requested inventory by replay at its recorded horizon, requiring the same identity. Derive a grant for disclosure from the receipt dependency closure under current permissions. A point read alone cannot authorize disclosure. Require a nonempty grant containing only read. Bind that grant into every disclosed scientific record. The custodian explicitly authorizes publication. Without a field selection use rules.metrology.projection.",
+      "verification": "For science verify-disclosure require precisely the three public fields and no links. Check the exact projection ID and selected-fields signature in the public scope against recipient policy keys. Resolve the method and imports independently at that horizon. Repeat the same calculation with recipient admissions and limits, and check the whole preserves object for exact agreement. Return the local calculation only. Checking a signature and equation does not establish current standing or absence of notices. A custodian can independently repeat the private selection."
     },
     "methods": {
       "certified-hull": "Require a single projection edge to a Projection with a surviving projection attestation. Require matching subject, scope, declared event and mode, a nonblank unit equal to Claim.unit and equality of each threshold or band present on the Claim. Decode its nonempty ordered hull and use Claim.compare as specified by rules.metrology. A physical claim stays unresolved without the joint warrant.",
@@ -189,7 +198,7 @@
           "method": "delegated"
         },
         "checks": "After signature and transcript admission emit delegated result with [argument,receipt,signature]. The signature itself adds no separate pass. Resolve the linked canonical snapshot manifest. Require its objects to be a subset of the receiving inventory, and require complete readable dependency closure from the receipt, then check calibration challenges before sources. Preserve completed checks on later failure.",
-        "computation": "Recompute each contributing defined-rule under the receiving grants and require a trailing Calculation on both sides. Compare all preceding branches exactly. Compare every Calculation field including intermediate values, evidence, citations and total operations. For machines and wasm require the same IDs and actual usage (calls, transitions or fuel and peak_pages). Require usage within the signed limits and enforce the recipient limits independently. These two sets of ceilings may differ. This exception is specific to checking a delegation. Native replay still compares the recorded transcript exactly.",
+        "computation": "Recompute each contributing defined-rule under the receiving grants and require a trailing Calculation on both sides. Compare all preceding branches exactly. Compare the calculations under rules.resources.delegation.",
         "external": {
           "fields": {
             "predicate": "Claim.predicate",
@@ -266,7 +275,7 @@
     },
     "policy": {
       "fields": "A Policy uses research-policy as scope. Interpret only the selected interfaces. Unknown fields never grant authority. keys maps literal role names to sets encoded as arrays of distinct lowercase hex Ed25519 public keys. Reject repeated members when reading any policy key set, required or scientific test set, or source_required_for. Independent roles and scopes may share the same key. A required keys lookup with absent or malformed map gives missing keys or invalid keys respectively. No key is trusted implicitly. Use rules.signed_tests for rules and source_required_for. Require nonblank predicates in source_required_for. Every optional science requirement defaults to false. See rules.resources.policy and rules.query.freshness.",
-      "links": "Each capability grants only its own role. Use the role strings in generated.capabilities.science. Definition, argument, mapping, selector, relation and auditor grants require unique record targets within the role and empty qualifiers. Selectors, relations, auditors, machines and Wasm programs also require independent definition grants. Apply the specific qualifier format for machines and Wasm. Preserve other policy inputs for the corresponding interfaces.",
+      "links": "Each capability grants only its own role. Use the role strings in generated.capabilities.science. Definition, argument, checker, mapping, selector, relation and auditor grants require unique record targets within the role and empty qualifiers. Checkers, selectors, relations, auditors, machines and Wasm programs also require independent definition grants. Apply the specific qualifier format for machines and Wasm. Preserve other policy inputs for the corresponding interfaces.",
       "schema": "Use PolicyFields for all recognized fields. The writer schemas specify complete values for selected interfaces. At assessment apply the corresponding field rules only when consulted. An otherwise well-encoded Policy remains transportable even when an interface fails. In particular malformed rules give an argument error only when using signed-tests. Interpret foreign_calibration_keys by source scope, input_correction_keys by Notice scope then exact source ID, and keys by role string."
     },
     "receipt": {
@@ -363,6 +372,29 @@
             "status": "{score}"
           }
         ],
+        "checker": [
+          {
+            "basis": "reproduced the registered contribution",
+            "inputs": [
+              "argument",
+              "checker"
+            ],
+            "status": "pass"
+          }
+        ],
+        "criterion witness": [
+          {
+            "basis": "verified the signed criterion and its typed input",
+            "inputs": [
+              "argument",
+              "checker",
+              "assessment",
+              "signature",
+              "occurrence"
+            ],
+            "status": "pass"
+          }
+        ],
         "defined-rule": [
           {
             "basis": "evaluated the admitted rule on reported inputs",
@@ -410,6 +442,18 @@
             ],
             "status": "unknown",
             "task": "check"
+          }
+        ],
+        "delegated interpretation": [
+          {
+            "basis": "verified the assessor signature on the selected receipt",
+            "inputs": [
+              "derivation",
+              "receipt",
+              "signature",
+              "selection"
+            ],
+            "status": "pass"
           }
         ],
         "delegated report": [
@@ -1192,6 +1236,16 @@
             "minProperties": 1,
             "type": "object"
           },
+          "preserves": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Preservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "scope": {
             "type": "string"
           },
@@ -1341,6 +1395,22 @@
             "uniqueItems": true
           }
         },
+        "type": "object"
+      },
+      "Preservation": {
+        "additionalProperties": false,
+        "properties": {
+          "interpretation": {
+            "$ref": "#/$defs/Id"
+          },
+          "method": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "interpretation",
+          "method"
+        ],
         "type": "object"
       },
       "ProjectionError": {

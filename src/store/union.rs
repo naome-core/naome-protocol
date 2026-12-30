@@ -1,11 +1,7 @@
 //! Current scientific review over explicitly chosen immutable horizons.
-use super::{
-    Archive, ArchiveError, ArchiveLimits, Manifest, NotVisible, inventory::bound_parents, scalar,
-};
-use crate::wire::Id;
-use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
-use std::collections::BTreeSet;
+use super::{Archive, ArchiveError, ArchiveLimits, Manifest, NotVisible, inventory::bound_parents};
+use crate::prelude::*;
+use rusqlite::params;
 
 #[derive(Debug, serde::Serialize)]
 pub struct JointReview {
@@ -14,7 +10,7 @@ pub struct JointReview {
 }
 
 impl Archive {
-    fn seal_review_union(&self, parents: BTreeSet<Id>, limits: &mut ArchiveLimits) -> Result<Id> {
+    fn seal_review_union(&self, parents: IdSet, limits: &mut ArchiveLimits) -> Result<Id> {
         let mut objects = BTreeSet::new();
         let mut withheld = BTreeSet::new();
         for &head in &parents {
@@ -31,7 +27,7 @@ impl Archive {
                     }
                     let access = reader.read_access(id, false).and_then(|acl| {
                         limits.charge(self.size(acl)?)?;
-                        self.check_scoped_access(acl, |_| true)
+                        self.policy_bytes(acl).map(drop)
                     });
                     match access {
                         Ok(()) => {
@@ -68,12 +64,11 @@ impl Archive {
     }
 
     pub(super) fn group_manifest(&self, id: Id) -> Result<Option<Manifest>> {
-        let bytes: Option<Vec<u8>> = scalar(
-            &self.db,
-            "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END FROM archive_groups WHERE id=?1",
+        let bytes: Option<Vec<u8>> = self.lookup(
+            "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END
+             FROM archive_groups WHERE id=?1",
             params![id, Manifest::MAX_BYTES as i64],
-        )
-        .optional()?;
+        )?;
         bytes.map(|b| Manifest::decode(id, &b)).transpose()
     }
 
@@ -86,14 +81,14 @@ impl Archive {
     }
 
     /// Seal the exact union, retaining intermediate manifests when a parent list would overflow.
-    pub fn joint_snapshot(&self, heads: BTreeSet<Id>) -> Result<Id> {
+    pub fn joint_snapshot(&self, heads: IdSet) -> Result<Id> {
         self.joint_snapshot_with_limits(heads, ArchiveLimits::default())
     }
 
     /// The budget covers all parent scans and any intermediate groups together.
     pub fn joint_snapshot_with_limits(
         &self,
-        heads: BTreeSet<Id>,
+        heads: IdSet,
         mut limits: ArchiveLimits,
     ) -> Result<Id> {
         ensure!(!heads.is_empty(), super::ArchiveFailure::InvalidSelection);
@@ -109,7 +104,7 @@ impl Archive {
     pub fn review_joint(
         &self,
         request: &crate::review::ReviewRequest,
-        mut parents: BTreeSet<Id>,
+        mut parents: IdSet,
     ) -> Result<JointReview> {
         ensure!(
             request.standing == crate::review::ReviewStanding::Current,
@@ -147,7 +142,7 @@ mod tests {
                 Kind::Question,
                 "native source question",
                 "test",
-                serde_json::json!({}),
+                json!({}),
                 vec![crate::profile::link("evidence", member)],
             )?,
             public,
