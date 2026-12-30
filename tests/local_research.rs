@@ -2836,6 +2836,11 @@ fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Resul
 
     for change in [
         "ALTER TABLE objects DROP COLUMN unpacked",
+        "DROP TABLE custody_pages;
+         CREATE TABLE custody_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL)",
+        "DROP TABLE search_pages;
+         CREATE TABLE search_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL
+             CHECK(typeof(data)='BLOB' AND length(data)>0))",
         "DROP TABLE custody_tips;
          CREATE TABLE custody_tips(source TEXT,head TEXT,PRIMARY KEY(source,head)) WITHOUT ROWID",
         "ALTER TABLE archive_omissions ADD COLUMN obsolete TEXT",

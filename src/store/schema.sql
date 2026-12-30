@@ -4,7 +4,7 @@ CREATE TABLE objects(
 );
 CREATE TABLE heads(id BLOB PRIMARY KEY NOT NULL, manifest BLOB NOT NULL,local INTEGER NOT NULL);
 CREATE TABLE archive_groups(id BLOB PRIMARY KEY NOT NULL,manifest BLOB NOT NULL) WITHOUT ROWID;
-CREATE TABLE custody_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL);
+CREATE TABLE custody_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL CHECK(typeof(data)='blob' AND length(data)>0));
 CREATE TABLE custody_heads(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL,rebuilt INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE custody_jumps(head BLOB,level INTEGER,ancestor BLOB NOT NULL,PRIMARY KEY(head,level)) WITHOUT ROWID;
 CREATE TABLE custody_receipts(id BLOB PRIMARY KEY NOT NULL,data BLOB NOT NULL) WITHOUT ROWID;
@@ -23,7 +23,7 @@ CREATE TRIGGER custody_log_absence AFTER INSERT ON objects WHEN NEW.data IS NULL
 BEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;
 CREATE TABLE archive_point_access(head BLOB NOT NULL,member BLOB NOT NULL,access BLOB NOT NULL,issued INTEGER NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;
 CREATE TABLE archive_omissions(head BLOB NOT NULL,member BLOB NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;
-CREATE TABLE search_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL);
+CREATE TABLE search_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL CHECK(typeof(data)='blob' AND length(data)>0));
 CREATE TABLE search_indexes(
     head BLOB PRIMARY KEY, root BLOB NOT NULL, records INTEGER NOT NULL,
     limited INTEGER NOT NULL, checksum BLOB NOT NULL

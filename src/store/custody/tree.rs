@@ -46,7 +46,7 @@ impl Page {
         let id = Id::blob(&bytes);
         let size = bytes.len();
         check(id, size)?;
-        let stored = encode_page(self, bytes);
+        let stored = packing::encode(self)?;
         let sql = match storage {
             Storage::Custody => "INSERT OR IGNORE INTO custody_pages VALUES(?,?)",
             // Retry without rewriting identical pages. A rebuild still heals
@@ -91,23 +91,6 @@ pub struct PageIo {
     pub backing_written_bytes: u64,
 }
 
-const COMPRESSED: u8 = 3;
-
-/// Physical encoding only. Inventory identity always commits the canonical JSON.
-fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
-    let bytes = packing::encode(page).unwrap_or_else(|| crate::store::packing::json(bytes));
-    if bytes.len() >= 64 {
-        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1);
-        if compressed.len() + 1 < bytes.len() {
-            let mut stored = Vec::with_capacity(compressed.len() + 1);
-            stored.push(COMPRESSED);
-            stored.extend_from_slice(&compressed);
-            return stored;
-        }
-    }
-    bytes
-}
-
 // Derived pages must never be accepted as custody witnesses or travel with a cut.
 #[derive(Clone, Copy)]
 enum Storage {
@@ -140,7 +123,8 @@ impl<'a> Tree<'a> {
             ..Self::new(db)
         }
     }
-    fn backing(&mut self, id: Id) -> Result<Vec<u8>> {
+    pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
+        ensure!(id.blob_digest().is_some(), "invalid tree page identity");
         let sql = match self.storage {
             Storage::Custody => "SELECT data FROM custody_pages WHERE id=? AND length(data)<=?",
             Storage::Search => "SELECT data FROM search_pages WHERE id=? AND length(data)<=?",
@@ -151,37 +135,13 @@ impl<'a> Tree<'a> {
         ensure!(stored.len() <= MAX_PAGE, "oversized backing page");
         self.io.backing_reads += 1;
         self.io.backing_read_bytes += stored.len() as u64;
-        if stored.first() == Some(&COMPRESSED) {
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&stored[1..], MAX_PAGE)
-                .map_err(|_| anyhow::anyhow!("invalid compressed inventory page"))
-        } else {
-            Ok(stored)
-        }
-    }
-    pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
-        ensure!(id.blob_digest().is_some(), "invalid tree page identity");
-        let stored = self.backing(id)?;
-        let packed = packing::decode(&stored)?;
-        let bytes = if let Some(page) = &packed {
-            serde_json::to_vec(page)?
-        } else {
-            crate::store::packing::read_json(stored, MAX_PAGE)?
-        };
+        let page = packing::decode(&stored)?;
+        let bytes = serde_json::to_vec(&page)?;
         ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
         id.verify(&bytes)?;
         self.io.reads += 1;
         self.io.read_bytes += bytes.len() as u64;
-        match packed {
-            Some(page) => Ok(page),
-            None => {
-                let page: Page = serde_json::from_slice(&bytes)?;
-                ensure!(
-                    serde_json::to_vec(&page)? == bytes,
-                    "noncanonical tree page"
-                );
-                Ok(page)
-            }
-        }
+        Ok(page)
     }
     fn save(
         &mut self,

@@ -2,7 +2,6 @@
 
 import re
 import sqlite3
-import zlib
 from bisect import bisect_right
 from contextlib import closing
 
@@ -74,47 +73,66 @@ class Paths:
         require(len(ids) == snapshot["count"], "wrong inventory count")
         return ids
 
-def decode_page(raw, limits):
-    """Expand the optional storage encodings before verifying the canonical ID."""
-    maximum = limits["node_bytes"]
-    require(0 < len(raw) <= maximum, "stored page size")
-    if raw[0] == 3:
-        decoder = zlib.decompressobj()
-        raw = decoder.decompress(raw[1:], maximum + 1)
-        require(0 < len(raw) <= maximum and decoder.eof and not decoder.unused_data, "zlib bounds")
-    if raw[0] not in (4, 5):
-        raw = expanded(raw, maximum)
-        page = read(raw)
-        require(compact(page) == raw, "noncanonical page")
-        return page
-    dictionary, rows = [], []
-    offset = 1
+def encode_page(page):
+    """Independent literal-only writer. Readers must also handle repeated inline components."""
+    kind, rows = next(iter(page.items()))
+    out = bytearray([{"Leaf": 6, "Branch": 7}[kind]])
+    for key, value in rows:
+        for word in key.split("/"):
+            if re.fullmatch(r"1:[01]:[0-9a-f]{64}", word):
+                out.extend(catalog(word))
+            else:
+                data = word.encode()
+                out.append(2)
+                out.extend(len(data).to_bytes(2, "big"))
+                out.extend(data)
+        tag, *digest = catalog(value)
+        out.extend([tag | 128, *digest])
+    return bytes(out)
 
-    def value():
+
+def decode_page(raw, limits):
+    """Reconstruct each key and the class of every value before checking the page pin."""
+    maximum = limits["node_bytes"]
+    require(0 < len(raw) <= maximum and raw[0] in (6, 7), "invalid page header")
+    rows, dictionary, parts = [], [], []
+    offset, remaining = 1, maximum
+
+    def take(size):
         nonlocal offset
-        require(offset < len(raw), "short page")
-        tag = raw[offset]
-        offset += 1
-        if tag >= 2:
-            require(tag - 2 < len(dictionary), "invalid reference")
-            return dictionary[tag - 2]
-        require(offset + 32 <= len(raw), "truncated digest")
-        key = f"1:{tag}:" + raw[offset:offset+32].hex()
-        offset += 32
-        dictionary.append(key)
-        return key
+        offset += size
+        require(offset <= len(raw), "short page")
+        return raw[offset-size:offset]
 
     while offset < len(raw):
-        require(len(rows) < limits["fanout"], "dictionary page length")
-        prefix = raw[offset]
-        offset += 1
-        require(prefix in b"\x00odrfc", "dictionary prefix")
-        key = value() if not prefix else chr(prefix) + "/" + value()
-        if prefix in b"rfc":
-            key += "/" + value()
-        rows.append([key, value()])
-    require(rows, "empty dictionary")
-    return {"Leaf" if raw[0] == 4 else "Branch": rows}
+        code = take(1)[0]
+        tag = code & 127
+        if tag < 2:
+            text = catalog_id(bytes([tag]) + take(32))
+            pin = True
+        elif tag < 5:
+            data = take(1 if tag == 4 else int.from_bytes(take(2), "big"))
+            text = data.hex() if tag == 3 else data.decode()
+            require("/" not in text and not re.fullmatch(r"1:[01]:[0-9a-f]{64}", text), "invalid label")
+            pin = False
+        else:
+            require(tag - 5 < len(dictionary), "undefined dictionary entry")
+            text, pin = dictionary[tag - 5]
+        if tag < 5 and len(dictionary) < 123:
+            dictionary.append((text, pin))
+        remaining -= len(text.encode())
+        if code & 128:
+            require(pin and parts and len(rows) < limits["fanout"], "invalid page row")
+            rows.append(["/".join(parts), text])
+            parts = []
+        else:
+            remaining -= bool(parts)
+            parts.append(text)
+        require(remaining >= 0, "oversized page")
+    require(not parts, "missing row value")
+    page = {"Leaf" if raw[0] == 6 else "Branch": rows}
+    require(len(compact(page)) <= maximum, "oversized JSON page")
+    return page
 
 
 def point_members(p, requested, get):
@@ -136,7 +154,7 @@ def point_members(p, requested, get):
 
 
 def write(path, archive, *, omit=(), members=()):
-    """Write raw canonical JSON tree pages, deliberately exercising a different physical layout."""
+    """Exercise the alternate literal-only page encoding."""
     p, head = archive.p, archive.head
     paths = Paths(p, archive.pages)
     if members:
@@ -152,7 +170,7 @@ def write(path, archive, *, omit=(), members=()):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute(f'PRAGMA application_id={p.caps["archive"]["application_id"]}')
         db.executescript(p.spec["generated"]["archive_schema"])
-        db.executemany("INSERT INTO custody_pages VALUES(?, ?)", ((catalog(k), compact(v)) for k, v in pages.items()))
+        db.executemany("INSERT INTO custody_pages VALUES(?, ?)", ((catalog(k), encode_page(v)) for k, v in pages.items()))
         for key, desc in history.items():
             rebuilt = -1 if members or (omit and key != head) else int(not omit)
             db.execute("INSERT INTO custody_heads VALUES(?, ?, ?)",
@@ -178,8 +196,8 @@ def write(path, archive, *, omit=(), members=()):
 
 
 def schema(db):
-    # This edition uses no quoted names or string literals.
-    tokens = re.compile(r"--[^\n]*|/\*.*?\*/|[ \t\r\n\f]+|([A-Za-z0-9_]+|[.,();=])|(.)", re.S)
+    # Match the edition's only string literal case-sensitively.
+    tokens = re.compile(r"--[^\n]*|/\*.*?\*/|[ \t\r\n\f]+|('blob'|[A-Za-z0-9_]+|[.,();=>])|(.)", re.S)
     query = "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name COLLATE NOCASE"
     for sql, in db.execute(query):
         require(isinstance(sql, str), "missing schema definition")
