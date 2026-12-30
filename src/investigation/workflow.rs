@@ -237,6 +237,22 @@ impl ResearchStep {
     }
 
     fn links(&self) -> Result<Vec<Link>> {
+        fn named(
+            mut links: Vec<Link>,
+            role: &str,
+            values: &BTreeMap<String, Id>,
+        ) -> Result<Vec<Link>> {
+            ensure!(
+                values.len() <= science::MAX_ITEMS && values.keys().all(|n| science::label(n)),
+                Problem::Invalid
+            );
+            links.extend(
+                values
+                    .iter()
+                    .map(|(name, &id)| qualified_link(role, name, id)),
+            );
+            Ok(links)
+        }
         match self {
             Self::Choose {
                 question,
@@ -250,41 +266,23 @@ impl ResearchStep {
                     !reason.trim().is_empty()
                         && !alternatives.is_empty()
                         && alternatives.len() <= science::MAX_ITEMS
-                        && inputs.len() <= science::MAX_ITEMS
-                        && alternatives
-                            .keys()
-                            .chain(inputs.keys())
-                            .all(|s| science::label(s))
                         && alternatives.values().collect::<BTreeSet<_>>().len()
                             == alternatives.len(),
                     Problem::Invalid
                 );
                 let mut links = vec![link("question", *question), link("rule", *rule)];
                 links.extend(previous.map(|id| link("previous-step", id)));
-                for (role, bound) in [("input", inputs), ("alternative", alternatives)] {
-                    links.extend(
-                        bound
-                            .iter()
-                            .map(|(name, &id)| qualified_link(role, name, id)),
-                    );
-                }
-                Ok(links)
+                named(named(links, "input", inputs)?, "alternative", alternatives)
             }
             Self::Strategize {
                 strategy,
                 inputs,
                 previous,
             } => {
-                ensure!(
-                    !inputs.contains_key("context")
-                        && inputs.len() <= science::MAX_ITEMS
-                        && inputs.keys().all(|n| science::label(n)),
-                    Problem::Invalid
-                );
+                ensure!(!inputs.contains_key("context"), Problem::Invalid);
                 let mut links = vec![link("strategy", *strategy)];
                 links.extend(previous.map(|id| link("previous-step", id)));
-                links.extend(inputs.iter().map(|(n, &id)| qualified_link("input", n, id)));
-                Ok(links)
+                named(links, "input", inputs)
             }
             Self::Observe {
                 decision,
@@ -298,19 +296,8 @@ impl ResearchStep {
                 trigger,
                 inputs,
             } => {
-                ensure!(
-                    science::label(trigger)
-                        && inputs.len() <= science::MAX_ITEMS
-                        && inputs.keys().all(|n| science::label(n)),
-                    Problem::Invalid
-                );
-                let mut links = vec![link("plan", *plan)];
-                links.extend(
-                    inputs
-                        .iter()
-                        .map(|(name, &id)| qualified_link("input", name, id)),
-                );
-                Ok(links)
+                ensure!(science::label(trigger), Problem::Invalid);
+                named(vec![link("plan", *plan)], "input", inputs)
             }
             Self::Consequence {
                 notice,
@@ -352,15 +339,11 @@ impl ResearchStep {
                 adoption,
                 question,
                 inputs,
-            } => {
-                ensure!(
-                    inputs.len() <= science::MAX_ITEMS && inputs.keys().all(|n| science::label(n)),
-                    Problem::Invalid
-                );
-                let mut links = vec![link("adoption", *adoption), link("question", *question)];
-                links.extend(inputs.iter().map(|(n, &id)| qualified_link("input", n, id)));
-                Ok(links)
-            }
+            } => named(
+                vec![link("adoption", *adoption), link("question", *question)],
+                "input",
+                inputs,
+            ),
             Self::Reverse {
                 adoption,
                 notice,
@@ -651,27 +634,12 @@ impl Work {
             } => {
                 let target = get(question)?;
                 ensure!(target.kind == Kind::Question, Problem::Invalid);
-                let valid = match history {
-                    [] => !target.has_role("revised-from"),
-                    [
-                        ..,
-                        ResearchEvent {
-                            finding:
-                                ResearchResult::Revised {
-                                    question: revised, ..
-                                },
-                            ..
-                        },
-                    ] => revised == question,
-                    [
-                        ..,
-                        choice,
-                        ResearchEvent {
-                            finding: ResearchResult::Reported { observation },
-                            ..
-                        },
-                    ] => {
-                        matches!(&choice.request, ResearchStep::Choose { question: source, .. } if source == question)
+                let mut prior = history.iter().rev();
+                let valid = match prior.next().map(|event| &event.finding) {
+                    None => !target.has_role("revised-from"),
+                    Some(ResearchResult::Revised { question: id, .. }) => id == question,
+                    Some(ResearchResult::Reported { observation }) => {
+                        matches!(prior.next().map(|event| &event.request), Some(ResearchStep::Choose { question: id, .. }) if id == question)
                             && inputs.values().any(|id| id == observation)
                     }
                     _ => false,
