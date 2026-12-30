@@ -404,6 +404,14 @@ impl InventoryReader<'_> {
         let plan = work
             .read(&before, request.plan)
             .context(InvalidPrecommitment)?;
+        // An investigation binds every declared premise of its plan. A
+        // later report cannot supply missing instructions retroactively.
+        if work.control.is_some() {
+            ensure!(
+                work.walk(&before, &[request.plan])?.frontier.is_empty(),
+                InvalidPrecommitment
+            );
+        }
         let report = work
             .read(self, request.observation)
             .context(TrialProtocolMismatch)?;

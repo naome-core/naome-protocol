@@ -139,7 +139,14 @@ impl Work {
                 roles(prior_plan)?.is_subset(&roles(plan)?),
                 TrialProtocolMismatch
             );
+            // Dropping arms as directed does not change the order of the
+            // remaining arms. A new order after seeing outcomes does.
+            let mut scheduled = prior_plan.optional_field::<Vec<String>>("schedule")?;
+            if let Some(order) = &mut scheduled {
+                order.retain(|name| retained.contains_key(name));
+            }
             exploratory = *earlier
+                || scheduled != plan.optional_field::<Vec<String>>("schedule")?
                 || prior_plan.optional("study-check")? != plan.optional("study-check")?
                 || prior_plan.triggers()? != plan.triggers()?
                 || [

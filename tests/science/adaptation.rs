@@ -149,8 +149,14 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
     };
     let first = plan(&methods, manifest, None, 0)?;
     let too_large = plan(&methods, manifest, None, 6)?;
+    let setup = s.db.snapshot_id("declared plans", Default::default())?;
+    let mut missing = s.db.read(setup, first, "read")?;
+    let late = b"controller instructions added after registration";
+    missing.inputs.push(link("source-input", Id::blob(late)));
+    let late_plan = s.db.document(&missing, s.access)?;
     let head = s.db.snapshot("registration", Default::default())?;
     let initial = s.db.deposit_manifest(&head)?;
+    s.db.blob(late, s.access)?;
     let signed = |plan, cut, task, entries: &[(&str, usize)]| {
         let rows: Vec<_> = entries
             .iter()
@@ -178,6 +184,7 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
     let trial = signed(first, initial, task, &rows)?;
     let alternative = signed(first, initial, task, &rows.map(|(arm, _)| (arm, 0)))?;
     let expensive = signed(too_large, initial, task, &rows)?;
+    let late_source = adapt(signed(late_plan, initial, task, &rows)?, None);
     let prior = adapt(trial.clone(), None);
     assert_eq!(
         s.db.investigate(initial, policy, &prior, WORK)?.state,
@@ -193,6 +200,15 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
         Some(ResearchState::NeedEvidence),
     )?;
     rounds::blocked(&s.db, observed, unapproved, &prior, WORK, None)?;
+    // Present today, absent from the registration cut. Method dependencies
+    // and the protected manifest alone cannot establish this declared input.
+    assert_eq!(
+        s.db.investigate(observed, policy, &late_source, WORK)
+            .unwrap_err()
+            .downcast::<TrialRejection>()?,
+        TrialRejection::InvalidPrecommitment
+    );
+    rounds::blocked(&s.db, observed, policy, &late_source, WORK, None)?;
     assert_eq!(
         s.db.investigate(observed, policy, &adapt(expensive, None), WORK)
             .unwrap_err()
@@ -304,5 +320,90 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
         peer.revisit(challenged, peer_policy, last.id, WORK)?.state,
         ResearchState::NeedEvidence
     );
+    Ok(())
+}
+
+#[test]
+fn changing_the_registered_order_after_a_result_marks_the_continuation_exploratory() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    s.author = s.db.blob(public_key(8).as_bytes(), s.access)?.id;
+    let a = s.above(qty, unit, 2)?;
+    let b = s.above(qty, unit, 5)?;
+    let raw = s.bytes()?;
+    let repeat=br#"{"selected":["a","b"],"result":{"a":{"observations":1,"limits":{"ticks":1}},"b":{"observations":1,"limits":{"ticks":1}}}}"#;
+    let method = s.count_in_log(
+        raw,
+        br#""miss":1"#,
+        1,
+        repeat,
+        br#"{"selected":[],"result":{}}"#,
+        Some(raw),
+    )?;
+    let check = s.count_in_log(raw, br#""miss":2"#, 0, &[1], &[0], None)?;
+    let policy = s.controllers("receiver", &[method, check], 4)?;
+    let controller = SigningKey::from_bytes(&[4; 32]);
+    let q = s.put(
+        Kind::Question,
+        json!({"objective":"repeat if discordant"}),
+        vec![],
+    )?;
+    let strategy = s.put(
+        Kind::Plan,
+        json!({"version":"pilot","limits":{"ticks":4}}),
+        vec![link("question", q), link("method", method)],
+    )?;
+    let register = |manifest, order: [&str; 2], prior: Option<Id>| {
+        let mut links = vec![
+            link("strategy", strategy),
+            link("comparison", method),
+            link("study-check", check),
+            link("protected", manifest),
+            named("arm", "a", a),
+            named("arm", "b", b),
+        ];
+        links.extend(prior.map(|id| link("previous-step", id)));
+        s.put(
+            Kind::Plan,
+            json!({"rule":"defined-study","limits":{"a":{"ticks":1},"b":{"ticks":1}},
+            "independent_roles":["sample"],"use_range":"trial only","reassess_when":"new source",
+            "comparison_budget":5000,"design":"paired","schedule":order}),
+            links,
+        )
+    };
+    let run = |plan, cut, task, order: [&str; 2], prior: Option<Id>| {
+        let rows = order.map(|arm| {
+            json!({"arm":arm,"task":task,"id":arm,"costs":{"ticks":1},
+            "value":{"miss":usize::from(prior.is_none() && arm=="a")}})
+        });
+        Ok::<_, anyhow::Error>(adapt(
+            s.signed_trial(plan, cut, &rows, 0, &controller)?,
+            prior,
+        ))
+    };
+    let order = ["a", "b"];
+    let reversed = ["b", "a"];
+    let (m, t) = s.sample_manifest(s.number(unit, 4)?)?;
+    let initial = register(m, order, None)?;
+    let start =
+        s.db.deposit_manifest(&s.db.snapshot("registered", Default::default())?)?;
+    let request = run(initial, start, t, order, None)?;
+    let observed = s.db.snapshot_id("observed", [start].into())?;
+    let (after, first) = rounds::transfer(&s.db, observed, policy, &request, WORK)?;
+    let prior = Some(first.events[0].id);
+    let (m, t) = s.sample_manifest(s.number(unit, 8)?)?;
+    let same = register(m, order, prior)?;
+    let changed = register(m, reversed, prior)?;
+    let cut =
+        s.db.deposit_manifest(&s.db.snapshot("next", [after].into())?)?;
+    let keep = run(same, cut, t, order, prior)?;
+    let revise = run(changed, cut, t, reversed, prior)?;
+    let current = s.db.snapshot_id("second reading", [cut].into())?;
+    for (request, expected) in [(keep, false), (revise, true)] {
+        let (_, trace) = rounds::transfer(&s.db, current, policy, &request, WORK)?;
+        assert_eq!(trace.state, ResearchState::Stopped);
+        assert!(
+            matches!(trace.events[1].finding,ResearchResult::Adapted{exploratory,..} if exploratory==expected)
+        );
+    }
     Ok(())
 }
