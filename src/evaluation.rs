@@ -70,42 +70,28 @@ use crate::{
 
 const WITHDRAWAL_APPLICABILITY: &str = "withdrawal applicability";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Status {
-    Pass,
-    Fail,
-    Unknown,
-    NotApplicable,
-}
-impl Status {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Fail => "fail",
-            Self::Unknown => "unknown",
-            Self::NotApplicable => "not_applicable",
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Standing {
-    Supported,
-    Refuted,
-    Unresolved,
-    Contested,
-}
-impl Standing {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Standing::Supported => "supported",
-            Standing::Refuted => "refuted",
-            Standing::Contested => "contested",
-            Standing::Unresolved => "unresolved",
-        }
-    }
+// A receipt and a verdict derived from it use the same labels.
+macro_rules! result_labels {
+    ($name:ident, $visibility:vis, $($case:ident => $label:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $(#[serde(rename = $label)] $case,)* }
 
+        impl $name {
+            $visibility fn as_str(self) -> &'static str {
+                match self { $(Self::$case => $label,)* }
+            }
+        }
+    };
+}
+
+result_labels!(Status, pub,
+    Pass => "pass", Fail => "fail", Unknown => "unknown", NotApplicable => "not_applicable",
+);
+result_labels!(Standing, pub(crate),
+    Supported => "supported", Refuted => "refuted", Unresolved => "unresolved", Contested => "contested",
+);
+
+impl Standing {
     fn combine_evidence(self, other: Self) -> Self {
         use Standing::*;
         match (self, other) {

@@ -833,36 +833,24 @@ fn visit_cases(
     }
     Ok(())
 }
-// Retain the submitted names in Grade::differences. Decode the key and the
-// observed label here so both use the same schema and rejection boundary.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+// Compare exact labels. Only the disagreement counts group related verdicts.
 enum Verdict {
-    Pass,
-    Fail,
-    #[serde(rename = "fail+pass")]
-    Mixed,
-    #[serde(rename = "fail+unknown")]
-    FailUnknown,
-    #[serde(rename = "pass+unknown")]
-    PassUnknown,
-    #[serde(rename = "fail+pass+unknown")]
-    MixedUnknown,
-    Supported,
-    Refuted,
-    Contested,
-    Unresolved,
-    Unknown,
-    Judgment,
+    Acceptance,
+    Rejection,
+    Abstention,
+    Other,
 }
 
 impl Verdict {
     fn parse(case: &str, name: &str) -> Result<Self> {
-        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
-            .ok()
-            .with_context(|| SuiteFailure::UnknownVerdict {
-                case: case.to_owned(),
-            })
+        Ok(match name {
+            "pass" | "supported" => Self::Acceptance,
+            "fail" | "refuted" => Self::Rejection,
+            "unknown" | "unresolved" => Self::Abstention,
+            "fail+pass" | "fail+unknown" | "pass+unknown" | "fail+pass+unknown" | "contested"
+            | "judgment" => Self::Other,
+            _ => return Err(SuiteFailure::UnknownVerdict { case: case.into() }.into()),
+        })
     }
 }
 
@@ -871,12 +859,7 @@ fn verdict(receipt: &Receipt) -> String {
         return "unknown".into();
     }
     if let Some(judgment) = &receipt.judgment {
-        return if judgment.issued().is_some() {
-            "judgment"
-        } else {
-            "unknown"
-        }
-        .into();
+        return judgment.issued().map_or("unknown", |_| "judgment").into();
     }
     if let Some(standing) = receipt.result {
         return standing.as_str().to_owned();
@@ -942,15 +925,10 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         }
         if !verdict_matches {
             match observed {
-                Verdict::Pass | Verdict::Supported => grade.incorrect_acceptance += 1,
-                Verdict::Fail | Verdict::Refuted => grade.incorrect_rejection += 1,
-                Verdict::Unknown | Verdict::Unresolved => grade.incorrect_abstention += 1,
-                Verdict::Mixed
-                | Verdict::FailUnknown
-                | Verdict::PassUnknown
-                | Verdict::MixedUnknown
-                | Verdict::Contested
-                | Verdict::Judgment => {
+                Verdict::Acceptance => grade.incorrect_acceptance += 1,
+                Verdict::Rejection => grade.incorrect_rejection += 1,
+                Verdict::Abstention => grade.incorrect_abstention += 1,
+                Verdict::Other => {
                     grade.other_disagreements.insert(id.clone());
                 }
             }

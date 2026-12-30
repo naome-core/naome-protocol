@@ -1895,6 +1895,75 @@ fn grade_requires_the_catalogue_pin_and_a_valid_query_even_when_the_submission_a
 }
 
 #[test]
+fn verdict_classes_count_disagreements_without_equating_scores_and_standings() -> Result<()> {
+    use Standing::*;
+    use Status::{Fail, Pass, Unknown};
+    use evaluation::ReceiptBranch;
+
+    let id = "source/above";
+    let (cases, key, mut reports) = run_cases(&[id])?;
+    let mut adjudicated = json!(key);
+    for invalid in ["pass+fail", "not_applicable", "supported ", "pass+pass"] {
+        adjudicated[id]["verdict"] = json!(invalid);
+        let key = serde_json::from_value(adjudicated.clone())?;
+        assert!(grade(&cases, &key, &reports).is_err(), "{invalid}");
+    }
+    let acceptance = [1, 0, 0, 0];
+    let rejection = [0, 1, 0, 0];
+    let abstention = [0, 0, 1, 0];
+    let other = [0, 0, 0, 1];
+    let mixed = vec![Pass, Fail, Unknown, Pass];
+    for (standing, scores, expected, actual, counts) in [
+        (Some(Supported), vec![], "pass", "supported", acceptance),
+        (Some(Refuted), vec![], "fail", "refuted", rejection),
+        (
+            Some(Unresolved),
+            vec![],
+            "unknown",
+            "unresolved",
+            abstention,
+        ),
+        (Some(Contested), vec![], "judgment", "contested", other),
+        (None, vec![Pass], "supported", "pass", acceptance),
+        (None, vec![Fail], "refuted", "fail", rejection),
+        (None, vec![Unknown], "unresolved", "unknown", abstention),
+        (None, vec![Pass, Fail], "contested", "fail+pass", other),
+        (None, vec![Unknown, Pass], "pass", "pass+unknown", other),
+        (None, vec![Fail, Unknown], "fail", "fail+unknown", other),
+        (None, mixed, "unknown", "fail+pass+unknown", other),
+    ] {
+        adjudicated[id]["verdict"] = json!(expected);
+        let key = serde_json::from_value(adjudicated.clone())?;
+        let receipt = &mut reports.get_mut(id).unwrap().receipt;
+        receipt.result = standing;
+        // The verdict counter must work even when supplied branches fail
+        // the independent check against the actual evidence key.
+        receipt.branches = scores
+            .into_iter()
+            .map(|score| ReceiptBranch::CertifiedHull {
+                event: 0,
+                hull: evaluation::MeasurementInterval([1, 1]),
+                mode: "trial".into(),
+                score,
+            })
+            .collect();
+        let result = grade(&cases, &key, &reports)?;
+        assert_eq!(result.differences[id], (expected.into(), actual.into()));
+        assert_eq!(
+            [
+                result.incorrect_acceptance,
+                result.incorrect_rejection,
+                result.incorrect_abstention,
+                result.other_disagreements.len()
+            ],
+            counts
+        );
+        assert_eq!(result.correct, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn library_grades_current_receipts_with_the_adjudicated_key() -> Result<()> {
     let case = "source/above";
     let (cases, key, mut reports) = run_cases(&[case])?;
