@@ -302,10 +302,7 @@ fn attestation_uses(
             continue;
         };
         if let Some(policy) = policy {
-            let keys = match &authorities {
-                Some(keys) => keys,
-                None => authorities.insert(policy.role_keys()?),
-            };
+            let keys = load_once(&mut authorities, || policy.role_keys())?;
             if !keys.get(role).is_some_and(|trusted| trusted.contains(&key)) {
                 continue;
             }

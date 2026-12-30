@@ -7,7 +7,7 @@ use super::{
     },
     inventory::Page,
 };
-use crate::prelude::check_once;
+use crate::prelude::{check_once, load_once};
 use crate::profile::PUBLIC_ID;
 use crate::wire::Id;
 use anyhow::{Context, Result, ensure};
@@ -68,10 +68,7 @@ impl Archive {
                     Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))
                 });
             }
-            let view = match &inventory {
-                Some(view) => view,
-                None => inventory.insert(self.inventory(pin)?),
-            };
+            let view = load_once(&mut inventory, || self.inventory(pin))?;
             view.resolve_for(id, purpose)
         }
     }

@@ -444,27 +444,25 @@ impl<'a> Reviewer<'a> {
             PolicyMismatch.reason("receipt policy differs from admitted review policy")
         );
         let receipt_head = receipt.one("snapshot")?;
-        if self
-            .historical
-            .as_ref()
-            .is_none_or(|(head, _, _)| *head != receipt_head)
-        {
-            let cut = store.receipt_horizon(after, receipt_head)?;
-            // A controlled release needs its own historical notice scan, even
-            // for a receipt whose evaluation stopped before reaching a witness.
-            let inventory = if self.release().is_some() {
-                ReadInventory::load(store, &cut, true, |_, _| {})?
-            } else {
-                ReadInventory::for_replay()
-            };
-            self.historical = Some((receipt_head, cut, inventory));
-        }
-        let (historical_head, historical, inventory) =
-            self.historical.as_mut().expect("selected horizon");
+        let controlled = self.release().is_some();
+        let (_, historical, inventory) = match &mut self.historical {
+            Some(view) if view.0 == receipt_head => view,
+            slot => {
+                let cut = store.receipt_horizon(after, receipt_head)?;
+                // A controlled release needs its own historical notice scan, even
+                // for a receipt whose evaluation stopped before reaching a witness.
+                let inventory = if controlled {
+                    ReadInventory::load(store, &cut, true, |_, _| {})?
+                } else {
+                    ReadInventory::for_replay()
+                };
+                slot.insert((receipt_head, cut, inventory))
+            }
+        };
         let rebuilt = rebuild_receipt(
             store,
             historical,
-            *historical_head,
+            receipt_head,
             original,
             &receipt,
             inventory,

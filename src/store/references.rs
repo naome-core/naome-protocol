@@ -295,10 +295,7 @@ impl Batch<'_> {
         let purpose = self.scope.purpose;
         let limit = self.remaining + 1;
         if !local && let Some(head) = self.scope.head {
-            if self.reader.is_none() {
-                self.reader = Some(db.inventory(head)?);
-            }
-            let view = self.reader.as_ref().unwrap();
+            let view = crate::prelude::load_once(&mut self.reader, || db.inventory(head))?;
             let candidates = view.tree.borrow_mut().prefix_after(
                 view.manifest().inventory,
                 prefix,

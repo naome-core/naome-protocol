@@ -21,6 +21,17 @@ mod prelude {
     pub(crate) use std::collections::{BTreeMap, BTreeSet};
     pub(crate) type Documents = BTreeMap<Id, Document>;
 
+    /// A failed read leaves the slot empty for a retry in the same view.
+    pub(crate) fn load_once<T>(
+        slot: &mut Option<T>,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<&mut T> {
+        Ok(match slot {
+            Some(value) => value,
+            None => slot.insert(read()?),
+        })
+    }
+
     /// Store successful checks only. The caller owns the map for the lifetime
     /// of the selected inventory, policy and budget.
     pub(crate) fn check_once<K: Ord, T>(

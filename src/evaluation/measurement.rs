@@ -53,10 +53,9 @@ impl EvaluationContext<'_, '_> {
                     continue;
                 }
             }
-            let uses = match &uses {
-                Some(uses) => uses,
-                None => uses.insert(self.delegated_calibration_uses(receipt, lineage)?),
-            };
+            let uses = load_once(&mut uses, || {
+                self.delegated_calibration_uses(receipt, lineage)
+            })?;
             let mut applicable_uses = Vec::new();
             for calibration in doc.roles("calibration") {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
