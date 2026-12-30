@@ -240,7 +240,8 @@ impl InventoryReader<'_> {
             )?;
         }
         if !targets.is_empty() {
-            let warrants = calibration_warrants::CalibrationWarrants::new(docs, correction_notice);
+            let warrants =
+                calibration_warrants::CalibrationWarrants::new(&inventory, correction_notice);
             linked.extend(attestation_uses(
                 docs,
                 correction_notice,
@@ -254,16 +255,7 @@ impl InventoryReader<'_> {
                 &targets,
                 None,
                 linked,
-                |id| {
-                    warrants.users(
-                        id,
-                        correction_notice,
-                        &evidence,
-                        &identities,
-                        budget,
-                        &mut result.frontier,
-                    )
-                },
+                |id| warrants.users(id, &evidence, &identities, budget, &mut result.frontier),
             )?);
         }
         for id in affected {

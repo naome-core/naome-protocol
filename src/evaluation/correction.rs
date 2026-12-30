@@ -136,6 +136,16 @@ impl<'a> Notice<'a> {
         matches!(self.withdrawal(scope, usage), Ok(false))
     }
 
+    // A known disjoint use survives. Unresolved restrictions remain explicit
+    // for a signature and block an unconditional reliance on the same input.
+    fn effect(self, scope: &str, usage: MeasurementUse<'_>) -> Result<bool> {
+        match self.action() {
+            Some("withdraw") => self.withdrawal(scope, usage),
+            Some(_) => Ok(self.in_scope(scope)),
+            None => Ok(false),
+        }
+    }
+
     pub(crate) fn signature_challenge(
         self,
         id: Id,
@@ -144,24 +154,15 @@ impl<'a> Notice<'a> {
         if !self.0.text_field("reason").is_some_and(|s| !s.is_empty()) {
             return None;
         }
-        match self.action() {
-            Some("withdraw") => match self.withdrawal(&self.0.scope, measurement) {
-                Ok(true) => Some(Challenge::Applies),
-                Err(_) => Some(Challenge::Unknown(id)),
-                Ok(false) => None,
-            },
-            Some("challenge" | "replace") => Some(Challenge::Applies),
-            _ => None,
+        match self.effect(&self.0.scope, measurement) {
+            Ok(true) => Some(Challenge::Applies),
+            Err(_) => Some(Challenge::Unknown(id)),
+            Ok(false) => None,
         }
     }
 
     pub(crate) fn blocks_use(self, scope: &str, measurement: MeasurementUse<'_>) -> bool {
-        self.in_scope(scope)
-            && match self.action() {
-                Some("withdraw") => !self.excludes_current_withdrawal(scope, measurement),
-                Some("challenge" | "replace") => true,
-                _ => false,
-            }
+        self.effect(scope, measurement).unwrap_or(true)
     }
 
     /// Identity links transport a single calibration or its withdrawal.

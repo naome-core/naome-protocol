@@ -564,6 +564,47 @@ fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() 
 }
 
 #[test]
+fn the_challenged_calibration_use_retains_its_event_across_an_identity() -> Result<()> {
+    for (mode, interval, affected) in [
+        ("axial", [1, 1], true),
+        ("axial", [2, 2], false),
+        ("lateral", [2, 1], false),
+        ("axial", [2, 1], true),
+    ] {
+        let trial = Scenario::new()?;
+        trial.confirm_local_execution()?;
+        let a = &trial.archive;
+        let signature = fixture::sign(a, trial.correction, FOREIGN, "calibration", 1)?;
+        let withdrawal = put(
+            a,
+            Kind::Notice,
+            "North attestation scope",
+            FOREIGN,
+            json!({"action":"withdraw","reason":"calibration review","mode":mode,"interval":interval}),
+            vec![link("target", signature)],
+        )?;
+        fixture::sign(a, withdrawal, FOREIGN, "notice", 9)?;
+        let head = trial.head()?;
+        let impact = a.impact(&head, withdrawal, 1000, Some(trial.measured.policy))?;
+        assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
+        support::assert_impact(&impact, "argument", trial.measured.arguments[0], affected);
+        // The correction itself covers only the first event, even when the
+        // attestation challenge would include a later measurement.
+        support::assert_impact(&impact, "argument", trial.outside.arguments[0], false);
+        support::assert_impact(&impact, "argument", trial.repeat.arguments[0], false);
+        let report = a.assess_and_deposit_report(head.id()?, &trial.measured)?;
+        let expected = if affected {
+            Standing::Unresolved
+        } else {
+            Standing::Refuted
+        };
+        assert_eq!(report.receipt.result, Some(expected), "{mode} {interval:?}");
+        assert!(a.replay_local_assessment(report.id)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
 fn coverage_reports_a_linked_correction_with_an_unknown_interval() -> Result<()> {
     let trial = Scenario::new()?;
     let a = &trial.archive;
