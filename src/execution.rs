@@ -263,12 +263,11 @@ impl Archive {
         plan: Id,
         signature: Id,
     ) -> Result<ExecutionEvidence> {
-        self.with_read_view(|| {
-            let horizon = self.inventory_reader(head)?;
+        self.with_inventory(head, |horizon| {
             let mut bytes = ReadBudget::standard();
             let trust = ExecutionTrust::read(&horizon.read_bounded(policy, &mut bytes)?)?;
             let docs = science::load_inputs(
-                &horizon,
+                horizon,
                 &[signature],
                 crate::evaluation::MAX_EVALUATION_STEPS,
                 &mut bytes,

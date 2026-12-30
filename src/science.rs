@@ -1046,7 +1046,7 @@ impl Archive {
     ) -> Result<Calculation> {
         self.with_read_view(|| {
             ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
-            let horizon = self.inventory_reader(head)?;
+            let horizon = self.inventory(head)?;
             let mut bytes = ReadBudget::standard();
             let policy = horizon.read_bounded(policy, &mut bytes).map_err(|e| {
                 if e.is::<InventoryBudgetExceeded>() {

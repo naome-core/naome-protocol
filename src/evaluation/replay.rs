@@ -452,7 +452,7 @@ impl Archive {
         limits: ReassessmentLimits,
     ) -> Result<Reassessment> {
         debug_assert!(!self.db.is_autocommit());
-        let view = self.inventory_reader(head)?;
+        let view = self.inventory(head)?;
         let recorded = view.read(previous)?;
         let mut query = native_assessment_query(&recorded)?;
         query.budget = limits.budget.unwrap_or(query.budget);

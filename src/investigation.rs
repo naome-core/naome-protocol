@@ -42,7 +42,7 @@ impl Archive {
             Problem::Limit
         );
         self.with_writer(|| {
-            let inventory = self.inventory_reader(head)?;
+            let inventory = self.inventory(head)?;
             let mut bytes = ReadBudget::standard();
             let grants = inventory
                 .read_bounded(policy, &mut bytes)

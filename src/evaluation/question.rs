@@ -736,9 +736,8 @@ impl Archive {
         budget: usize,
         policy: Option<Id>,
     ) -> Result<QuestionView> {
-        self.with_read_view(|| {
-            self.inventory(pin)?
-                .inspect_question(question, budget, default_byte_limit(), policy)
+        self.with_inventory(pin, |view| {
+            view.inspect_question(question, budget, default_byte_limit(), policy)
         })
     }
 }

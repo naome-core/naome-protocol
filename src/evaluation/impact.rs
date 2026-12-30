@@ -24,7 +24,7 @@ impl Archive {
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Impact> {
-        self.with_read_view(|| self.inventory(pin)?.notice_impact(notice, budget, policy))
+        self.with_inventory(pin, |view| view.notice_impact(notice, budget, policy))
     }
 }
 

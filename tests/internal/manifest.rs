@@ -16,7 +16,7 @@ fn bounded_reads_charge_the_original_size_before_decoding() -> Result<()> {
     let data = public.to_string().repeat(64);
     let id = archive.blob(data.as_bytes(), public)?.id;
     let head = archive.snapshot_id("compressed", Default::default())?;
-    let view = archive.inventory_reader(head)?;
+    let view = archive.inventory(head)?;
     let full = PUBLIC.len() + data.len();
     let mut budget = ReadBudget::new(full);
     assert_eq!(view.resolve_bounded(id, &mut budget)?, data.as_bytes());
@@ -56,7 +56,7 @@ fn derived_rights_recheck_scoped_grants_with_the_same_byte_allowance() -> Result
     let shared = pair(grant, b"one", b"two")?;
     let blocked = pair(refusal, b"three", b"four")?;
     let head = archive.snapshot_id("distinct grants", Default::default())?;
-    let full = archive.inventory_reader(head)?;
+    let full = archive.inventory(head)?;
     let mut budget = ReadBudget::new(2 * grant.len());
     full.readable_bounded(shared[0], &mut budget)?;
     assert_eq!(budget.remaining(), grant.len());
@@ -83,7 +83,7 @@ fn derived_rights_recheck_scoped_grants_with_the_same_byte_allowance() -> Result
     )?;
     let peer = Archive::open(file)?;
     peer.merge_points(&archive, head, [first].into(), Default::default())?;
-    let partial = peer.inventory_reader(head)?;
+    let partial = peer.inventory(head)?;
     let mut budget = ReadBudget::new(2 * grant.len());
     partial.readable_bounded(first, &mut budget)?;
     assert!(!allows(

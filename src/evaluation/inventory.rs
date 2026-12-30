@@ -339,13 +339,8 @@ impl ReadInventory {
                 return Ok(true);
             }
             if prior.is_none() {
-                let read = match cache.as_deref_mut() {
-                    Some(cache) => cache.read(horizon, id, size),
-                    None => {
-                        Archive::read_checked(id, &mut profile_read, |key| horizon.resolve(key))
-                            .map(|(doc, _)| doc)
-                    }
-                };
+                let read =
+                    CoverageCache::read(cache.as_deref_mut(), horizon, id, size, &mut profile_read);
                 self.record_read(horizon, id, read, Some(size));
             }
             if self.notices.contains(&id) {
@@ -437,8 +432,7 @@ impl Archive {
         depth: usize,
         after: Option<RecordCursor>,
     ) -> Result<ArgumentGraph> {
-        self.with_read_view(|| {
-            let view = self.inventory(pin)?;
+        self.with_inventory(pin, |view| {
             ensure!(budget > 0, crate::store::ArchiveError::InvalidPageBudget);
             let head = view.id()?;
             let mut unsearched = BTreeSet::new();

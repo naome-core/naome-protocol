@@ -162,17 +162,17 @@ impl ReadBudget {
     }
 
     pub(crate) fn new(remaining: usize) -> Self {
-        Self {
-            remaining: Rc::new(Cell::new(remaining)),
-            ..Self::default()
-        }
+        let quota = Self::default();
+        quota.remaining.set(remaining);
+        quota
     }
 
     /// Independent verifications share the allowance, never cached authority.
     pub(crate) fn shared_allowance(&self) -> Self {
         Self {
             remaining: self.remaining.clone(),
-            ..Self::default()
+            read_policies: BTreeMap::new(),
+            profile_read: false,
         }
     }
 
@@ -484,18 +484,15 @@ impl<'a> InventoryReader<'a> {
         if purpose == "read"
             && let Some(bytes) = budget
         {
-            let allowed = if let Some(&cached) = bytes.read_policies.get(&access) {
-                cached
-            } else {
-                let allowed = match check(Some(bytes)) {
-                    Ok(()) => true,
-                    Err(e) if usage.accepts_point() && e.is::<NotVisible>() => false,
-                    Err(e) => return Err(e),
-                };
-                bytes.read_policies.insert(access, allowed);
-                allowed
-            };
-            ensure!(allowed, NotVisible("use withheld"));
+            let quota = bytes.shared_allowance();
+            let allowed = check_once(bytes.read_policies.entry(access), || {
+                match check(Some(&quota)) {
+                    Ok(()) => Ok(true),
+                    Err(e) if usage.accepts_point() && e.is::<NotVisible>() => Ok(false),
+                    Err(e) => Err(e),
+                }
+            })?;
+            ensure!(*allowed, NotVisible("use withheld"));
         } else {
             check(budget.as_deref())?;
         }
@@ -605,13 +602,18 @@ impl Archive {
         pin: impl Into<Inventory<'a>>,
     ) -> Result<InventoryReader<'a>> {
         match pin.into() {
-            Inventory::Head(head) => self.inventory_reader(head),
+            Inventory::Head(head) => Ok(InventoryReader::paged(self, self.active_manifest(head)?)),
             Inventory::Snapshot(snapshot) => Ok(InventoryReader::materialized(self, snapshot)),
         }
     }
 
-    pub(crate) fn inventory_reader(&self, head: Id) -> Result<InventoryReader<'_>> {
-        Ok(InventoryReader::paged(self, self.active_manifest(head)?))
+    /// Keep pin resolution, candidate selection and evidence reads in one transaction.
+    pub(crate) fn with_inventory<'a, T>(
+        &'a self,
+        pin: impl Into<Inventory<'a>>,
+        inspect: impl FnOnce(&InventoryReader<'a>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_read_view(|| inspect(&self.inventory(pin)?))
     }
 
     /// Store the manifest for later replay. A prior withdrawal returns

@@ -1290,9 +1290,7 @@ fn dispatch(command: ArchiveCommand, out: Output, parser: &mut clap::Command) ->
                 Some(pin) => {
                     let head = db.resolve_head_ref(&pin)?;
                     let scope = db.references(Some(head), "read");
-                    let report = db
-                        .inventory_reader(head)?
-                        .replay(scope.resolve(&args.receipt)?)?;
+                    let report = db.inventory(head)?.replay(scope.resolve(&args.receipt)?)?;
                     (scope, report, out)
                 }
                 None => {

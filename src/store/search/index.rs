@@ -301,7 +301,7 @@ impl Archive {
     /// root and replaces even a damaged physical copy of a regenerated page.
     pub fn index_search(&self, head: Id, rebuild: bool) -> Result<SearchIndexReport> {
         self.with_writer(|| {
-            let view = self.inventory_reader(head)?;
+            let view = self.inventory(head)?;
             let (backlinks, limited) = view.search_coverage()?;
             let reverse = backlinks.is_none();
             let mut tree = Tree::search(&self.db);
@@ -350,7 +350,7 @@ impl Archive {
                     root,
                     records,
                 }) => {
-                    let prior = self.inventory_reader(base)?;
+                    let prior = self.inventory(base)?;
                     for id in records {
                         if !prior.contains(id)? {
                             add(id)?;

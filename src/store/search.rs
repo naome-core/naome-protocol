@@ -205,8 +205,7 @@ impl Archive {
     ) -> Result<super::Page> {
         ensure!(budget > 0, super::ArchiveError::InvalidPageBudget);
         let filter = filter.local()?;
-        self.with_read_view(|| {
-            let view = self.inventory(pin)?;
+        self.with_inventory(pin, |view| {
             let mut page = super::Page {
                 head: view.id()?,
                 ids: vec![],
@@ -243,8 +242,7 @@ impl Archive {
             filter: serde_json::from_value(filter)?,
             ..*query
         };
-        self.with_read_view(|| {
-            let view = self.inventory_reader(head)?;
+        self.with_inventory(head, |view| {
             let bytes = ReadBudget::new(query.byte_limit);
             let (backlinks, mut limited) = view.search_coverage()?;
             let prior = if let Some(since) = query.since {
@@ -254,7 +252,7 @@ impl Archive {
                     || self
                         .custody_head_if_present(since)?
                         .is_none_or(|h| h.limited());
-                Some((self.inventory_reader(since)?, bytes.shared_allowance()))
+                Some((self.inventory(since)?, bytes.shared_allowance()))
             } else {
                 None
             };
@@ -287,7 +285,7 @@ impl Archive {
                 (None, SearchIndex::Bypassed)
             };
             let mut plan = Planner {
-                view: &view,
+                view,
                 root,
                 tree,
                 backlinks,

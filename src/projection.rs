@@ -319,8 +319,7 @@ impl Archive {
         budget: usize,
     ) -> Result<crate::science::Calculation> {
         use crate::science::Problem::{ConclusionMismatch, Invalid};
-        self.with_read_view(|| {
-            let view = self.inventory_reader(head)?;
+        self.with_inventory(head, |view| {
             let mut bytes = ReadBudget::standard();
             let doc = view.read_bounded(projection, &mut bytes)?;
             ensure!(
@@ -341,7 +340,7 @@ impl Archive {
             let proof = doc.raw_field("preserves")?;
             let method = Id::deserialize(&proof["method"]).context(Invalid)?;
             let (expected, result) =
-                doc.disclosure_proof(&view, method, &policy, budget, &mut bytes)?;
+                doc.disclosure_proof(view, method, &policy, budget, &mut bytes)?;
             ensure!(proof == &expected, ConclusionMismatch);
             Ok(result)
         })

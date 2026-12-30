@@ -14,7 +14,7 @@ impl Archive {
         let mut objects = BTreeSet::new();
         let mut withheld = BTreeSet::new();
         for &head in &parents {
-            let reader = self.inventory_reader(head)?;
+            let reader = self.inventory(head)?;
             let manifest = reader.manifest();
             limits.charge(manifest.bytes()?.len())?;
             manifest.pages(
@@ -175,7 +175,7 @@ mod tests {
         archive.blob(bytes, public)?;
         assert!(archive.custody_resolve(source, member, "read").is_err());
         assert!(archive.resolve(source, member, "read").is_err());
-        assert!(archive.inventory_reader(source)?.readable(member).is_err());
+        assert!(archive.inventory(source)?.readable(member).is_err());
         assert_eq!(
             archive
                 .question(source, question, 16, None)?

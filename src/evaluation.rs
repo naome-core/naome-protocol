@@ -1320,7 +1320,7 @@ impl Archive {
         validate_query(query)?;
         let mut inventory = ReadInventory::default();
         debug_assert!(!self.db.is_autocommit());
-        let horizon = self.inventory_reader(head)?;
+        let horizon = self.inventory(head)?;
         if let Some(cache) = cache.as_deref_mut() {
             cache.begin(self)?;
         }
