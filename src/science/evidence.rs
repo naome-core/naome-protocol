@@ -575,9 +575,8 @@ impl Evidence<'_> {
                 );
                 ensure!(engine.grants.custody, "no acquisition trust basis");
                 if self.initial {
-                    self.receipt.check(
+                    self.receipt.pass(
                         "acquisition policy",
-                        Status::Pass,
                         "accepted local custody provenance under the pinned policy",
                         &[release],
                     );

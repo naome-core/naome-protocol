@@ -1105,6 +1105,7 @@ pub(crate) struct BoundRule<'a> {
     argument: &'a Document,
     id: Id,
     checker: Option<Rc<definition::Checker>>,
+    goal: Option<term::Goal<'a>>,
 }
 
 impl Grants {
@@ -1186,7 +1187,7 @@ pub(crate) fn bind_rule<'a>(
     if argument.calibrated() || claim.score_only() {
         check_record(evidence_rule.is_some() && report.is_none())?;
     }
-    if let Some(goal) = goal {
+    if let Some(goal) = &goal {
         check_record(evidence_rule.is_none() && report.is_none())?;
         engine.data_fields(claim, &["predicate", goal.name])?;
     } else if let Some(bound) = evidence_rule {
@@ -1214,6 +1215,7 @@ pub(crate) fn bind_rule<'a>(
         argument,
         id,
         checker,
+        goal,
     })
 }
 
@@ -1244,16 +1246,10 @@ pub(crate) fn evaluate(
     trace: &mut Trace,
     mut review: impl FnMut(&mut Trace, Id, &str, Id, &str) -> Result<Id>,
 ) -> Result<(Calculation, Warrants, Requirements)> {
-    let BoundRule {
-        engine,
-        program,
-        argument,
-        id,
-        checker,
-    } = bound;
-    let mut engine = engine.reading(reader);
+    let mut engine = bound.engine.reading(reader);
     let claim = engine.target;
-    let program = program.as_ref();
+    let (argument, id) = (bound.argument, bound.id);
+    let program = &bound.program;
     let mut reports = Vec::new();
     let mut warrants = Warrants::default();
     let result = if claim.report_rule() {
@@ -1261,54 +1257,43 @@ pub(crate) fn evaluate(
         Value::Truth { value: true }
     } else if let Some(predicate) = program.signature.predicate.as_deref() {
         let receipt = &mut trace.receipt;
+        let binding = |e: &Link| matches!(e.role.as_str(), RULE_ROLE | "claim");
         check_record(
             argument
                 .inputs
                 .iter()
-                .filter(|e| e.role == RULE_ROLE || e.role == "claim")
-                .all(|e| e.qualifier.is_empty()),
+                .all(|e| !binding(e) || e.qualifier.is_empty()),
         )?;
         let mut roles = BTreeMap::new();
         let mut used = Vec::new();
-        for (index, correction) in corrections
-            .iter()
-            .copied()
-            .map(Some)
-            .chain(corrections.is_empty().then_some(None))
-            .enumerate()
-        {
+        // An uncorrected rule still contributes one unconditional case.
+        for index in 0..corrections.len().max(1) {
             let mut evidence = evidence::Evidence {
                 predicate,
                 argument,
                 id,
                 receipt,
-                correction,
+                correction: corrections.get(index).copied(),
                 initial: index == 0,
                 roles: &mut roles,
                 ranges: None,
                 score: None,
             };
             let value = engine.run(program, &[], 0, Some(&mut evidence))?;
+            let observed = |source| engine.trace.sources.contains(&(id, source));
             for original in std::mem::take(&mut engine.contexts) {
-                ensure!(
-                    engine.trace.sources.contains(&(id, original)),
-                    UnboundEvidence(original)
-                );
+                ensure!(observed(original), UnboundEvidence(original));
             }
             let result = value.standing()?;
             check_record(!claim.score_only() || evidence.score.is_some())?;
-            // Every correction runs the same statically bound program, with
-            // the same operand roles. Reject even an alias of a checked record
-            // if it was supplied in an unused role.
-            if index == 0 {
+            if evidence.initial {
                 let strict = argument.calibrated() || claim.has_role(EVIDENCE_RULE_ROLE);
+                // bind_role has already checked the complete (target, qualifier)
+                // set against the claim. An alias in an unused role still fails.
                 let check = |edge: &Link| {
-                    let targets = evidence.roles.get(&edge.role);
-                    let source = edge.target;
-                    (targets.is_some_and(|ids| ids.contains(&source))
-                        && engine.trace.sources.contains(&(id, source)))
-                    .then_some(())
-                    .context(UnboundEvidence(source))
+                    (evidence.roles.contains_key(&edge.role) && observed(edge.target))
+                        .then_some(())
+                        .context(UnboundEvidence(edge.target))
                 };
                 if strict {
                     let measured = claim.measures();
@@ -1321,13 +1306,13 @@ pub(crate) fn evaluate(
                     }
                 }
                 let outcome = argument.outcome_test();
+                let recorded = &predicate.observations.recorded;
                 for edge in &argument.inputs {
-                    if strict && !matches!(edge.role.as_str(), RULE_ROLE | "claim") {
+                    if strict && !binding(edge) {
                         ensure!(edge.qualifier.is_empty(), UnboundEvidence(edge.target));
                         check(edge)?;
                         used.push(edge.target);
-                    } else if outcome(edge) || predicate.observations.recorded.contains(&edge.role)
-                    {
+                    } else if outcome(edge) || recorded.contains(&edge.role) {
                         check(edge)?;
                     }
                 }
@@ -1351,11 +1336,11 @@ pub(crate) fn evaluate(
         engine.apply_argument(
             program,
             argument,
-            checker.as_deref(),
+            bound.checker.as_deref(),
             |profile, name, witness, role| review(trace, profile, name, witness, role),
         )?
     };
-    if checker.is_some() {
+    if bound.checker.is_some() {
         let output = program.signature.output.context(Incompatible)?;
         let expected =
             engine.reported(output, argument.raw_field("result").context(Invalid)?, 0)?;
@@ -1372,7 +1357,7 @@ pub(crate) fn evaluate(
                 || !trace.assumptions.is_empty(),
             UnboundEvidence(id)
         );
-    } else if let Some(goal) = claim.formal_goal()? {
+    } else if let Some(goal) = bound.goal {
         let actual = program.signature.output.context(Incompatible)?;
         check_type(goal.schema.is_none_or(|id| id == actual))?;
         let expected = engine.literal(actual, goal.value)?;
