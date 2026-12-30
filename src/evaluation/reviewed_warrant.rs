@@ -136,10 +136,21 @@ impl Receipt {
         inventory: &super::ReadInventory,
     ) -> BTreeSet<(Id, &'static str, Id)> {
         let mut siblings = BTreeSet::new();
-        let mut receipts = BTreeSet::from([receipt]);
         let mut excluded_reviews = BTreeSet::new();
-        let mut pending = Vec::new();
-        let mut collect = |transcript: &Receipt, pending: &mut Vec<Id>| {
+        let docs = &inventory.documents;
+        let mut receipts = crate::store::BreadthFirst::new([receipt]);
+        while let Some((id, _)) = receipts.pop() {
+            let nested;
+            let transcript = if id == receipt {
+                self
+            } else if let Some(doc) = docs.get(&id)
+                && let Ok(Some(report)) = super::replay::ReportedAssessment::delegated(doc)
+            {
+                nested = report.receipt;
+                &nested
+            } else {
+                continue;
+            };
             for view in transcript.arguments().flatten() {
                 let proof = view.proof;
                 if !view.branches
@@ -148,17 +159,14 @@ impl Receipt {
                 {
                     continue;
                 }
-                let Some(doc) = inventory.documents.get(&proof.argument) else {
+                let Some(doc) = docs.get(&proof.argument) else {
                     continue;
                 };
                 if proof.basis == Some(super::WarrantBasis::Delegated) {
-                    if let Ok(original) = doc.one("receipt") {
-                        pending.push(original);
-                    }
+                    receipts.extend(doc.one(super::usage::RECEIPT).ok());
                     continue;
                 }
-                let Some(reviews) =
-                    ReviewDependencies::from_argument(proof.argument, doc, &inventory.documents)
+                let Some(reviews) = ReviewDependencies::from_argument(proof.argument, doc, docs)
                 else {
                     continue;
                 };
@@ -173,18 +181,9 @@ impl Receipt {
                     }
                 }
             }
-        };
-        collect(self, &mut pending);
-        while let Some(id) = pending.pop() {
-            if receipts.insert(id)
-                && let Some(doc) = inventory.documents.get(&id)
-                && let Ok(Some(report)) = super::replay::ReportedAssessment::delegated(doc)
-            {
-                collect(&report.receipt, &mut pending);
-            }
         }
-        for id in receipts {
-            if let Some(doc) = inventory.documents.get(&id) {
+        for id in receipts.seen {
+            if let Some(doc) = docs.get(&id) {
                 for witness in doc
                     .roles("source-witness")
                     .filter(|id| excluded_reviews.contains(id))

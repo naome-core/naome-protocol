@@ -377,7 +377,7 @@ fn trace_notice_impact(
         }
         // Only a mixed withdrawal needs to distinguish which other targets
         // are reachable. Search the already bounded inventory without I/O.
-        let inputs = active_inputs(vec![id], lookup);
+        let inputs = active_inputs([id], lookup);
         initial.intersection(&inputs).copied().all(excludes)
     };
     let mut dependents = BTreeMap::<Id, Vec<(Id, bool)>>::new();

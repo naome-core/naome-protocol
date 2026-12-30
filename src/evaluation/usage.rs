@@ -165,7 +165,7 @@ impl RecordedUses {
             if !doc.has_transcript() {
                 continue;
             }
-            let inputs = active_inputs(doc.roles("argument").collect(), lookup);
+            let inputs = active_inputs(doc.roles("argument"), lookup);
             if inputs.iter().any(|id| selected.roles.contains_key(id)) {
                 let copies = doc
                     .roles("dependency")
@@ -263,8 +263,7 @@ impl<'a, F: Fn(Id) -> Option<&'a Document>> EvidenceUse<'a, F> {
                 .iter()
                 .filter_map(|&id| lookup(id))
                 .chain([*statement])
-                .flat_map(|doc| doc.roles("source-input"))
-                .collect();
+                .flat_map(|doc| doc.roles("source-input"));
             active_inputs(roots, lookup)
         });
         Some((
@@ -302,18 +301,16 @@ impl<'a, F: Fn(Id) -> Option<&'a Document>> EvidenceUse<'a, F> {
 
 /// Search only the active links of an already bounded, in-memory inventory.
 pub(super) fn active_inputs<'a>(
-    mut pending: Vec<Id>,
+    roots: impl IntoIterator<Item = Id>,
     lookup: impl Fn(Id) -> Option<&'a Document>,
 ) -> IdSet {
-    let mut visited = BTreeSet::new();
-    while let Some(input) = pending.pop() {
-        if visited.insert(input)
-            && let Some(doc) = lookup(input)
-        {
-            pending.extend(doc.active_links().map(|edge| edge.target));
+    let mut walk = crate::store::BreadthFirst::new(roots);
+    while let Some((id, _)) = walk.pop() {
+        if let Some(doc) = lookup(id) {
+            walk.extend(doc.active_links().map(|edge| edge.target));
         }
     }
-    visited
+    walk.seen
 }
 
 impl<'a> MeasurementUse<'a> {
