@@ -81,8 +81,11 @@ struct FoldArgs {
 }
 
 impl FoldArgs {
-    fn columns(&self) -> impl Iterator<Item = &usize> {
-        std::iter::once(&self.sequence).chain(&self.aligned)
+    fn slots(&self) -> impl Iterator<Item = &usize> {
+        [&self.initial, &self.sequence]
+            .into_iter()
+            .chain(&self.aligned)
+            .chain(&self.args)
     }
 }
 
@@ -144,13 +147,22 @@ impl Step {
         }
     }
 
+    /// A pure operation needs a value for its operand. Unknown values
+    /// retain the output type, but cannot select a member or decide a test.
+    fn unary(
+        input: usize,
+        output: Option<Id>,
+        apply: impl Fn(&Engine<'_>, &Value) -> Result<Value> + 'static,
+    ) -> Self {
+        Self::new(output, move |engine, f| match &f.values[input] {
+            Value::Unknown => Ok(Value::Unknown),
+            v => apply(engine, v),
+        })
+    }
+
     fn member(group: usize, index: usize, kind: Id) -> Self {
-        Self::new(Some(kind), move |engine, frame| {
-            let item = &frame.values[group];
-            if *item == Value::Unknown {
-                return Ok(Value::Unknown);
-            }
-            engine.group(item)?.get(index).cloned().context(Invalid)
+        Self::unary(group, Some(kind), move |e, v| {
+            e.group(v)?.get(index).cloned().context(Invalid)
         })
     }
 }
@@ -417,11 +429,7 @@ impl Body {
                             && (fold.aligned.is_empty()
                                 || arity.permits(2 + fold.aligned.len() + count)),
                     )?;
-                    fold.args
-                        .iter()
-                        .chain(fold.columns())
-                        .try_for_each(&mut mark)?;
-                    mark(&fold.initial)?;
+                    fold.slots().try_for_each(mark)?;
                 }
             }
             // The score is a separate output. It supplies no operand or premise.
@@ -751,21 +759,17 @@ impl Engine<'_> {
             Length { sequence } => {
                 let (quantity, ty) = bind("result-kind")?;
                 ty.dimensionless()?;
-                Step::new(Some(quantity), move |e, f| {
-                    let group = &f.values[sequence];
-                    if *group == Unknown {
-                        return Ok(Unknown);
-                    }
+                Step::unary(sequence, Some(quantity), move |e, seq| {
+                    let length = e.group(seq)?.len();
                     Ok(Value::normalized(
                         quantity,
-                        Fraction::integer(e.group(group)?.len() as i128),
+                        Fraction::integer(length as i128),
                     ))
                 })
-                .requiring(
-                    kind(sequence).is_some_and(|id| matches!(self.types[&id], Type::Sequence(_))),
-                )
+                .requiring(kind(sequence).is_some_and(|id| self.types[&id].item().is_ok()))
             }
-            Add(b) | Subtract(b) | Multiply(b) | Divide(b) => {
+            Add(b) | Subtract(b) | Multiply(b) | Divide(b) | Equal(b) | Greater(b) | And(b)
+            | Or(b) => {
                 let quantity = if matches!(op, Multiply(_) | Divide(_)) {
                     let (id, ty) = bind("result-kind")?;
                     check_type(ty.scalar()?.1.is_none())?;
@@ -774,69 +778,41 @@ impl Engine<'_> {
                     None
                 };
                 Step::checked(|| {
-                    let out = self.arithmetic_kind(
-                        &op,
-                        kind(b.left).context(Incompatible)?,
-                        kind(b.right).context(Incompatible)?,
-                        quantity,
-                    )?;
-                    let divide = matches!(op, Divide(_));
-                    let subtract = matches!(op, Subtract(_));
-                    Ok(Step::new(Some(out), move |_, f| {
+                    let output = self.binary_type(&op, kind(b.left), kind(b.right), quantity)?;
+                    Ok(Step::new(output, move |e, f| {
                         let (l, r) = (&f.values[b.left], &f.values[b.right]);
                         if *l == Unknown || *r == Unknown {
-                            if divide && *r != Unknown {
+                            // Even an unknown numerator cannot justify a known zero divisor.
+                            if matches!(op, Divide(_)) && *r != Unknown {
                                 ensure!(r.number()?.1 != Fraction::ZERO, Arithmetic);
                             }
                             return Ok(Unknown);
                         }
-                        let (x, y) = (l.number()?.1, r.number()?.1);
-                        let value = if quantity.is_none() {
-                            x.plus(y, subtract)?
-                        } else {
-                            x.product(y, divide)?
+                        if let Some(kind) = output {
+                            let (x, y) = (l.number()?.1, r.number()?.1);
+                            let value = match op {
+                                Add(_) | Subtract(_) => x.plus(y, matches!(op, Subtract(_)))?,
+                                _ => x.product(y, matches!(op, Divide(_)))?,
+                            };
+                            return Ok(Value::normalized(kind, value));
+                        }
+                        let value = match op {
+                            Equal(_) => e.same(l, r)?,
+                            Greater(_) => l.number()?.1 > r.number()?.1,
+                            And(_) => l.truth()? && r.truth()?,
+                            _ => l.truth()? || r.truth()?,
                         };
-                        Ok(Value::normalized(out, value))
+                        Ok(Truth { value })
                     }))
                 })?
             }
-            Equal(b) | Greater(b) | And(b) | Or(b) => {
-                let valid = kind(b.left) == kind(b.right)
-                    && match (kind(b.left).map(|id| &self.types[&id]), &op) {
-                        (Some(Type::Structure(_) | Type::Sequence(_)), Equal(_)) => false,
-                        (_, Equal(_))
-                        | (Some(Type::Quantity(..)), Greater(_))
-                        | (None, And(_) | Or(_)) => true,
-                        _ => false,
-                    };
-                Step::new(None, move |e, f| {
-                    let (l, r) = (&f.values[b.left], &f.values[b.right]);
-                    if *l == Unknown || *r == Unknown {
-                        return Ok(Unknown);
-                    }
-                    let value = match op {
-                        Equal(_) => e.same(l, r)?,
-                        Greater(_) => l.number()?.1 > r.number()?.1,
-                        And(_) => l.truth()? && r.truth()?,
-                        _ => l.truth()? || r.truth()?,
-                    };
-                    Ok(Truth { value })
-                })
-                .requiring(valid)
-            }
-            IsInteger { input } => Step::new(None, move |_, f| {
-                let v = &f.values[input];
-                if *v == Unknown {
-                    return Ok(Unknown);
-                }
+            IsInteger { input } => Step::unary(input, None, |_, v| {
                 let [_, d] = v.number()?.1.into();
                 Ok(Truth { value: d == 1 })
             })
             .requiring(kind(input).is_some_and(|id| matches!(self.types[&id], Type::Quantity(..)))),
-            Not { input } => Step::new(None, move |_, f| {
-                Ok(Value::decision(f.values[input].condition()?.map(|v| !v)))
-            })
-            .requiring(kind(input).is_none()),
+            Not { input } => Step::unary(input, None, |_, v| Ok(Truth { value: !v.truth()? }))
+                .requiring(kind(input).is_none()),
             Choose { condition, yes, no } => Step::new(kind(yes), move |_, f| {
                 Ok(match f.values[condition].condition()? {
                     Some(true) => f.values[yes].clone(),
@@ -852,11 +828,8 @@ impl Engine<'_> {
             Fold(fold) => {
                 let program = self.import_function(link("function")?, depth)?;
                 check_type(program.signature.output.is_some())?;
-                let mut slots = vec![fold.initial];
-                slots.extend(fold.columns());
-                let columns = slots.len() - 1;
-                slots.extend(fold.args);
-                self.bind_call(program, steps, slots, columns)?
+                let slots = fold.slots().copied().collect();
+                self.bind_call(program, steps, slots, 1 + fold.aligned.len())?
             }
         })
     }
@@ -923,7 +896,27 @@ impl Engine<'_> {
         })
     }
 
-    fn arithmetic_kind(&self, op: &Op, a: Id, b: Id, output: Option<Id>) -> Result<Id> {
+    fn binary_type(
+        &self,
+        op: &Op,
+        left: Option<Id>,
+        right: Option<Id>,
+        output: Option<Id>,
+    ) -> Result<Option<Id>> {
+        if matches!(op, Equal(_) | Greater(_) | And(_) | Or(_)) {
+            check_type(
+                left == right
+                    && match (op, left.map(|id| &self.types[&id])) {
+                        (Equal(_), Some(Type::Structure(_) | Type::Sequence(_))) => false,
+                        (Equal(_), _)
+                        | (Greater(_), Some(Type::Quantity(..)))
+                        | (And(_) | Or(_), None) => true,
+                        _ => false,
+                    },
+            )?;
+            return Ok(None);
+        }
+        let (a, b) = (left.context(Incompatible)?, right.context(Incompatible)?);
         let (dim_a, delta_a) = self.types[&a].scalar()?;
         let (dim_b, delta_b) = self.types[&b].scalar()?;
         if let Some(kind) = output {
@@ -932,16 +925,16 @@ impl Engine<'_> {
             let mut expected = dim_a.as_ref().clone();
             expected.add(dim_b, if matches!(op, Divide(_)) { -1 } else { 1 })?;
             check_type(&expected == dim.as_ref())?;
-            return Ok(kind);
+            return Ok(output);
         }
         let sub = matches!(op, Subtract(_));
-        Ok(match (delta_a, delta_b) {
+        Ok(Some(match (delta_a, delta_b) {
             (None, None) if a == b => a,
             (Some(d), None) if b == d => a,
             (None, Some(d)) if a == d && !sub => b,
             (Some(d), Some(_)) if a == b && sub => d,
             _ => bail!(Incompatible),
-        })
+        }))
     }
 
     pub(super) fn group(&self, value: &Value) -> Result<&Rc<Vec<Value>>> {
