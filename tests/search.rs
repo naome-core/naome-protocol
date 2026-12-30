@@ -1342,6 +1342,22 @@ fn cli_rejects_the_pre_index_layout_without_adopting_it() -> Result<()> {
     assert_eq!(before, std::fs::read(&path)?);
     cli.reject(&["index", "--rebuild"], "unsupported_archive_schema")?;
     assert_eq!(before, std::fs::read(&path)?);
+    let destination = dir.path().join("receiver.nao");
+    let receiver = cli::Cli(&destination, dir.path());
+    let pin = Archive::open(&destination)?
+        .snapshot_id("receiver", Default::default())?
+        .to_string();
+    let unchanged = std::fs::read(&destination)?;
+    cli.reject(&["open", &pin], "unsupported_archive_schema")?;
+    for _ in 0..2 {
+        let error = receiver.reject(
+            &["merge", "--source", "previous.nao", &pin],
+            "unsupported_archive_schema",
+        )?;
+        assert_eq!(error["effect"], "none");
+        assert_eq!(before, std::fs::read(&path)?);
+        assert_eq!(unchanged, std::fs::read(&destination)?);
+    }
     Ok(())
 }
 
@@ -1397,14 +1413,24 @@ fn cli_reports_scans_index_and_navigation_with_typed_failures() -> Result<()> {
     let local = cli::data(&inventory(&[], query["filter"].clone())?)?;
     assert_eq!(local["ids"][0], page["data"]["hits"][0]["id"]);
     let record = local["after"].as_str().unwrap();
-    assert_eq!(
-        cli::failure(&search(&["--after", record], query.clone())?)?["code"],
-        "invalid_search_cursor"
-    );
-    assert_eq!(
-        cli::failure(&inventory(&["--after", after], query["filter"].clone())?)?["code"],
-        "invalid_search_cursor"
-    );
+    // The cursor family is checked before stdin. A pipe writer can race
+    // the early exit and lose the diagnostic this test needs to verify.
+    let mismatched = |args: &[&str]| -> Result<()> {
+        let error = cli.reject(args, "invalid_search_cursor")?;
+        assert_eq!(error["effect"], "none");
+        assert_eq!(error["next_action"], "restart_record_scan");
+        Ok(())
+    };
+    mismatched(&["search", "-", "--after", record])?;
+    mismatched(&[
+        "search",
+        "--inventory",
+        "1",
+        "--filter",
+        "-",
+        "--after",
+        after,
+    ])?;
     let hidden_link = json!({"any":[{"all":[]},{"not":{"link":{"direction":"out"}}}]});
     assert_eq!(
         cli::failure(&inventory(&[], hidden_link)?)?["code"],
