@@ -363,23 +363,14 @@ impl<'a> InventoryReader<'a> {
 
     /// Check the grant and stored length before fetching any bytes of an ordered chunk.
     pub(crate) fn chunk_reader(&self, usage: AccessUse<'_>) -> impl Fn(Id, u64) -> Result<Vec<u8>> {
-        use crate::payload::PayloadCheckOutcome::{
-            InputUnavailable, IntegrityMismatch, InvalidDescriptor,
-        };
+        use crate::payload::PayloadCheckOutcome::{InputUnavailable, InvalidDescriptor};
         move |id, remaining| {
             ensure!(!id.is_record(), InvalidDescriptor);
             self.archive.with_read_view(|| {
                 self.authorize(id, usage).context(InputUnavailable)?;
-                ensure!(
-                    self.archive.size(id).context(InputUnavailable)? as u64 <= remaining,
-                    IntegrityMismatch
-                );
-                let (bytes, _) = self
-                    .archive
-                    .raw_catalog_bytes(id)
-                    .map_err(crate::payload::input_error)?
-                    .context(InputUnavailable)?;
-                Ok(bytes)
+                let bytes = ReadBudget::new(remaining.try_into().unwrap_or(usize::MAX));
+                self.read_payload(id, &bytes)
+                    .map_err(crate::payload::input_error)
             })
         }
     }
@@ -442,10 +433,9 @@ impl<'a> InventoryReader<'a> {
 
     /// The caller has just verified the grant in this read view.
     pub(super) fn read_payload(&self, id: Id, budget: &ReadBudget) -> Result<Vec<u8>> {
-        budget.charge(self.archive.size(id)?)?;
         Ok(self
             .archive
-            .raw_catalog_bytes(id)?
+            .catalog_read(id, Some(budget))?
             .context(NotVisible("unavailable"))?
             .0)
     }

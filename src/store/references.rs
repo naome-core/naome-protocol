@@ -335,8 +335,9 @@ impl Batch<'_> {
                     .context(ArchiveError::ArchiveReadFailed)?;
                 self.bytes.charge(db.size(access)?)?;
                 db.check_access(access, "read")?;
-                self.bytes.charge(db.size(id)?)?;
-                db.raw(id)?.context(NotVisible("unavailable"))?;
+                // The candidate query excluded point-only members in this read view.
+                db.catalog_read(id, Some(&self.bytes))?
+                    .context(NotVisible("unavailable"))?;
                 Ok(())
             })
         }

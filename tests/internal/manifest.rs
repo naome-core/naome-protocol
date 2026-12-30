@@ -9,6 +9,37 @@ use anyhow::Result;
 use serde_json::json;
 
 #[test]
+fn bounded_reads_charge_the_original_size_before_decoding() -> Result<()> {
+    use crate::store::{InventoryBudgetExceeded, ReadBudget};
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let data = public.to_string().repeat(64);
+    let id = archive.blob(data.as_bytes(), public)?.id;
+    let head = archive.snapshot_id("compressed", Default::default())?;
+    let view = archive.inventory_reader(head)?;
+    let full = PUBLIC.len() + data.len();
+    let mut budget = ReadBudget::new(full);
+    assert_eq!(view.resolve_bounded(id, &mut budget)?, data.as_bytes());
+    assert_eq!(budget.remaining(), 0);
+
+    // A truncated encoding cannot make an attempted read cheaper. If its
+    // original length exceeds the allowance, do not attempt to decode it.
+    archive
+        .db
+        .execute("UPDATE objects SET data=x'ff' WHERE id=?", [id])?;
+    for (limit, exhausted) in [(full - 1, true), (full, false)] {
+        let mut budget = ReadBudget::new(limit);
+        let error = view.resolve_bounded(id, &mut budget).unwrap_err();
+        assert_eq!(error.is::<InventoryBudgetExceeded>(), exhausted);
+        assert_eq!(
+            budget.remaining(),
+            if exhausted { data.len() - 1 } else { 0 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn derived_rights_recheck_scoped_grants_with_the_same_byte_allowance() -> Result<()> {
     use crate::{
         profile::allows,

@@ -57,7 +57,11 @@ pub enum PayloadCheckOutcome {
 }
 
 pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
-    let outcome = if error.is::<crate::wire::IdentityMismatch>() {
+    // At this point the caller's budget covers the whole declared length.
+    // A block exceeding the remaining extent contradicts the descriptor.
+    let outcome = if error.is::<crate::wire::IdentityMismatch>()
+        || error.is::<crate::store::InventoryBudgetExceeded>()
+    {
         PayloadCheckOutcome::IntegrityMismatch
     } else {
         PayloadCheckOutcome::InputUnavailable

@@ -608,13 +608,25 @@ impl Archive {
     }
 
     fn raw_catalog_bytes(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
+        self.catalog_read(id, None)
+    }
+
+    fn catalog_read(&self, id: Id, budget: Option<&ReadBudget>) -> Result<Option<(Vec<u8>, Id)>> {
+        // SQLite evaluates CASE lazily. Test the original length before returning
+        // the blob, including when a large logical object occupies a small row.
         let mut query = self.db.prepare_cached(
-            "SELECT data,unpacked,access FROM objects WHERE id=? AND data IS NOT NULL",
+            "SELECT CASE WHEN ?2 IS NULL OR bytes<=?2 THEN data END,unpacked,access,bytes
+             FROM (SELECT data,unpacked,access,coalesce(unpacked,length(data)) AS bytes
+                   FROM objects WHERE id=?1 AND data IS NOT NULL)",
         )?;
-        let mut rows = query.query([id])?;
+        let limit = budget.map(|b| b.remaining().min(i64::MAX as usize) as i64);
+        let mut rows = query.query(params![id, limit])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
+        if let Some(budget) = budget {
+            budget.charge(row.get::<_, i64>(3)?.try_into()?)?;
+        }
         let bytes = packing::object(row)?.context(ArchiveError::InvalidObject)?;
         id.verify(&bytes)?;
         Ok(Some((bytes.into_owned(), row.get(2)?)))
