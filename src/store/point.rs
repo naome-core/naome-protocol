@@ -9,7 +9,6 @@ use super::{
 };
 use crate::prelude::check_once;
 use crate::profile::PUBLIC_ID;
-use crate::store::scalar;
 use crate::wire::Id;
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
@@ -17,6 +16,18 @@ use rusqlite::params;
 impl Archive {
     pub(super) fn point_only(&self, id: Id) -> Result<bool> {
         self.exists("SELECT 1 FROM objects WHERE point_only AND id=?", [id])
+    }
+
+    /// Exchange checks each member and policy separately against its proof.
+    /// Ordinary reads check the member together with the whole grant chain.
+    pub(super) fn requires_point(&self, head: Id, member: Id, grant: Option<Id>) -> Result<bool> {
+        self.exists(
+            "WITH binding(member,check_point) AS (VALUES (?2,1),(?3,1),(?4,0))
+             SELECT 1 FROM binding b WHERE b.member IS NOT NULL AND (
+                EXISTS(SELECT 1 FROM archive_omissions WHERE head=?1 AND member=b.member) OR
+                (b.check_point AND EXISTS(SELECT 1 FROM objects WHERE id=b.member AND point_only)))",
+            params![head, member, grant, grant.map(|_| *PUBLIC_ID)],
+        )
     }
 
     /// The binding proof differs for an isolated point and a complete
@@ -95,14 +106,7 @@ impl InventoryReader<'_> {
         point_read: bool,
         enclosing: bool,
     ) -> Result<()> {
-        let db = &self.archive.db;
-        let scoped = scalar::<bool>(
-            db,
-            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?1 AND member IN (?2,?3,?4))
-             OR EXISTS(SELECT 1 FROM objects WHERE point_only AND id IN (?2,?3))",
-            params![head, id, access, *PUBLIC_ID],
-        )?;
-        if scoped {
+        if self.archive.requires_point(head, id, Some(access))? {
             ensure!(
                 point_read && self.archive.point_access(head, id)? == Some(access),
                 NotVisible("use outside disclosure scope")
@@ -143,16 +147,18 @@ impl Tree<'_> {
             emit(page, &node)?;
             Ok(node)
         };
-        ensure!(
-            super::inventory::prove(h.inventory, id, &mut load)? == id
-                && path(h.tree, &object(id), &mut load)? == access,
-            NotVisible("object or policy differs from the custody commitment")
+        let member = (
+            id,
+            access,
+            "object or policy differs from the custody commitment",
         );
-        for grant in super::grant_chain(access) {
+        let grants = super::grant_chain(access)
+            .map(|id| (id, *PUBLIC_ID, "policy differs from the custody commitment"));
+        for (key, expected, reason) in std::iter::once(member).chain(grants) {
             ensure!(
-                super::inventory::prove(h.inventory, grant, &mut load)? == grant
-                    && path(h.tree, &object(grant), &mut load)? == *PUBLIC_ID,
-                NotVisible("policy differs from the custody commitment")
+                super::inventory::prove(h.inventory, key, &mut load)? == key
+                    && path(h.tree, &object(key), &mut load)? == expected,
+                NotVisible(reason)
             );
         }
         Ok(())

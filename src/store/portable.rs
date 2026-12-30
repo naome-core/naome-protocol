@@ -462,7 +462,7 @@ impl Admission<'_> {
             // carries only the proofs for its original pin.
             if native {
                 ensure!(
-                    !self.src.point_only(id)? && !self.src.omitted(head, id)?,
+                    !self.src.requires_point(head, id, None)?,
                     ArchiveFailure::PointScope
                 );
             } else {
@@ -586,7 +586,7 @@ impl Admission<'_> {
                 || chosen.as_ref().is_some_and(|set| !set.contains(&id))
             {
                 Some(Gap::NOT_SELECTED)
-            } else if self.src.omitted(head, id)? || self.src.point_only(id)? {
+            } else if self.src.requires_point(head, id, None)? {
                 Some(Gap::WITHHELD)
             } else {
                 self.copy_member(h, id, access)?
@@ -624,8 +624,7 @@ impl Admission<'_> {
         let head = self.report.head;
         for grant in super::grant_chain(access) {
             if !self.tree.contains_member(h.inventory, grant)?
-                || self.src.omitted(head, grant)?
-                || self.src.point_only(grant)?
+                || self.src.requires_point(head, grant, None)?
             {
                 return Ok(Some(Gap::MISSING_POLICY));
             }
@@ -763,7 +762,7 @@ impl Admission<'_> {
     /// Do not traverse an unreadable record, even if an independent local
     /// horizon has a copy of the omitted member or its grant.
     fn selectable(&mut self, h: &Head, id: Id) -> Result<Option<(Id, Option<Record>)>> {
-        if self.src.omitted(self.report.head, id)? || self.src.point_only(id)? {
+        if self.src.requires_point(self.report.head, id, None)? {
             return Ok(None);
         }
         let access = self.access(h, id)?;
