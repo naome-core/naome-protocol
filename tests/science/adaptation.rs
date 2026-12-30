@@ -98,12 +98,23 @@ fn adapt(trial: Comparison, previous: Option<Id>) -> ResearchStep {
 
 #[test]
 fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Result<()> {
-    let mut s = Study::new()?;
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let raw = s.bytes()?;
     let continue_with_three=br#"{"selected":["a","b","c"],"result":{"a":{"observations":1,"limits":{"ticks":1}},"b":{"observations":1,"limits":{"ticks":1}},"c":{"observations":2,"limits":{"ticks":2}}}}"#;
     let stop = br#"{"selected":[],"result":{}}"#;
     let method = s.count_in_log(raw, br#""miss":1"#, 2, continue_with_three, stop, Some(raw))?;
     let check = s.count_in_log(raw, br#""miss":2"#, 0, &[1], &[0], None)?;
+    // The controller runs each submitted calibration on the protected measurement.
+    // The tolerance is one tick. Only the two larger offsets miss the first case.
+    let mut methods = vec![];
+    for (index, offset) in [0, 1, -1, 2, -2].into_iter().enumerate() {
+        s.author =
+            s.db.blob(public_key(10 + index as u8).as_bytes(), s.access)?
+                .id;
+        methods.push(s.program(&[("x",qty)],json!({"type":"method","steps":[
+             {"op":"input","name":"x"},{"op":"constant","value":[offset,1]},{"op":"add","left":0,"right":1}
+        ]}),vec![link("result-type",qty),named("unit","1",unit)])?);
+    }
     let policy = s.controllers("investigator", &[check, method], 4)?;
     let peer_policy = s.controllers("receiver", &[check, method], 4)?;
     let unapproved = s.controllers("unapproved", &[check, method], 6)?;
@@ -118,11 +129,8 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
         json!({"version":"one","limits":{"ticks":9}}),
         vec![link("question", question), link("method", method)],
     )?;
-    let methods = (10..15)
-        .map(|seed| support::study_arm(&s.db, seed, vec![]))
-        .collect::<Result<Vec<_>>>()?;
-    let sample = s.db.blob(b"first sealed case", s.access)?.id;
-    let (manifest, task) = s.sample_manifest(sample)?;
+    let first_input = s.number(unit, 4)?;
+    let (manifest, task) = s.sample_manifest(first_input)?;
     let plan = |candidates: &[Id], protected, previous: Option<Id>, extra: u64| {
         let mut links = vec![
             link("strategy", strategy),
@@ -154,7 +162,19 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
             .collect();
         s.signed_trial(plan, cut, &rows, 0, &controller)
     };
-    let rows = [("a", 0), ("b", 0), ("c", 0), ("d", 1), ("e", 1)];
+    let run = |input, expected: i64, program, grants, sealed| -> Result<_> {
+        let request = s.derive(program, &[("x", input)])?;
+        let pin = s.db.snapshot_id("application", [sealed].into())?;
+        let answer = s.db.compute(pin, grants, request, None, WORK)?;
+        assert_eq!(json!(answer.value)["value"], json!([expected, 1]));
+        Ok(json!(answer.value)["value"][0].as_i64().unwrap())
+    };
+    let mut rows = [("a", 0), ("b", 0), ("c", 0), ("d", 0), ("e", 0)];
+    for ((row, &candidate), reference) in rows.iter_mut().zip(&methods).zip([4, 5, 3, 6, 2]) {
+        let result = run(first_input, reference, candidate, policy, initial)?;
+        row.1 = usize::from(result.abs_diff(4) > 1);
+    }
+    assert_eq!(rows.map(|(_, n)| n), [0, 0, 0, 1, 1]);
     let trial = signed(first, initial, task, &rows)?;
     let alternative = signed(first, initial, task, &rows.map(|(arm, _)| (arm, 0)))?;
     let expensive = signed(too_large, initial, task, &rows)?;
@@ -200,20 +220,28 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
     );
     let mut revision = s.db.read(kept, methods[2], "read")?;
     revision.fields.insert("version".into(), json!("2"));
-    revision
-        .fields
-        .insert("definition".into(), json!({"type":"json"}));
+    revision.fields.get_mut("definition").unwrap()["steps"][1]["value"] = json!([0, 1]);
     revision.inputs.push(link("previous-version", methods[2]));
     let replacement = s.db.document(&revision, s.access)?;
     let retained = [methods[0], methods[1], replacement];
-    let (fresh, next) = s.sample_manifest(s.db.blob(b"fresh sealed case", s.access)?.id)?;
+    let later_input = s.number(unit, 9)?;
+    let (fresh, next) = s.sample_manifest(later_input)?;
+    let mut admitted = s.definitions.clone();
+    admitted.push(replacement);
+    let grants =
+        s.db.science_policy("revised calibrations", &admitted, s.access)?;
     let second = plan(&retained, fresh, Some(id), 1)?;
     let replayed = plan(&retained, manifest, Some(id), 1)?;
     let swapped = plan(&[methods[0], methods[4], replacement], fresh, Some(id), 1)?;
     let first_not_seen = plan(&retained, fresh, None, 1)?;
     let cut =
         s.db.deposit_manifest(&s.db.snapshot("second registration", [kept].into())?)?;
-    let sequence = [("a", 0), ("b", 0), ("c", 0), ("c", 0)];
+    let mut sequence = [("a", 0), ("b", 0), ("c", 0), ("c", 0)];
+    for ((row, arm), reference) in sequence.iter_mut().zip([0, 1, 2, 2]).zip([9, 10, 9, 9]) {
+        let result = run(later_input, reference, retained[arm], grants, cut)?;
+        row.1 = usize::from(result.abs_diff(9) > 1);
+    }
+    assert_eq!(sequence.map(|(_, n)| n), [0; 4]);
     let progression = signed(second, cut, next, &sequence)?;
     let follow = adapt(progression.clone(), Some(id));
     let bad = [
@@ -266,7 +294,7 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
         [notice].into()
     );
     assert_eq!(peer.revisit(kept, peer_policy, id, WORK)?, decision);
-    peer.withdraw(sample)?;
+    peer.withdraw(Id::blob(b"4"))?;
     assert_eq!(
         peer.revisit(challenged, peer_policy, last.id, WORK)?.state,
         ResearchState::NeedEvidence

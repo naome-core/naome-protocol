@@ -75,6 +75,10 @@ impl Discipline {
             json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
             vec![link("result-type", ty)],
         )?;
+        Ok((tag, ty, old))
+    }
+
+    fn revise(self, s: &mut Study, tag: Id, ty: Id, old: Id) -> Result<Id> {
         let mut links = vec![link("previous-version", old), link("result-type", ty)];
         let steps = match self {
             Self::Calibration => {
@@ -87,8 +91,7 @@ impl Discipline {
                  {"op":"symbol","term":"open"},{"op":"choose","condition":2,"yes":3,"no":0}])
             }
         };
-        let revised = s.program(&[("x", ty)], json!({"type":"method","steps":steps}), links)?;
-        Ok((tag, old, revised))
+        s.program(&[("x", ty)], json!({"type":"method","steps":steps}), links)
     }
     fn example(self, s: &Study, tag: Id, n: usize) -> Result<Id> {
         match self {
@@ -129,7 +132,7 @@ fn a_new_manuscript_reading_requires_its_own_scope_and_recipient_decision() -> R
 fn exercise(d: Discipline) -> Result<()> {
     let mut s = Study::new()?;
     s.author = s.db.blob(public_key(8).as_bytes(), s.access)?.id;
-    let (tag, old, new) = d.setup(&mut s)?;
+    let (tag, ty, old) = d.setup(&mut s)?;
     let raw = s.bytes()?;
     let compare = metric(&mut s, raw)?;
     let check = s.count_in_log(raw, br#""error":"#, 4, &[1], &[0], None)?;
@@ -142,16 +145,53 @@ fn exercise(d: Discipline) -> Result<()> {
         vec![],
     )?;
     let fault = d.example(&s, tag, 4)?;
+    let part = s.derive(old, &[("x", fault)])?;
+    let task = s.put(
+        Kind::Plan,
+        json!({"operations":2000,"read_bytes":1024}),
+        vec![link("question", question), link("calculation", part)],
+    )?;
+    let author = s.policy(None)?;
+    let start = s.db.snapshot_id("before discovery", Default::default())?;
+    let (observed, first) = rounds::transfer(
+        &s.db,
+        start,
+        author,
+        &ResearchStep::Compute {
+            plan: task,
+            part,
+            contributions: Default::default(),
+        },
+        WORK,
+    )?;
+    let ResearchResult::Computed {
+        calculation,
+        complete: true,
+        ..
+    } = &first.events[0].finding
+    else {
+        panic!()
+    };
+    let reference = d.answer(4, true);
+    assert_eq!(d.output(calculation), d.answer(4, false));
+    assert_ne!(d.output(calculation), reference);
+    let initial = first.events[0].id;
     let failure = s.put(
         Kind::Occurrence,
-        json!({"reason":"the reading disagrees with a reference","reference":d.answer(4,true)}),
+        json!({"reason":"the reading disagrees with a reference","reference":reference}),
         vec![
             link("question", question),
             link("method", old),
             named("input", "x", fault),
-            link("source-input", s.source),
+            link("source-input", initial),
+            link(
+                "reference",
+                s.db.blob(&serde_json::to_vec(&reference)?, s.access)?.id,
+            ),
         ],
     )?;
+    let new = d.revise(&mut s, tag, ty, old)?;
+    assert!(!s.db.head(observed)?.objects.contains(&new));
     let mut conditions = Vec::new();
     if let Discipline::Calibration = d {
         let quantity =
@@ -174,7 +214,25 @@ fn exercise(d: Discipline) -> Result<()> {
         ].into_iter().chain(conditions.clone()).collect(),
     )?;
     let proposed_at =
-        s.db.deposit_manifest(&s.db.snapshot("proposal", Default::default())?)?;
+        s.db.deposit_manifest(&s.db.snapshot("proposal", [observed].into())?)?;
+    let invite = s.db.snapshot_id("invite", [proposed_at].into())?;
+    let mut recipient = Study::new()?;
+    recipient.db.merge_head(&s.db, invite)?;
+    recipient.definitions = s.definitions.clone();
+    let policy = recipient.controllers("observer", &[check, compare], 4)?;
+    let independent = recipient.db.snapshot_id("replication", [invite].into())?;
+    assert_eq!(
+        recipient.db.revisit(independent, policy, initial, WORK)?,
+        first
+    );
+    let disclosed = recipient.db.read(independent, failure, "read")?;
+    let expected = recipient
+        .db
+        .resolve(independent, disclosed.one("reference")?, "read")?;
+    assert_eq!(serde_json::from_slice::<Value>(&expected)?, reference);
+    assert_ne!(d.output(calculation), disclosed.fields["reference"]);
+
+    // Only the recipient creates the protected tasks, after sealing the proposal.
     let mut series = Vec::new();
     for (i, answers) in [[true, true], [false, false], [true, false]]
         .into_iter()
@@ -183,21 +241,22 @@ fn exercise(d: Discipline) -> Result<()> {
         let mut cases = Vec::new();
         for (j, answer) in answers.into_iter().enumerate() {
             let n = 10 + i * 2 + j;
-            let x = d.example(&s, tag, n)?;
+            let x = d.example(&recipient, tag, n)?;
+            assert!(!s.db.head(invite)?.objects.contains(&x));
             let gold = d.answer(n, answer);
-            let task = s.put(
+            let task = recipient.put(
                 Kind::Question,
                 json!({"reference":gold}),
                 vec![link("sample", x)],
             )?;
             cases.push((n, x, task, gold));
         }
-        let manifest = s.put(
+        let manifest = recipient.put(
             Kind::Manifest,
             json!({}),
             cases.iter().map(|c| link("task", c.2)).collect(),
         )?;
-        let plan=s.put(Kind::Plan,json!({
+        let plan=recipient.put(Kind::Plan,json!({
             "rule":"defined-study","limits":{"original":{"reads":2},"candidate":{"reads":2}},
             "independent_roles":["sample"],"use_range":"within the original question","reassess_when":"new source",
             "comparison_budget":5000,"design":"mismatches against independent readings","schedule":["original","candidate"]
@@ -205,15 +264,14 @@ fn exercise(d: Discipline) -> Result<()> {
             link("comparison",compare),link("study-check",check),link("protected",manifest),named("arm","original",old),named("arm","candidate",new)].into_iter().chain(conditions.clone()).collect())?;
         series.push((plan, cases));
     }
-    let cut =
-        s.db.deposit_manifest(&s.db.snapshot("protected tasks", [proposed_at].into())?)?;
-    let sent = s.db.snapshot_id("invite", [cut].into())?;
-    let mut recipient = Study::new()?;
-    recipient.db.merge_head(&s.db, sent)?;
-    recipient.definitions = s.definitions.clone();
+    let cut = recipient.db.deposit_manifest(
+        &recipient
+            .db
+            .snapshot("protected tasks", [independent].into())?,
+    )?;
+    let sent = recipient.db.snapshot_id("sealed cases", [cut].into())?;
     let db = &recipient.db;
     let controller = SigningKey::from_bytes(&[4; 32]);
-    let policy = recipient.controllers("observer", &[check, compare], 4)?;
     let mut recorded = Vec::new();
     for (plan, cases) in series {
         let mut rows = Vec::new();
@@ -371,6 +429,7 @@ fn exercise(d: Discipline) -> Result<()> {
         matches!(reversed.events[1].finding,ResearchResult::Reversed{method,..} if method==new)
     );
     assert_eq!(db.revisit(*sealed, adopt, id, WORK)?, *accepted);
+    assert_eq!(db.revisit(challenge, policy, initial, WORK)?, first);
     db.withdraw(Id::blob(public_key(8).as_bytes()))?;
     assert_eq!(
         db.revisit(*sealed, adopt, id, WORK)?.state,
