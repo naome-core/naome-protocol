@@ -1508,3 +1508,6 @@ fn build_logs_distinguish_builders_from_common_inputs() -> Result<()> {
 
 #[path = "science/segments.rs"]
 mod segments;
+
+#[path = "science/adaptation.rs"]
+mod adaptation;

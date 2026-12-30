@@ -76,7 +76,9 @@ impl ComparisonRule {
             "comparison" | "study-check" | "criterion" => edge.qualifier.is_empty(),
             "arm" => study && name(&edge.qualifier),
             TRIGGER => study && matches!(edge.qualifier.as_str(), "use_range" | "reassess_when"),
-            "protected" | "question" | "source-input" => study && edge.qualifier.is_empty(),
+            "protected" | "question" | "source-input" | "strategy" | "previous-step" => {
+                study && edge.qualifier.is_empty()
+            }
             _ => false,
         });
         let evidence = report.inputs.iter().all(|edge| match edge.role.as_str() {
@@ -95,7 +97,13 @@ impl ComparisonRule {
             _ => false,
         });
         ensure!(
-            plan_links && evidence && design && readings,
+            plan_links
+                && evidence
+                && design
+                && readings
+                && plan.optional("strategy").is_ok()
+                && plan.optional("previous-step").is_ok()
+                && (!plan.has_role("previous-step") || plan.has_role("strategy")),
             TrialProtocolMismatch
         );
         Ok(Registration {
@@ -165,6 +173,7 @@ pub enum TrialRejection {
 }
 
 json_object! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Comparison {
         pub plan: Id,
         pub sealed_head: Id,
@@ -210,7 +219,12 @@ json_object! {
 
 impl<'a> Study<'a> {
     /// Check every reported cost, including rows the chosen program may ignore.
-    fn validate(&self, held: &IdSet, budget: usize) -> Result<(usize, BTreeMap<&'a str, Id>)> {
+    fn validate(
+        &self,
+        held: &IdSet,
+        budget: usize,
+        work: &mut TrialWork,
+    ) -> Result<(usize, BTreeMap<&'a str, Id>)> {
         use TrialRejection::*;
         let rows = self.observations;
         let mut remaining = self.limits.clone();
@@ -252,6 +266,14 @@ impl<'a> Study<'a> {
             observed.insert(entry.arm, self.arms[entry.arm]);
             tested.insert(entry.task);
             charge(available, &entry.costs).context(TrialBudgetMismatch)?;
+            if work.control.is_some() {
+                let (n, costs) = work.reported.entry(entry.arm.to_owned()).or_default();
+                *n += 1;
+                for (unit, amount) in entry.costs {
+                    // The preceding subtraction bounds the sum by the arm's limit.
+                    *costs.entry(unit).or_default() += amount;
+                }
+            }
         }
         ensure!(
             self.schedule.is_none()
@@ -279,33 +301,111 @@ impl Archive {
         rule: ComparisonRule,
     ) -> Result<Id> {
         let current = InventoryReader::materialized(self, view);
-        self.with_read_view(|| current.evaluate_comparison(request, keys, policy, rule))
+        self.with_read_view(|| {
+            let sealed = current
+                .committed_cut(request.sealed_head)
+                .context(TrialRejection::InvalidPrecommitment)?;
+            let mut work = TrialWork {
+                left: usize::MAX,
+                bytes: ReadBudget::standard(),
+                control: None,
+                protected: IdSet::new(),
+                reported: BTreeMap::new(),
+            };
+            let (mut result, calculation) =
+                current.comparison(request, &sealed, keys, (policy, None), rule, &mut work)?;
+            result
+                .fields
+                .insert("calculation".into(), serde_json::to_value(calculation)?);
+            current.deposit_derived(&result, &mut work.bytes, Some(&sealed))
+        })
+    }
+}
+
+/// A standalone comparison has its own registered work budget. A comparison
+/// within a research chain also shares all outer scan and read allowances.
+pub(crate) struct TrialWork {
+    pub left: usize,
+    pub bytes: ReadBudget,
+    control: Option<ReadBudget>,
+    pub protected: IdSet,
+    pub reported: BTreeMap<String, (usize, Costs)>,
+}
+
+impl TrialWork {
+    pub(crate) fn bounded(left: usize, bytes: &ReadBudget) -> Self {
+        Self {
+            left,
+            bytes: bytes.shared_allowance(),
+            control: Some(bytes.shared_allowance()),
+            protected: IdSet::new(),
+            reported: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn charge(&mut self, n: usize) -> Result<()> {
+        self.left = self.left.checked_sub(n).context(Problem::Budget)?;
+        Ok(())
+    }
+
+    fn read(&mut self, view: &InventoryReader<'_>, id: Id) -> Result<Document> {
+        self.charge(1)?;
+        match &mut self.control {
+            Some(bytes) => view.read_bounded(id, bytes),
+            None => view.read(id),
+        }
+    }
+
+    fn walk(&mut self, view: &InventoryReader<'_>, roots: &[Id]) -> Result<crate::store::Closure> {
+        let Some(bytes) = &mut self.control else {
+            return Ok(view.evidence_walk(roots, view.member_count()));
+        };
+        let walk = view.walk_sources(
+            roots,
+            self.left,
+            crate::store::AccessUse::Purpose("read"),
+            Some(bytes),
+            |_| false,
+            |_, _, _| Ok(()),
+        )?;
+        self.charge(walk.visited.len())?;
+        ensure!(
+            !walk
+                .frontier
+                .values()
+                .any(|g| g.contains(&crate::store::DependencyGap::StepBudget)),
+            Problem::Budget
+        );
+        Ok(walk)
     }
 }
 
 impl InventoryReader<'_> {
-    fn evaluate_comparison(
+    /// Check the exact same registration, witness, comparison and selection
+    /// for deposition and for a replay inside a decision.
+    pub(crate) fn comparison(
         &self,
         request: &Comparison,
+        sealed: &Snapshot,
         keys: &BTreeSet<PublicKey>,
-        policy: Id,
+        (policy, grants): (Id, Option<&Document>),
         rule: ComparisonRule,
-    ) -> Result<Id> {
+        work: &mut TrialWork,
+    ) -> Result<(Document, science::Calculation)> {
         use TrialRejection::*;
         let (profile, witness) = rule.profile();
-        let sealed = self
-            .committed_cut(request.sealed_head)
-            .context(InvalidPrecommitment)?;
         ensure!(
             sealed.objects.contains(&request.plan)
                 && !sealed.objects.contains(&request.observation)
                 && !sealed.objects.contains(&request.signature),
             InvalidPrecommitment
         );
-        let before = InventoryReader::materialized(self.archive, &sealed);
-        let plan = before.read(request.plan).context(InvalidPrecommitment)?;
-        let report = self
-            .read(request.observation)
+        let before = InventoryReader::materialized(self.archive, sealed);
+        let plan = work
+            .read(&before, request.plan)
+            .context(InvalidPrecommitment)?;
+        let report = work
+            .read(self, request.observation)
             .context(TrialProtocolMismatch)?;
         ensure!(
             plan.kind == Kind::Plan
@@ -316,13 +416,12 @@ impl InventoryReader<'_> {
                 && report.same_context(&plan),
             TrialProtocolMismatch
         );
-        let signer = self
-            .read(request.signature)
+        let signer = work
+            .read(self, request.signature)
             .context(UntrustedTrialController)?
             .attested_by(request.observation, &plan.scope, witness, Some(keys))
             .context(UntrustedTrialController)?;
         let registration = rule.registration(&plan, &report)?;
-        let mut bytes = ReadBudget::standard();
         let mut links = vec![
             link("plan", request.plan),
             link("assessment-evidence", request.observation),
@@ -333,15 +432,18 @@ impl InventoryReader<'_> {
         let (observations, mut observed) = if rule == ComparisonRule::DefinedStudy {
             let protected = plan.one("protected").context(InvalidTrialManifest)?;
             links.push(link("protected", protected));
-            let manifest = before.read(protected).context(InvalidTrialManifest)?;
+            let manifest = work
+                .read(&before, protected)
+                .context(InvalidTrialManifest)?;
             let tasks = manifest.roles("task").collect::<Vec<_>>();
             let held = tasks.iter().copied().collect::<BTreeSet<_>>();
             ensure!(
                 manifest.kind == Kind::Manifest && !held.is_empty() && held.len() == tasks.len(),
                 InvalidTrialManifest
             );
-            let (data, roles) = before.study(&plan, &report, signer, tasks, &held)?;
-            let (tested, arms) = data.validate(&held, registration.budget)?;
+            let (data, roles) = before.study(&plan, &report, signer, tasks, &held, work)?;
+            work.charge(data.observations.len())?;
+            let (tested, arms) = data.validate(&held, registration.budget, work)?;
             fields["registered"] = json!(data.tasks.len());
             fields["tested"] = json!(tested);
             fields["observations"] = json!(data.observations.len());
@@ -355,12 +457,22 @@ impl InventoryReader<'_> {
         };
         links.extend(registration.programs().map(|(role, id)| link(role, id)));
         links.extend(plan.links(TRIGGER).cloned());
-        let grants = self
-            .read_bounded(policy, &mut bytes)
-            .context(Problem::Unavailable(policy))?;
+        links.extend(
+            plan.links("strategy")
+                .chain(plan.links("previous-step"))
+                .cloned(),
+        );
+        let local;
+        let grants = if let Some(policy) = grants {
+            policy
+        } else {
+            local = self
+                .read_bounded(policy, &mut work.bytes)
+                .context(Problem::Unavailable(policy))?;
+            &local
+        };
         let (calculation, output) =
-            registration.compare(&before, self, &grants, &plan, observations, &mut bytes)?;
-        fields["calculation"] = serde_json::to_value(calculation)?;
+            registration.compare(&before, self, grants, &plan, observations, work)?;
         if let Some(value) = output {
             if value.is_boolean() || value.is_null() {
                 fields["criterion_met"] = value;
@@ -376,7 +488,7 @@ impl InventoryReader<'_> {
             }
         }
         let result = Document::new(Kind::Derivation, &plan.subject, &plan.scope, fields, links)?;
-        self.deposit_derived(&result, &mut bytes, Some(&sealed))
+        Ok((result, calculation))
     }
 
     fn study<'a>(
@@ -386,6 +498,7 @@ impl InventoryReader<'_> {
         signer: PublicKey,
         tasks: Vec<Id>,
         held: &IdSet,
+        work: &mut TrialWork,
     ) -> Result<(Study<'a>, BTreeSet<String>)> {
         use TrialRejection::*;
         let mut arms = BTreeMap::new();
@@ -398,7 +511,7 @@ impl InventoryReader<'_> {
             );
         }
         ensure!((1..=MAX_ITEMS).contains(&arms.len()), Problem::Limit);
-        let roles = self.check_trial_independence(plan, signer, &arms, held)?;
+        let roles = self.check_trial_independence(plan, signer, &arms, held, work)?;
         ensure!(
             report.field::<bool>("concealed_until_test").ok() == Some(true)
                 && report.field::<u64>("previous_exposures").ok() == Some(0),
@@ -450,8 +563,12 @@ impl InventoryReader<'_> {
         ))
     }
 
-    fn responsible(&self, item: &Document) -> Result<PublicKey> {
-        let (bytes, _) = self.resolve(item.one("responsible")?)?;
+    fn responsible(&self, item: &Document, work: &mut TrialWork) -> Result<PublicKey> {
+        let id = item.one("responsible")?;
+        let bytes = match &mut work.control {
+            Some(bytes) => self.resolve_bounded(id, bytes)?,
+            None => self.resolve(id)?.0,
+        };
         PublicKey::canonical(std::str::from_utf8(&bytes)?)
     }
 
@@ -461,17 +578,18 @@ impl InventoryReader<'_> {
         signer: PublicKey,
         arms: &BTreeMap<&str, Id>,
         held: &IdSet,
+        work: &mut TrialWork,
     ) -> Result<BTreeSet<String>> {
         use TrialRejection::*;
         let mut roots: Vec<_> = arms.values().copied().collect();
         for &id in &roots {
-            let item = self.read(id).context(TrialProtocolMismatch)?;
+            let item = work.read(self, id).context(TrialProtocolMismatch)?;
             ensure!(
                 item.kind == Kind::Profile && item.scope == science::SCOPE,
                 TrialProtocolMismatch
             );
             let owner = self
-                .responsible(&item)
+                .responsible(&item, work)
                 .context(TrialControlNotIndependent)?;
             ensure!(owner != signer, TrialControlNotIndependent);
         }
@@ -484,25 +602,32 @@ impl InventoryReader<'_> {
             Error::new(TrialProtocolMismatch).context("missing independence roles")
         );
         roots.extend(plan.roles(TRIGGER));
-        let methods = self.evidence_walk(&roots, self.member_count());
+        if work.control.is_some() {
+            for role in ["comparison", "criterion", "study-check"] {
+                roots.extend(plan.roles(role));
+            }
+        }
+        roots.extend(plan.roles("strategy"));
+        let methods = work.walk(self, &roots)?;
         ensure!(
             methods.frontier.is_empty(),
             Error::new(TrialProtocolMismatch)
                 .context("unknown method dependencies at precommitment")
         );
         for &task in held {
+            work.protected.insert(task);
             ensure!(
                 !methods.visited.contains(&task),
                 Error::new(ProtectedTaskExposure).context("protected task in method dependencies")
             );
-            let evidence = self.evidence_walk(&[task], self.member_count());
+            let evidence = work.walk(self, &[task])?;
             ensure!(
                 evidence.frontier.is_empty(),
                 Error::new(InvalidTrialManifest).context("unknown protected task lineage")
             );
             let mut found = BTreeSet::new();
             for id in evidence.visited.into_iter().filter(|id| id.is_record()) {
-                let item = self.read(id).context(InvalidTrialManifest)?;
+                let item = work.read(self, id).context(InvalidTrialManifest)?;
                 for edge in item.inputs.into_iter().filter(|e| roles.contains(&e.role)) {
                     ensure!(
                         !methods.visited.contains(&edge.target),
@@ -511,6 +636,7 @@ impl InventoryReader<'_> {
                             edge.role, edge.target
                         ))
                     );
+                    work.protected.insert(edge.target);
                     found.insert(edge.role);
                 }
             }

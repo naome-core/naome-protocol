@@ -538,6 +538,12 @@
           "shared_result_nodes": 8192
         },
         "investigation": {
+          "adapt": {
+            "controller_role": "trial-controller",
+            "profile": "defined-study",
+            "stop": "stopped",
+            "strategy_role": "strategy"
+          },
           "compute": {
             "cumulative": [
               "operations",
@@ -926,6 +932,12 @@
       ]
     },
     "investigation": {
+      "adapt": {
+        "binding": "Anchor on trial.plan. Apply rules.investigation.trial. The registered strategy is a same-context Plan with a version label, nonempty named limits, a method link equal to the trial comparison program and one same-context Question, both unqualified. A trial question, if supplied, must agree. Require the same question and total limits across the series. The first strategy has no previous-version. Subsequent registrations link the verified previous Decision by previous-step and include its input snapshot. Require all protected identities to be absent from that earlier snapshot. Earlier memberships accumulate. Freshness refers to recorded identities, without a claim about unseen external data.",
+        "budget": "Use the strategy limits as a shared balance. Reject if the sum of the current registered arm ceilings would exceed the balance in any unit. Subtract the actual signed row costs for this round. Require every next allocation to fit jointly in the remaining balance. Require the same complete unit names for every charge and ceiling. Emit adapted with the strategy, retained identities, next allocations, reported round costs, remaining balance, exploratory flag and full calculation.",
+        "choice": "Observe every registered arm. Require a selection result. Its selected labels identify retained arm IDs. Its result object maps exactly those labels to Allocation. Each positive observation count specifies the exact number of observations in the next round, including repetitions. Their sum cannot exceed the evaluation step ceiling. Empty selection with an empty result stops the series. Require exactly the retained labels in the next Plan, with the assigned limits and counts. Check identity at every label.",
+        "revision": "For a different arm ID require an unqualified previous-version link to the retained Profile and a distinct version label. For a strategy change require the same version linkage and a nonblank revision_reason. Never drop an earlier independence role. Mark the current and all subsequent rounds exploratory on a revision or a change to study-check, design, independent_roles, use_range, reassess_when, comparison_budget or trigger bindings. Selection and repetition under an unchanged rule do not by themselves imply an exploratory revision."
+      },
       "check": "Bind a Plan with exactly one unqualified method or comparison, plus trigger links to Boolean programs qualified by distinct labels. Each label names a nonblank explanation field on the Plan. Require at most max_items triggers and named evidence inputs. Record plan, then input links in parameter name order, policy, the selected rule and snapshot. Bind the rule and method under the recipient grants. Bind the trigger inputs as for choose, supplying {plan,trigger} with plan fields for an unbound context. Use need_evidence for absent operands or an unknown value. Store checked with the rule ID, its explanation and the full Boolean calculation. True means the named condition holds, false that it does not. This is a separate observation of a condition. It neither executes a plan nor changes the earlier result.",
       "choose": "Anchor on a Question. Link question, rule, optional previous-step, then input and alternative groups, each qualified by its sorted label. Require a nonblank reason, distinct alternative Plan IDs, one or more alternatives and at most max_items per group. Plans share subject, scope and question and preserve any pinned objective exactly. A continuation binds the preceding observation as an input and keeps the question. Require every named input exactly once. An otherwise unbound document parameter context receives the question fields and alternative fields keyed by label as {question,alternatives}. Run the admitted program and retain its Calculation. Select by Boolean text true or false, vocabulary term or JSON string, matched literally to an alternative. An unknown value leaves the choice open.",
       "compute": {
@@ -939,6 +951,7 @@
       "event": "Record an investigation/1 Decision with the subject and scope of its anchor, fields method, budget, request (ResearchStep) and finding (ResearchResult). After the step links add policy and any selected plan, then snapshot. Each link has an empty qualifier unless specified. The snapshot is the input inventory, outside its own membership. Require the complete read closure for the derived grant. Seal before resuming. Decisions linked to a snapshot convey read access only.",
       "observe": "Anchor on the verified choice. Link decision and observation. Require a same-context Occurrence with a source-input absent as an observation from the choice cut. Any decision link must name that choice. An execution report must be observed. Reported outcomes do not prove physical execution. The choice ID is the external action key. Identical deposits on a pin are idempotent. At the selected current cut, revisit the unique linked report when present, reject ambiguity, and never execute any plan. A previous report for a different observation cannot be silently replaced.",
       "revise": "Preserve the earlier choice or observed report via previous-step. Link question to a new Question and original-question to the earlier Question. For a report, use its choice as the basis. Require exactly one unqualified revised-from link on the new Question to the original, a nonblank revision_reason and one through max_items distinct unqualified revision-evidence links. Neither the new Question nor any revision evidence may occur in the basis input snapshot. Include any preceding reported observation in that evidence. Replay the earlier choices unchanged. The new objective governs its own plans. A choice for a Question with revised-from must continue from its verified revision or a report for that same Question. A change to a Plan alone never revises a question.",
+      "trial": "Use a ComparisonRequest for a defined-study under the issuer and independently selected recipient policy. Require the exact signed trial under each policy's trial-controller keys and identical outputs. Link plan, sealed-head, observation, signature and optional previous-step in that order. Use the linked manifest, not an unlinked local head. Apply rules.study with comparison, study-check and criterion included in the method separation walk. Include every protected task ID and every target of the declared independent roles in the freshness check. Charge control record reads, every visited dependency per walk, each row and all interpreter work to the remaining request and byte allowances. Limit each check to its saved budget. Reported costs have the controller's provenance. They do not measure actual resource use.",
       "verification": "Reproduce each complete document at its own linked cut inside the enclosing inventory with current read permission. Check the recipient policy independently, then the issuer policy when different. Require exact calculations under both. Return events in chronological order. Need_evidence withholds partial events on missing evidence. Scan the supplied cut for completions and notices. A potentially authoritative notice against any premise requires reassessment and blocks a new deposit. Historical reproduction is separate from recipient endorsement."
     },
     "machines": {
@@ -1196,6 +1209,7 @@
     },
     "study": {
       "arguments": "For a single bytes, format or json parameter supply canonical JSON bytes matching Study. Map labels to arm IDs, preserving task and signed observation order. Require study-check. Alternatively with a schedule use one sequence parameter per arm, named for that arm, and supply its closed typed values in manifest order. Reject missing, reordered or mistyped observations. Use rules.comparison.programs with named sequences or the canonical log and a shared budget, counters and recipient grants. Reject an unregistered, missing or mistyped arm. An unknown criterion cannot establish the required study decision.",
+      "continuation": "A controlled Plan may additionally have one unqualified strategy link, and only then one optional unqualified previous-step link. Include the strategy in the separation walk. Append strategy then previous-step to the result links after triggers. A standalone comparison checks this trial only. Only rules.investigation.adapt checks a continuation and cumulative allocations.",
       "control": "For defined-study use the trial-controller role and rules.comparison.selection. Allow additional unqualified source-input links on the Occurrence. Require concealed_until_test true, previous_exposures zero and a nonempty observations array. Check read rights at both horizons. The trusted controller key must differ from the responsible key of every scientific Profile under comparison. For Profiles supply the public key as lowercase hexadecimal text in the responsible blob. Apply the separation rule to all method inputs. A declaration about concealment does not prove it.",
       "observations": "Each row matches Observation. Require a unique id label, a registered task and an arm label. The limits object maps each arm name to a nonempty object of resource labels and unsigned 64-bit amounts. For each row supply exactly that arm's resource keys in costs. Subtract the charges cumulatively and reject an overrun. Require at most comparison_budget observations with comparison_budget at most assessment_limits.max_steps. Without a schedule different arms can report different tasks, repetitions, units and total effort.",
       "registration": "Use defined-study. Reject obsolete paired-count and defined-comparison plans. Require design (any research JSON), nonempty independent_roles with distinct entries, limits, comparison_budget, nonblank use_range and reassess_when. Bind protected to a Manifest of distinct task IDs, arm to each distinct scientific Profile qualified by its unique arm label. Use rules.comparison.programs. Optional question and source-input links are unqualified. Require 1 through max_items arms and at least one task. Reject parents, minimum_gain and per_arm_budget. Freeze registration and all tested definitions at the sealed head.",
@@ -1245,6 +1259,22 @@
   },
   "schema": {
     "$defs": {
+      "Allocation": {
+        "additionalProperties": false,
+        "properties": {
+          "limits": {
+            "$ref": "#/$defs/Costs"
+          },
+          "observations": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "observations",
+          "limits"
+        ],
+        "type": "object"
+      },
       "ArgumentEvidence": {
         "additionalProperties": false,
         "properties": {
@@ -3636,6 +3666,52 @@
           {
             "additionalProperties": false,
             "properties": {
+              "allocations": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Allocation"
+                },
+                "type": "object"
+              },
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "exploratory": {
+                "type": "boolean"
+              },
+              "remaining": {
+                "$ref": "#/$defs/Costs"
+              },
+              "reported": {
+                "$ref": "#/$defs/Costs"
+              },
+              "result": {
+                "const": "adapted"
+              },
+              "retained": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              "strategy": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "strategy",
+              "retained",
+              "allocations",
+              "reported",
+              "remaining",
+              "exploratory",
+              "calculation",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "calculation": {
                 "$ref": "#/$defs/Calculation"
               },
@@ -3691,6 +3767,7 @@
         "enum": [
           "await_report",
           "continue",
+          "stopped",
           "need_evidence",
           "reassess"
         ]
@@ -3836,6 +3913,25 @@
             "required": [
               "plan",
               "part",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "previous": {
+                "$ref": "#/$defs/NullableId"
+              },
+              "step": {
+                "const": "adapt"
+              },
+              "trial": {
+                "$ref": "#/$defs/ComparisonRequest"
+              }
+            },
+            "required": [
+              "trial",
               "step"
             ],
             "type": "object"

@@ -1,10 +1,14 @@
 //! A decision is a reproducible selection, never an instruction to execute.
 //! The archived decision ID is the stable key for an external worker.
+mod study;
+
 use crate::{
+    comparison::Comparison as ComparisonRequest,
     evaluation::{
         EvidenceView, MAX_EVALUATION_STEPS, ReadInventory,
         dependency_correction::{DependencyCorrection, correction_keys},
     },
+    execution::Costs,
     prelude::*,
     profile::{link, qualified_link},
     science::{self, Calculation, Problem},
@@ -12,6 +16,16 @@ use crate::{
 };
 
 const METHOD: &str = "investigation/1";
+
+json_object! {
+    /// An exact number of observations and maximum named costs for one arm.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Allocation {
+        pub observations: usize,
+        #[serde(deserialize_with = "unique_json::named")]
+        pub limits: Costs,
+    }
+}
 
 exact_enum! {
     /// An agent supplies both the alternatives and its means of choosing.
@@ -49,6 +63,12 @@ exact_enum! {
             #[serde(default, deserialize_with = "unique_json::set")]
             contributions: IdSet,
         },
+        /// Apply the registered choice to one signed round of an adaptive study.
+        Adapt {
+            trial: ComparisonRequest,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            previous: Option<Id>,
+        },
         /// A new Question documents its own reason, evidence and predecessor.
         Revise { previous: Id, question: Id },
     }
@@ -64,6 +84,19 @@ exact_enum! {
         /// Operation and program counters include all constituent calculations.
         Computed { calculation: Box<Calculation>, read_bytes: usize, complete: bool },
         Effect { calculation: Box<Calculation> },
+        Adapted {
+            strategy: Id,
+            #[serde(deserialize_with = "unique_json::named")]
+            retained: BTreeMap<String, Id>,
+            #[serde(deserialize_with = "unique_json::named")]
+            allocations: BTreeMap<String, Allocation>,
+            #[serde(deserialize_with = "unique_json::named")]
+            reported: Costs,
+            #[serde(deserialize_with = "unique_json::named")]
+            remaining: Costs,
+            exploratory: bool,
+            calculation: Box<Calculation>
+        },
         Checked { rule: Id, explanation: String, calculation: Box<Calculation> },
         Revised { original: Id, question: Id, evidence: IdSet, reason: String },
     }
@@ -71,7 +104,7 @@ exact_enum! {
 
 vocabulary! {
     pub enum ResearchState, pub as_str;
-    "await_report" => AwaitReport, "continue" => Continue,
+    "await_report" => AwaitReport, "continue" => Continue, "stopped" => Stopped,
     "need_evidence" => NeedEvidence, "reassess" => Reassess,
 }
 
@@ -128,7 +161,7 @@ impl ResearchTrace {
 impl ResearchStep {
     fn predecessors(&self) -> IdSet {
         let parent = match self {
-            Self::Choose { previous, .. } => *previous,
+            Self::Choose { previous, .. } | Self::Adapt { previous, .. } => *previous,
             Self::Observe { decision, .. } => Some(*decision),
             Self::Revise { previous, .. } => Some(*previous),
             Self::Compute { contributions, .. } => return contributions.clone(),
@@ -220,6 +253,7 @@ impl ResearchStep {
                 links.extend(contributions.iter().map(|&id| link("contribution", id)));
                 Ok(links)
             }
+            Self::Adapt { trial, previous } => Ok(study::links(trial, *previous)),
             Self::Revise { previous, question } => Ok(vec![
                 link("previous-step", *previous),
                 link("question", *question),
@@ -315,9 +349,13 @@ impl Work {
             _ if !notices.is_empty() => ResearchState::Reassess,
             Some(ResearchResult::Effect { .. }) => ResearchState::Reassess,
             Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
+            Some(ResearchResult::Adapted { retained, .. }) if retained.is_empty() => {
+                ResearchState::Stopped
+            }
             Some(
                 ResearchResult::Reported { .. }
                 | ResearchResult::Revised { .. }
+                | ResearchResult::Adapted { .. }
                 | ResearchResult::Computed { .. }
                 | ResearchResult::Checked { .. },
             ) => ResearchState::Continue,
@@ -566,6 +604,11 @@ impl Work {
                 )?;
                 self.charge(used)?;
                 (get(part)?, finding)
+            }
+            ResearchStep::Adapt { trial, .. } => {
+                let evaluated = self.trial(view, trial, (policy, issuer), budget)?;
+                let finding = self.adapt(view, &docs, trial, evaluated, history)?;
+                (get(&trial.plan)?, finding)
             }
             ResearchStep::Revise { previous, question } => {
                 let revision = get(question)?;

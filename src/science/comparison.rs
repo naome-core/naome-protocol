@@ -4,8 +4,9 @@ use crate::{
     comparison::{
         Observations, Registration,
         TrialRejection::{IncompleteStudy, InvalidStudySelection},
+        TrialWork,
     },
-    store::{InventoryReader, ReadBudget},
+    store::InventoryReader,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value as Json;
@@ -20,7 +21,7 @@ impl Registration {
         policy: &Document,
         plan: &Document,
         observations: Observations<'_>,
-        bytes: &mut ReadBudget,
+        work: &mut TrialWork,
     ) -> Result<(Calculation, Option<Json>)> {
         let triggers = plan.triggers()?;
         let roots: Vec<_> = self
@@ -42,7 +43,10 @@ impl Registration {
         } else {
             Default::default()
         };
-        let mut remaining = budget;
+        ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
+        let limit = budget.min(work.left);
+        let mut remaining = limit;
+        let bytes = &mut work.bytes;
         let mut docs = super::extend_inputs(sealed, &roots, &mut remaining, bytes)?;
         if named {
             let roots = inputs.values().copied().collect::<Vec<_>>();
@@ -54,7 +58,13 @@ impl Registration {
             )?);
         }
         let mut reader = (horizon, bytes);
-        let mut engine = Engine::new(&docs, super::Grants::read(policy)?, plan, budget);
+        let visited = limit - remaining;
+        let mut engine = Engine::new(
+            &docs,
+            super::Grants::read(policy)?,
+            plan,
+            budget.min(work.left - visited),
+        );
         if named {
             engine = engine.reading(&mut reader);
         }
@@ -138,6 +148,8 @@ impl Registration {
             ensure!(choice.is_object(), InvalidStudySelection);
             Some(choice)
         };
-        Ok((engine.finish(metric)?, result))
+        let calculation = engine.finish(metric)?;
+        work.charge(visited + calculation.operations)?;
+        Ok((calculation, result))
     }
 }

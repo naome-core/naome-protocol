@@ -18,6 +18,8 @@ pub(super) enum Command {
     /// The caller executes the selected plan, using the decision ID for retries.
     /// For compute, bind the plan, part derivation and verified contribution IDs.
     /// Seal each new checkpoint. Check finding.complete before using the final result.
+    /// Use adapt with a signed defined-study trial. Seal the preceding decision
+    /// into the next registration and stop when state is stopped.
     #[command(add = Contract::write(super::Effect::Deposited, "ResearchTrace"))]
     Investigate {
         head: super::HeadRef,
@@ -193,6 +195,7 @@ pub(super) fn capabilities() -> serde_json::Value {
         },
         "investigation":{"record":"investigate","verify":"revisit","input":"ResearchStep","output":"ResearchTrace","standing":false,
             "condition_role":crate::comparison::TRIGGER,"effect_authorization":SELECTOR_ROLE,
+            "adapt":{"profile":crate::comparison::DEFINED_STUDY,"strategy_role":"strategy","controller_role":"trial-controller","stop":"stopped"},
             "compute":{"plan_target":"calculation","inputs":"contributions","cumulative":["operations","read_bytes","machines","wasm","result_nodes"]}},
         "generate":{"command":"propose","question_parameter":"question","output":"json_plan_fields",
             "integer_estimates":crate::profile::integer_estimates()},

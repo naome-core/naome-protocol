@@ -1,0 +1,4 @@
+kind: change
+body: Agents can resume a signed study with only the selected candidates and assign the next observation counts and spending limits. A revised candidate requires a fresh protected case and marks the continuation exploratory.
+custom:
+  area: Scientific studies

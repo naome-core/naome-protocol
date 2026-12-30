@@ -522,7 +522,11 @@
         "original": "member",
         "plan": "member",
         "question": "member",
-        "rule": "member"
+        "retained": {
+          "$values": "member"
+        },
+        "rule": "member",
+        "strategy": "member"
       },
       "ResearchStep": {
         "after": "member",
@@ -544,7 +548,8 @@
         "previous": "member",
         "question": "member",
         "rule": "member",
-        "signature": "member"
+        "signature": "member",
+        "trial": "ComparisonRequest"
       },
       "ResearchTrace": {
         "events": [

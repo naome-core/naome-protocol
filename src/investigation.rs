@@ -6,7 +6,9 @@ use crate::{
     store::{Archive, ReadBudget},
 };
 pub(crate) use workflow::Pending;
-pub use workflow::{ResearchEvent, ResearchResult, ResearchState, ResearchStep, ResearchTrace};
+pub use workflow::{
+    Allocation, ResearchEvent, ResearchResult, ResearchState, ResearchStep, ResearchTrace,
+};
 
 json_object! {
     /// Run a generator on one question and any explicitly bound observations.
