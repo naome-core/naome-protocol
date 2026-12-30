@@ -137,6 +137,7 @@ enum InventoryView<'a> {
 pub(crate) struct InventoryReader<'a> {
     pub(crate) archive: &'a Archive,
     view: InventoryView<'a>,
+    head: Cell<Option<Id>>,
     pub(super) tree: RefCell<Tree<'a>>,
     // The pinned roots are immutable. Never cache a permission or a withdrawal decision.
     pub(super) proofs: RefCell<BTreeMap<Id, Option<super::custody::Head>>>,
@@ -202,6 +203,7 @@ impl<'a> InventoryReader<'a> {
         Self {
             archive,
             view,
+            head: Cell::new(None),
             tree: RefCell::new(Tree::new(&archive.db)),
             proofs: RefCell::default(),
         }
@@ -215,7 +217,14 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn id(&self) -> Result<Id> {
-        self.manifest().id()
+        // Only the immutable commitment is reusable. Every read still
+        // checks the current grant and each enclosing horizon.
+        if let Some(head) = self.head.get() {
+            return Ok(head);
+        }
+        let head = self.manifest().id()?;
+        self.head.set(Some(head));
+        Ok(head)
     }
 
     pub(crate) fn member_count(&self) -> usize {
@@ -337,24 +346,16 @@ impl<'a> InventoryReader<'a> {
             }
             return Ok(true);
         }
-        let mut wanted = required.objects.iter().copied();
-        let mut next = wanted.next();
+        let mut wanted = required.objects.iter().copied().peekable();
         manifest.scan_with(
             None,
             |id| self.tree.borrow_mut().read(id),
             |id| {
-                if let Some(target) = next {
-                    if id > target {
-                        return Ok(false);
-                    }
-                    if id == target {
-                        next = wanted.next();
-                    }
-                }
-                Ok(next.is_some())
+                wanted.next_if_eq(&id);
+                Ok(wanted.peek().is_some_and(|target| *target > id))
             },
         )?;
-        Ok(next.is_none())
+        Ok(wanted.peek().is_none())
     }
 
     pub(crate) fn resolve(&self, id: Id) -> Result<(Vec<u8>, Id)> {
