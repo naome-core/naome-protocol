@@ -20,16 +20,20 @@ class Lab:
         self.binary, self.directory, self.file = binary, directory, file
         self.calls = self.reply_bytes = 0
 
-    def call(self, *args, data=None, status="complete"):
+    def frame(self, *args, data=None, status="complete", compact=False):
         raw = json.dumps(data).encode() if data is not None else None
-        command = [self.binary, "--full-ids", "--db", self.file, *args]
+        display = [] if compact else ["--full-ids"]
+        command = [self.binary, *display, "--db", self.file, *args]
         run = subprocess.run(command, cwd=self.directory, input=raw, capture_output=True, timeout=60)
         self.calls += 1
         self.reply_bytes += len(run.stdout) + len(run.stderr)
         frame = json.loads(run.stderr if run.returncode else run.stdout)
-        if frame["status"] != status:
+        if run.returncode or frame["status"] != status:
             raise ValueError((args[0], frame))
-        return frame.get("data")
+        return frame
+
+    def call(self, *args, **options):
+        return self.frame(*args, **options)["data"]
 
     def record(self, kind, fields, links=(), *, subject="instrument", scope="calibration"):
         return self.call("put", "-", data=dict(kind=kind, subject=subject, scope=scope,
@@ -106,6 +110,20 @@ def example(nao, directory):
     if [c["events"][0]["finding"]["plan"] for c in choices] != list(plans.values()):
         raise ValueError("the two decision rules should disagree at four ticks")
     decision = choices[0]["events"][0]["id"]
+    # Reuse the local references returned by the CLI. Keep the policy independently pinned.
+    local = sender.call("status", compact=True)["archive"]["full_snapshot"]["id"]
+    issue = ("science", "investigate", local, policies[0], "-")
+    compact = sender.frame(*issue, data=choose(rules[0], initial), compact=True)
+    event = compact["data"]["events"][0]
+    request, short = event["request"], event["id"]
+    if (compact["effect"] != "deposited" or local == head or short == decision
+            or request["inputs"]["x"] == initial or event["policy"] != policies[0]
+            or sender.call(*issue, data=request) != choices[0]):
+        raise ValueError("local references changed the recorded choice")
+    missing = sender.frame(*issue, data=dict(request, inputs={}), status="open")
+    if (missing["next_action"] != "check_results" or missing["effect"] != "none"
+            or missing["data"] != dict(state="need_evidence", events=[], notices=[])):
+        raise ValueError("missing evidence must leave the choice open without a deposit")
     paused = sender.seal()
     if sender.call("science", "revisit", paused, policies[0], decision) != choices[0]:
         raise ValueError("interrupted choice changed")
@@ -154,7 +172,10 @@ def example(nao, directory):
     sender.exchange(peer, final)
     if peer.call("science", "revisit", final, policies[1], last["id"]) != later:
         raise ValueError("the second workflow changed in transit")
-    resumed = peer.call("science", "revisit", final, policies[1], decision)
+    # A name must resolve to the original identity in the new archive too.
+    if peer.call("refs", "--head", final, short) != [decision]:
+        raise ValueError("the recipient could not confirm the decision identity")
+    resumed = peer.call("science", "revisit", final, policies[1], short)
     if resumed != outcome or resumed["state"] != "continue":
         raise ValueError("missing report at the recipient")
     triggered = evaluated["events"][0]["id"]

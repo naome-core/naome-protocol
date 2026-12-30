@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -262,6 +263,10 @@ def verify(nao, directory, version):
 
     with tempfile.TemporaryDirectory() as external:
         verify_research_handoff(run, invoke, Path(external))
+
+    subprocess.run([sys.executable, ROOT / "tools/examples/investigation.py", nao],
+                   env=environment, check=True, stdout=subprocess.PIPE, timeout=180)
+    print("Verified short investigation references, missing evidence and replay after exchange")
 
     (directory / "stream.txt").write_bytes(b"instrument capture stream")
     stream = run("blob", "stream.txt")["id"]
