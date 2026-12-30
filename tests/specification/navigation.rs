@@ -147,6 +147,7 @@ fn shape<'a>(
             | ("Document", "profile")
             | ("ReviewRequest", "commitment")
             | ("ComparisonRequest", "sealed_head")
+            | ("ResearchStep", "proposed_at")
             | ("SearchPage", "query")
             | ("Head", "inventory" | "tree")
             | ("Manifest", "inventory" | "custody") => continue,

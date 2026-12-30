@@ -10,9 +10,11 @@ pub(super) fn transfer(
     budget: usize,
 ) -> Result<(Id, ResearchTrace)> {
     let recorded = db.investigate(head, policy, step, budget)?;
-    if let ResearchStep::Consequence { notice, .. } = step {
+    if let ResearchStep::Consequence { notice, .. } | ResearchStep::Reverse { notice, .. } = step {
         assert!(recorded.is_open());
         assert_eq!(recorded.notices, [*notice].into());
+    } else if matches!(step, ResearchStep::Consider { .. }) {
+        assert!(!recorded.events.is_empty());
     } else {
         assert!(!recorded.is_open(), "{recorded:?}");
     }

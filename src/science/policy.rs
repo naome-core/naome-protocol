@@ -151,6 +151,10 @@ json_object! {
         pub limits: ScienceLimits,
         /// Apply this exact defined-rule argument to a claim without a pinned rule.
         pub arguments: Vec<Id>,
+        /// Allow a favorable controlled comparison to authorize this exact
+        /// observation for its registered question. Separate from execution.
+        #[serde(skip_serializing_if="Vec::is_empty")]
+        pub adoptions: Vec<Id>,
         /// Select an admitted checker by content ID for non-voting contributions.
         pub checkers: Vec<Id>,
         /// Permit this exact Mapping to bring a value into its stated study.
@@ -175,6 +179,9 @@ json_object! {
         pub procedure_keys: Vec<PublicKey>,
         /// Trust this public key to attest reported outcomes.
         pub readback_keys: Vec<PublicKey>,
+        /// Trust these independent controllers for signed research rounds.
+        #[serde(skip_serializing_if="Vec::is_empty")]
+        pub trial_keys: Vec<PublicKey>,
         /// Require every cited observation to bind the output of a verified signed report.
         pub require_execution: bool,
         /// Allow an admitted machine 0 to 100000 transitions per calculation.
@@ -270,6 +277,7 @@ impl Permissions {
         for (role, records) in [
             (ADMISSION_ROLE, definitions),
             (ARGUMENT_ROLE, &self.arguments),
+            (super::ADOPTION_ROLE, &self.adoptions),
             (super::CHECKER_ADMISSION, &self.checkers),
             (MAPPING_ROLE, &self.mappings),
             (SELECTOR_ROLE, &self.selectors),
@@ -311,6 +319,7 @@ impl Permissions {
         for (role, trusted) in [
             ("procedure", &self.procedure_keys),
             ("readback", &self.readback_keys),
+            ("trial-controller", &self.trial_keys),
         ] {
             if !trusted.is_empty() {
                 fields["keys"][role] = json!(trusted.iter().collect::<BTreeSet<_>>());
@@ -349,6 +358,7 @@ pub(crate) struct Grants {
 impl Grants {
     pub(crate) fn read(policy: &Document) -> Result<Rc<Self>> {
         let execution = ExecutionTrust::read(policy)?;
+        policy.admissions(super::ADOPTION_ROLE)?;
         let limits: ScienceLimits = policy.field_or_default("science_limits").context(Invalid)?;
         ensure!(
             ScienceLimits::CEILINGS.covers(limits),

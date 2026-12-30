@@ -1,0 +1,380 @@
+//! Two independent clients. One records a documented fault and a proposed
+//! repair. The other computes both versions on fresh data and signs the log.
+use super::{adaptation::WORK, *};
+use ed25519_dalek::SigningKey;
+use naome_protocol::{
+    investigation::{Adoption, ResearchResult, ResearchState, ResearchStep},
+    science::{Permissions, WasmGrant},
+};
+use support::fixture::{public_key, sign};
+
+/// Compare the two exact mismatch totals on a registered alternating schedule.
+/// This reader only handles this fixture's canonical row grammar.
+fn metric(s: &mut Study, raw: Id) -> Result<Id> {
+    let messages = [
+        r#"{"selected":["candidate"],"result":"gain"}"#,
+        r#"{"selected":["original"],"result":"regression"}"#,
+        r#"{"selected":[],"result":"tie"}"#,
+    ];
+    let [gain, regression, tie] = messages.map(|text| text.len());
+    let data = messages
+        .iter()
+        .enumerate()
+        .map(|(i, msg)| {
+            format!(
+                r#"(data (i32.const {}) "{}")"#,
+                128 * i,
+                msg.replace('"', r#"\""#)
+            )
+        })
+        .collect::<String>();
+    let token = u64::from_le_bytes(*br#""error":"#);
+    s.wasm_module(&[("study",raw)],Some(raw),&format!(r#"(module
+        (memory (export "memory") 2)
+        {data}
+        (func (export "nao_alloc") (param i32) (result i32) i32.const 1024)
+        (func (export "nao_eval") (param $ptr i32) (param $len i32) (result i64)
+          (local $i i32) (local $d i32) (local $sign i32)
+          i32.const 4 local.set $i i32.const 1 local.set $sign
+          (loop $read
+             local.get $i local.get $ptr i32.add i64.load i64.const {token} i64.eq
+             if
+                local.get $d local.get $i local.get $ptr i32.add i32.load8_u offset=8
+                i32.const 48 i32.sub local.get $sign i32.mul i32.add local.set $d
+                i32.const 0 local.get $sign i32.sub local.set $sign
+             end
+             local.get $i i32.const 1 i32.add local.tee $i i32.const 9 i32.add local.get $len i32.le_u br_if $read)
+          i64.const {} i64.const {gain} i64.const {}
+          local.get $d i32.const 0 i32.gt_s select
+          local.get $d i32.eqz select))"#,(256u64<<32)+tie as u64,(128u64<<32)+regression as u64))
+}
+
+#[derive(Clone, Copy)]
+enum Discipline {
+    Calibration,
+    Manuscript,
+}
+
+impl Discipline {
+    fn setup(self, s: &mut Study) -> Result<(Id, Id, Id)> {
+        let (ty, tag) = match self {
+            Self::Calibration => {
+                let qty = s.quantity()?;
+                (qty, s.unit(qty, [1, 1])?)
+            }
+            Self::Manuscript => {
+                let term = s.define(
+                    json!({"type":"vocabulary","terms":["faint","open","sealed"]}),
+                    vec![],
+                )?;
+                (term, term)
+            }
+        };
+        let old = s.program(
+            &[("x", ty)],
+            json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
+            vec![link("result-type", ty)],
+        )?;
+        let mut links = vec![link("previous-version", old), link("result-type", ty)];
+        let steps = match self {
+            Self::Calibration => {
+                links.push(named("unit", "1", tag));
+                json!([{"op":"input","name":"x"},{"op":"constant","value":[1,1]},{"op":"add","left":0,"right":1}])
+            }
+            Self::Manuscript => {
+                links.extend([named("vocabulary", "1", ty), named("vocabulary", "3", ty)]);
+                json!([{"op":"input","name":"x"},{"op":"symbol","term":"faint"},{"op":"equal","left":0,"right":1},
+                 {"op":"symbol","term":"open"},{"op":"choose","condition":2,"yes":3,"no":0}])
+            }
+        };
+        let revised = s.program(&[("x", ty)], json!({"type":"method","steps":steps}), links)?;
+        Ok((tag, old, revised))
+    }
+    fn example(self, s: &Study, tag: Id, n: usize) -> Result<Id> {
+        match self {
+            Self::Calibration => s.number(tag, n as i64),
+            Self::Manuscript => s.typed_reading(
+                tag,
+                s.db.blob(format!("folio {n}: faint").as_bytes(), s.access)?
+                    .id,
+                json!({"value":"faint"}),
+            ),
+        }
+    }
+    fn answer(self, n: usize, changed: bool) -> Value {
+        match self {
+            Self::Calibration => json!([n + usize::from(changed), 1]),
+            Self::Manuscript => json!(if changed { "open" } else { "faint" }),
+        }
+    }
+    fn output(self, c: &Calculation) -> Value {
+        json!(c.value)[match self {
+            Self::Calibration => "value",
+            Self::Manuscript => "term",
+        }]
+        .clone()
+    }
+}
+
+#[test]
+fn the_recipient_can_adopt_decline_and_revoke_a_freshly_compared_calibration() -> Result<()> {
+    exercise(Discipline::Calibration)
+}
+
+#[test]
+fn a_new_manuscript_reading_requires_its_own_scope_and_recipient_decision() -> Result<()> {
+    exercise(Discipline::Manuscript)
+}
+
+fn exercise(d: Discipline) -> Result<()> {
+    let mut s = Study::new()?;
+    s.author = s.db.blob(public_key(8).as_bytes(), s.access)?.id;
+    let (tag, old, new) = d.setup(&mut s)?;
+    let raw = s.bytes()?;
+    let compare = metric(&mut s, raw)?;
+    let check = s.count_in_log(raw, br#""error":"#, 4, &[1], &[0], None)?;
+    let question=s.put(Kind::Question,json!({"objective":match d {
+        Discipline::Calibration=>"recover the reference count", Discipline::Manuscript=>"read faint characters under oblique light"
+    }}),vec![])?;
+    let other = s.put(
+        Kind::Question,
+        json!({"objective":"different setting"}),
+        vec![],
+    )?;
+    let fault = d.example(&s, tag, 4)?;
+    let failure = s.put(
+        Kind::Occurrence,
+        json!({"reason":"the reading disagrees with a reference","reference":d.answer(4,true)}),
+        vec![
+            link("question", question),
+            link("method", old),
+            named("input", "x", fault),
+            link("source-input", s.source),
+        ],
+    )?;
+    let mut conditions = Vec::new();
+    if let Discipline::Calibration = d {
+        let quantity =
+            s.db.read(s.db.snapshot_id("units", Default::default())?, tag, "read")?
+                .one("quantity")?;
+        conditions.extend([
+            named("trigger", "use_range", s.above(quantity, tag, 3)?),
+            named("trigger", "reassess_when", s.above(quantity, tag, 27)?),
+        ]);
+    }
+    let proposal = s.put(
+        Kind::Plan,
+        json!({"revision_reason":"correct the documented discrepancy","use_range":"within the original question","reassess_when":"new source"}),
+        vec![
+            link("question", question),
+            link("method", new),
+            link("failure", failure),
+            link("comparison", compare),
+            link("study-check", check),
+        ].into_iter().chain(conditions.clone()).collect(),
+    )?;
+    let proposed_at =
+        s.db.deposit_manifest(&s.db.snapshot("proposal", Default::default())?)?;
+    let mut series = Vec::new();
+    for (i, answers) in [[true, true], [false, false], [true, false]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut cases = Vec::new();
+        for (j, answer) in answers.into_iter().enumerate() {
+            let n = 10 + i * 2 + j;
+            let x = d.example(&s, tag, n)?;
+            let gold = d.answer(n, answer);
+            let task = s.put(
+                Kind::Question,
+                json!({"reference":gold}),
+                vec![link("sample", x)],
+            )?;
+            cases.push((n, x, task, gold));
+        }
+        let manifest = s.put(
+            Kind::Manifest,
+            json!({}),
+            cases.iter().map(|c| link("task", c.2)).collect(),
+        )?;
+        let plan=s.put(Kind::Plan,json!({
+            "rule":"defined-study","limits":{"original":{"reads":2},"candidate":{"reads":2}},
+            "independent_roles":["sample"],"use_range":"within the original question","reassess_when":"new source",
+            "comparison_budget":5000,"design":"mismatches against independent readings","schedule":["original","candidate"]
+        }),vec![link("question",question),link("source-input",proposal),link("source-input",proposed_at),
+            link("comparison",compare),link("study-check",check),link("protected",manifest),named("arm","original",old),named("arm","candidate",new)].into_iter().chain(conditions.clone()).collect())?;
+        series.push((plan, cases));
+    }
+    let cut =
+        s.db.deposit_manifest(&s.db.snapshot("protected tasks", [proposed_at].into())?)?;
+    let sent = s.db.snapshot_id("invite", [cut].into())?;
+    let mut recipient = Study::new()?;
+    recipient.db.merge_head(&s.db, sent)?;
+    recipient.definitions = s.definitions.clone();
+    let db = &recipient.db;
+    let controller = SigningKey::from_bytes(&[4; 32]);
+    let policy = recipient.controllers("observer", &[check, compare], 4)?;
+    let mut recorded = Vec::new();
+    for (plan, cases) in series {
+        let mut rows = Vec::new();
+        for (n, x, task, gold) in cases {
+            for (method, label, changed) in [(old, "original", false), (new, "candidate", true)] {
+                let derivation = recipient.derive(method, &[("x", x)])?;
+                let run = db.snapshot_id("method run", [sent].into())?;
+                let actual = d.output(&db.compute(run, policy, derivation, None, WORK)?);
+                assert_eq!(actual, d.answer(n, changed));
+                let loss = u8::from(actual != gold);
+                rows.push(json!({"id":format!("{n}-{label}"),"arm":label,"task":task,"value":{"error":loss},"costs":{"reads":1}}));
+            }
+        }
+        let trial = recipient.signed_trial(plan, cut, &rows, 0, &controller)?;
+        recorded.push(trial);
+    }
+    let permissions = Permissions {
+        trial_keys: vec![controller.verifying_key().into()],
+        adoptions: recorded.iter().map(|t| t.observation).collect(),
+        wasm: [check, compare]
+            .map(|id| {
+                (
+                    id,
+                    WasmGrant {
+                        fuel: 5_000_000,
+                        pages: 2,
+                    },
+                )
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let mut acceptance = permissions.document("reader", &recipient.definitions)?;
+    assert_eq!(
+        acceptance.fields["keys"]["trial-controller"],
+        json!([public_key(4)])
+    );
+    acceptance.fields.get_mut("keys").unwrap()["notice"] = json!([public_key(9)]);
+    let adopt = db.document(&acceptance, recipient.access)?;
+    let head = db.snapshot_id("observations", [sent].into())?;
+    let consider = |trial| ResearchStep::Consider {
+        trial,
+        proposal,
+        proposed_at,
+    };
+    let mut decisions = Vec::new();
+    for (trial, expected) in
+        recorded
+            .iter()
+            .zip([Adoption::Adopt, Adoption::Retain, Adoption::Inconclusive])
+    {
+        let (sealed, result) = rounds::transfer(db, head, adopt, &consider(trial.clone()), WORK)?;
+        assert_eq!(result.is_open(), expected == Adoption::Inconclusive);
+        let ResearchResult::Considered {
+            decision,
+            baseline,
+            revision,
+            ..
+        } = &result.events[0].finding
+        else {
+            panic!()
+        };
+        assert_eq!(*decision, expected);
+        assert_eq!(d.output(baseline), d.answer(4, false));
+        assert_eq!(d.output(revision), d.answer(4, true));
+        decisions.push((sealed, result));
+    }
+    let (_, declined) = rounds::transfer(db, head, policy, &consider(recorded[0].clone()), WORK)?;
+    assert!(matches!(
+        declined.events[0].finding,
+        ResearchResult::Considered {
+            decision: Adoption::Decline,
+            ..
+        }
+    ));
+    let (sealed, accepted) = &decisions[0];
+    let id = accepted.events[0].id;
+    assert_eq!(db.revisit(*sealed, policy, id, WORK)?, *accepted);
+    let next = d.example(&recipient, tag, 27)?;
+    let invalid = [
+        d.example(&recipient, tag, 3)?,
+        d.example(&recipient, tag, 28)?,
+    ];
+    let future = db.snapshot_id("application", [*sealed].into())?;
+    let apply = |adoption, question| ResearchStep::Apply {
+        adoption,
+        question,
+        inputs: [("x".into(), next)].into(),
+    };
+    assert!(
+        db.investigate(future, policy, &apply(id, question), WORK)
+            .is_err()
+    );
+    assert!(
+        db.investigate(future, adopt, &apply(id, other), WORK)
+            .is_err()
+    );
+    for (_, negative) in &decisions[1..] {
+        assert!(
+            db.investigate(future, adopt, &apply(negative.events[0].id, question), WORK)
+                .is_err()
+        );
+    }
+    if let Discipline::Calibration = d {
+        for input in invalid {
+            let outside = ResearchStep::Apply {
+                adoption: id,
+                question,
+                inputs: [("x".into(), input)].into(),
+            };
+            assert_eq!(
+                db.investigate(future, adopt, &outside, WORK)
+                    .unwrap_err()
+                    .downcast::<Problem>()?,
+                Problem::OutsideScope
+            );
+        }
+    }
+    let (used, result) = rounds::transfer(db, future, adopt, &apply(id, question), WORK)?;
+    let ResearchResult::Applied {
+        conditions: validated,
+        method,
+        calculation,
+    } = &result.events[1].finding
+    else {
+        panic!()
+    };
+    assert_eq!(validated.len(), conditions.len());
+    assert_eq!(*method, new);
+    assert_eq!(d.output(calculation), d.answer(27, true));
+    let notice = recipient.withdraw(
+        recorded[0].observation,
+        "the independent reference was corrected",
+    )?;
+    let signature = sign(db, notice, SCOPE, "notice", 9)?;
+    let other_signature = sign(db, notice, SCOPE, "notice", 7)?;
+    let challenge = db.snapshot_id("correction", [used].into())?;
+    let pending = db.revisit(challenge, adopt, id, WORK)?;
+    assert_eq!(pending.state, ResearchState::Reassess);
+    assert_eq!(pending.notices, [notice].into());
+    let blocked = db.investigate(challenge, adopt, &apply(id, question), WORK)?;
+    assert_eq!(blocked.events.len(), 1);
+    let retract = |signature| ResearchStep::Reverse {
+        adoption: id,
+        notice,
+        signature,
+        reason: "the original comparison cannot support continued use".into(),
+    };
+    assert!(
+        db.investigate(challenge, adopt, &retract(other_signature), WORK)
+            .is_err()
+    );
+    let (_, reversed) = rounds::transfer(db, challenge, adopt, &retract(signature), WORK)?;
+    assert!(
+        matches!(reversed.events[1].finding,ResearchResult::Reversed{method,..} if method==new)
+    );
+    assert_eq!(db.revisit(*sealed, adopt, id, WORK)?, *accepted);
+    db.withdraw(Id::blob(public_key(8).as_bytes()))?;
+    assert_eq!(
+        db.revisit(*sealed, adopt, id, WORK)?.state,
+        ResearchState::NeedEvidence
+    );
+    Ok(())
+}

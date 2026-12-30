@@ -626,7 +626,7 @@ pub fn generate(
         (
             "science",
             "investigation/workflow",
-            "Allocation ResearchEvent ResearchResult ResearchState ResearchStep ResearchTrace",
+            "Adoption Allocation ResearchEvent ResearchResult ResearchState ResearchStep ResearchTrace",
         ),
         (
             "science",

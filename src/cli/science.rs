@@ -18,6 +18,8 @@ pub(super) enum Command {
     /// The caller executes the selected plan, using the decision ID for retries.
     /// For compute, bind the plan, part derivation and verified contribution IDs.
     /// Seal each new checkpoint. Check finding.complete before using the final result.
+    /// Use consider for a proposed revision, apply for its exact approved question,
+    /// and reverse for a signed withdrawal. Reproduction alone grants no permission.
     /// Use adapt with a signed defined-study trial. Seal the preceding decision
     /// into the next registration and stop when state is stopped.
     #[command(add = Contract::write(super::Effect::Deposited, "ResearchTrace"))]
@@ -46,7 +48,9 @@ pub(super) enum Command {
     /// Create a policy admitting exact definitions, checkers, arguments and resource limits.
     ///
     /// List each checker in definitions and permissions.checkers. Admit linked resources profiles
-    /// as definitions. They may tighten local ceilings. Use put for a policy with notice authorities.
+    /// as definitions. They may tighten local ceilings. Set permissions.trial_keys to trust
+    /// controllers and permissions.adoptions to permit exact signed trial observations.
+    /// Use put for a policy with notice authorities.
     #[command(add = Contract::deposit("Id"))]
     Admit {
         /// ScienceAdmission JSON file or - for stdin. Supply receiver, distinct
@@ -195,6 +199,7 @@ pub(super) fn capabilities() -> serde_json::Value {
         },
         "investigation":{"record":"investigate","verify":"revisit","input":"ResearchStep","output":"ResearchTrace","standing":false,
             "condition_role":crate::comparison::TRIGGER,"effect_authorization":SELECTOR_ROLE,
+            "adoption":{"role":ADOPTION_ROLE,"consider":"consider","use":"apply","withdraw":"reverse"},
             "adapt":{"profile":crate::comparison::DEFINED_STUDY,"strategy_role":"strategy","controller_role":"trial-controller","stop":"stopped"},
             "compute":{"plan_target":"calculation","inputs":"contributions","cumulative":["operations","read_bytes","machines","wasm","result_nodes"]}},
         "generate":{"command":"propose","question_parameter":"question","output":"json_plan_fields",

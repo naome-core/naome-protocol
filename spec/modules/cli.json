@@ -514,10 +514,18 @@
         "snapshot": "head"
       },
       "ResearchResult": {
+        "baseline": "Calculation",
         "calculation": "Calculation",
+        "candidate": "member",
+        "comparison": "Calculation",
+        "conditions": {
+          "$values": "Calculation"
+        },
         "evidence": [
           "member"
         ],
+        "method": "member",
+        "notice": "member",
         "observation": "member",
         "original": "member",
         "plan": "member",
@@ -525,10 +533,12 @@
         "retained": {
           "$values": "member"
         },
+        "revision": "Calculation",
         "rule": "member",
         "strategy": "member"
       },
       "ResearchStep": {
+        "adoption": "member",
         "after": "member",
         "alternatives": {
           "$values": "member"
@@ -546,6 +556,7 @@
         "part": "member",
         "plan": "member",
         "previous": "member",
+        "proposal": "member",
         "question": "member",
         "rule": "member",
         "signature": "member",
@@ -2726,6 +2737,9 @@
       "Permissions": {
         "additionalProperties": false,
         "properties": {
+          "adoptions": {
+            "$ref": "#/$defs/IdList"
+          },
           "arguments": {
             "default": [],
             "items": {
@@ -2859,6 +2873,12 @@
           },
           "synthesis": {
             "$ref": "#/$defs/NullableId"
+          },
+          "trial_keys": {
+            "items": {
+              "$ref": "#/$defs/PublicKey"
+            },
+            "type": "array"
           },
           "wasm": {
             "default": [],

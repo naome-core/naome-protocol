@@ -1511,3 +1511,6 @@ mod segments;
 
 #[path = "science/adaptation.rs"]
 mod adaptation;
+
+#[path = "science/adoption.rs"]
+mod adoption;

@@ -544,6 +544,12 @@
             "stop": "stopped",
             "strategy_role": "strategy"
           },
+          "adoption": {
+            "consider": "consider",
+            "role": "adopt-trial",
+            "use": "apply",
+            "withdraw": "reverse"
+          },
           "compute": {
             "cumulative": [
               "operations",
@@ -938,6 +944,7 @@
         "choice": "Observe every registered arm. Require a selection result. Its selected labels identify retained arm IDs. Its result object maps exactly those labels to Allocation. Each positive observation count specifies the exact number of observations in the next round, including repetitions. Their sum cannot exceed the evaluation step ceiling. Empty selection with an empty result stops the series. Require exactly the retained labels in the next Plan, with the assigned limits and counts. Check identity at every label.",
         "revision": "For a different arm ID require an unqualified previous-version link to the retained Profile and a distinct version label. For a strategy change require the same version linkage and a nonblank revision_reason. Never drop an earlier independence role. Mark the current and all subsequent rounds exploratory on a revision or a change to study-check, design, independent_roles, use_range, reassess_when, comparison_budget or trigger bindings. Selection and repetition under an unchanged rule do not by themselves imply an exploratory revision."
       },
+      "apply": "Anchor on a reproduced adopt decision. Link adoption, question and named inputs in lexical order. Require the identical question ID, and an independent adopt-trial grant to the comparison observation at issuer and recipient. On the same named inputs evaluate all registered triggers as for check, ordered by label. Require use_range true and reassess_when false when present. A missing input or unknown output remains open. Require a closed application of the selected method with the same question context as consider. Store the method, application and trigger calculations. Replaying a historical consideration at another recipient never authorizes use.",
       "check": "Bind a Plan with exactly one unqualified method or comparison, plus trigger links to Boolean programs qualified by distinct labels. Each label names a nonblank explanation field on the Plan. Require at most max_items triggers and named evidence inputs. Record plan, then input links in parameter name order, policy, the selected rule and snapshot. Bind the rule and method under the recipient grants. Bind the trigger inputs as for choose, supplying {plan,trigger} with plan fields for an unbound context. Use need_evidence for absent operands or an unknown value. Store checked with the rule ID, its explanation and the full Boolean calculation. True means the named condition holds, false that it does not. This is a separate observation of a condition. It neither executes a plan nor changes the earlier result.",
       "choose": "Anchor on a Question. Link question, rule, optional previous-step, then input and alternative groups, each qualified by its sorted label. Require a nonblank reason, distinct alternative Plan IDs, one or more alternatives and at most max_items per group. Plans share subject, scope and question and preserve any pinned objective exactly. A continuation binds the preceding observation as an input and keeps the question. Require every named input exactly once. An otherwise unbound document parameter context receives the question fields and alternative fields keyed by label as {question,alternatives}. Run the admitted program and retain its Calculation. Select by Boolean text true or false, vocabulary term or JSON string, matched literally to an alternative. An unknown value leaves the choice open.",
       "compute": {
@@ -947,9 +954,15 @@
         "steps": "Anchor on part. Link plan, part and then contribution Decisions in ascending ID order. Each direct method input needs exactly one contribution, for that input and this exact Plan. Reuse an input bound in several slots by one contribution. An absent input contribution or a result that is not closed leaves need_evidence. Reject any repeated Decision or part, extra or altered contribution, scope mismatch or plan substitution. Share a subtree by referring to its root once at a cut. Independent branches cannot both charge the same contribution."
       },
       "consequence": "Anchor on the original Derivation. Link notice, signature, before, after and rule. Use corrections.rules.selectors.consequence. Keep the notice in every successful reproduction and retain reassess, even if the effect is false. For every investigation include all signed input corrections under the selected recipient policy to any premise, in addition to the ordinary notice scan. An effect record may be issued in the presence of its own correction only. Other steps never dismiss that correction.",
+      "consider": {
+        "comparison": "Apply trial. Append proposal and proposed-at links. Require a same-context scheduled comparison with precisely the original and candidate as arms, the same Question and source-input links to the proposal and its proposed_at manifest. Require that full independent pin, the proposal and its readable closure before the fresh protected cases. Require that pin and all its members in the study registration cut. Require the registered comparison, optional criterion, study-check, trigger definitions and their explanations in the proposal. Do not mix this step with a strategy registration. The trial controller reports the new observations and costs. Its signature is not a measurement of either.",
+        "decision": "A unique selected original means retain. A unique selected candidate or true registered criterion permits adoption only if the issuer independently allows this signed observation. Otherwise record decline. A tie, no unique selection or an unmet Boolean criterion is inconclusive and remains open. Record considered with the question, both IDs, the outcome and the three calculations. Permissions.trial_keys supplies trial-controller keys. Permissions.adoptions supplies distinct unqualified adopt-trial links to exact Observation record IDs. This is separate from permission to execute a definition.",
+        "failure": "Anchor on a proposed Plan with a nonblank revision_reason, unqualified question, failure and method. Require a same-context Question and Occurrence. The latter records a nonblank reason, a source-input, unqualified original method and same question. Bind named input links as for choose with the question fields as {question} for an unbound context. The candidate must name the original via previous-version and change the version label. Recompute both admitted methods on that reported failure under both policies. Require closed outputs. Retain the two calculations. Neither the diagnosis nor the proposed remedy gains standing."
+      },
       "cost": "Limit each request to the evaluation step ceiling. Charge one shared allowance for current records, loaded dependency nodes including source blobs, historical members on every nested cut, checked events and executed operations. Each event also limits a dependency walk and each interpreter run by its saved budget. Share the standard read byte limit with fresh permissions at each cut. Refuse an incomplete scan. These are bounded research chains, not an external job scheduler.",
       "event": "Record an investigation/1 Decision with the subject and scope of its anchor, fields method, budget, request (ResearchStep) and finding (ResearchResult). After the step links add policy and any selected plan, then snapshot. Each link has an empty qualifier unless specified. The snapshot is the input inventory, outside its own membership. Require the complete read closure for the derived grant. Seal before resuming. Decisions linked to a snapshot convey read access only.",
       "observe": "Anchor on the verified choice. Link decision and observation. Require a same-context Occurrence with a source-input absent as an observation from the choice cut. Any decision link must name that choice. An execution report must be observed. Reported outcomes do not prove physical execution. The choice ID is the external action key. Identical deposits on a pin are idempotent. At the selected current cut, revisit the unique linked report when present, reject ambiguity, and never execute any plan. A previous report for a different observation cannot be silently replaced.",
+      "reverse": "Anchor on a reproduced adopt decision. Link adoption, notice and signature. Require a nonblank reason, the original issuing policy and a later same-scope withdrawal of the candidate, proposal, registration, observation or trial signature. Verify the notice signature under both policies and check inclusion in the current notices. Record reversed with the method and notice. Retain all notices and reassess. The notice itself already blocks a fresh application. Neither reversal nor the notice automatically reinstates another method.",
       "revise": "Preserve the earlier choice or observed report via previous-step. Link question to a new Question and original-question to the earlier Question. For a report, use its choice as the basis. Require exactly one unqualified revised-from link on the new Question to the original, a nonblank revision_reason and one through max_items distinct unqualified revision-evidence links. Neither the new Question nor any revision evidence may occur in the basis input snapshot. Include any preceding reported observation in that evidence. Replay the earlier choices unchanged. The new objective governs its own plans. A choice for a Question with revised-from must continue from its verified revision or a report for that same Question. A change to a Plan alone never revises a question.",
       "trial": "Use a ComparisonRequest for a defined-study under the issuer and independently selected recipient policy. Require the exact signed trial under each policy's trial-controller keys and identical outputs. Link plan, sealed-head, observation, signature and optional previous-step in that order. Use the linked manifest, not an unlinked local head. Apply rules.study with comparison, study-check and criterion included in the method separation walk. Include every protected task ID and every target of the declared independent roles in the freshness check. Charge control record reads, every visited dependency per walk, each row and all interpreter work to the remaining request and byte allowances. Limit each check to its saved budget. Reported costs have the controller's provenance. They do not measure actual resource use.",
       "verification": "Reproduce each complete document at its own linked cut inside the enclosing inventory with current read permission. Check the recipient policy independently, then the issuer policy when different. Require exact calculations under both. Return events in chronological order. Need_evidence withholds partial events on missing evidence. Scan the supplied cut for completions and notices. A potentially authoritative notice against any premise requires reassessment and blocks a new deposit. Historical reproduction is separate from recipient endorsement."
@@ -1259,6 +1272,14 @@
   },
   "schema": {
     "$defs": {
+      "Adoption": {
+        "enum": [
+          "adopt",
+          "retain",
+          "decline",
+          "inconclusive"
+        ]
+      },
       "Allocation": {
         "additionalProperties": false,
         "properties": {
@@ -3666,6 +3687,93 @@
           {
             "additionalProperties": false,
             "properties": {
+              "baseline": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "candidate": {
+                "$ref": "#/$defs/Id"
+              },
+              "comparison": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "decision": {
+                "$ref": "#/$defs/Adoption"
+              },
+              "original": {
+                "$ref": "#/$defs/Id"
+              },
+              "question": {
+                "$ref": "#/$defs/Id"
+              },
+              "result": {
+                "const": "considered"
+              },
+              "revision": {
+                "$ref": "#/$defs/Calculation"
+              }
+            },
+            "required": [
+              "question",
+              "original",
+              "candidate",
+              "decision",
+              "baseline",
+              "revision",
+              "comparison",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "conditions": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Calculation"
+                },
+                "type": "object"
+              },
+              "method": {
+                "$ref": "#/$defs/Id"
+              },
+              "result": {
+                "const": "applied"
+              }
+            },
+            "required": [
+              "method",
+              "calculation",
+              "conditions",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "method": {
+                "$ref": "#/$defs/Id"
+              },
+              "notice": {
+                "$ref": "#/$defs/Id"
+              },
+              "result": {
+                "const": "reversed"
+              }
+            },
+            "required": [
+              "method",
+              "notice",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "allocations": {
                 "additionalProperties": {
                   "$ref": "#/$defs/Allocation"
@@ -3932,6 +4040,85 @@
             },
             "required": [
               "trial",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "proposal": {
+                "$ref": "#/$defs/Id"
+              },
+              "proposed_at": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "consider"
+              },
+              "trial": {
+                "$ref": "#/$defs/ComparisonRequest"
+              }
+            },
+            "required": [
+              "proposal",
+              "proposed_at",
+              "trial",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "adoption": {
+                "$ref": "#/$defs/Id"
+              },
+              "inputs": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              "question": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "apply"
+              }
+            },
+            "required": [
+              "adoption",
+              "question",
+              "inputs",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "adoption": {
+                "$ref": "#/$defs/Id"
+              },
+              "notice": {
+                "$ref": "#/$defs/Id"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "signature": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "reverse"
+              }
+            },
+            "required": [
+              "adoption",
+              "notice",
+              "signature",
+              "reason",
               "step"
             ],
             "type": "object"

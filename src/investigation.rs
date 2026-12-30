@@ -7,7 +7,7 @@ use crate::{
 };
 pub(crate) use workflow::Pending;
 pub use workflow::{
-    Allocation, ResearchEvent, ResearchResult, ResearchState, ResearchStep, ResearchTrace,
+    Adoption, Allocation, ResearchEvent, ResearchResult, ResearchState, ResearchStep, ResearchTrace,
 };
 
 json_object! {

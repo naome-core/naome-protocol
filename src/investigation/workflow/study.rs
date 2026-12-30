@@ -233,7 +233,7 @@ impl Work {
     }
 }
 
-fn revision(new: &Document, prior: Id, old: &Document) -> bool {
+pub(super) fn revision(new: &Document, prior: Id, old: &Document) -> bool {
     new.unqualified("previous-version").ok().flatten() == Some(prior)
         && new
             .text_field("version")

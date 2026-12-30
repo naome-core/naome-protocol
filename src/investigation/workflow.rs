@@ -1,5 +1,6 @@
 //! A decision is a reproducible selection, never an instruction to execute.
 //! The archived decision ID is the stable key for an external worker.
+mod adoption;
 mod study;
 
 use crate::{
@@ -69,6 +70,16 @@ exact_enum! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             previous: Option<Id>,
         },
+        /// Compare the proposed successor on independently controlled cases.
+        Consider { proposal: Id, proposed_at: Id, trial: ComparisonRequest },
+        /// Use only a locally accepted method for its exact question.
+        Apply {
+            adoption: Id, question: Id,
+            #[serde(deserialize_with = "unique_json::named")]
+            inputs: BTreeMap<String, Id>,
+        },
+        /// Withdraw a choice in response to a signed challenge to its basis.
+        Reverse { adoption: Id, notice: Id, signature: Id, reason: String },
         /// A new Question documents its own reason, evidence and predecessor.
         Revise { previous: Id, question: Id },
     }
@@ -84,6 +95,16 @@ exact_enum! {
         /// Operation and program counters include all constituent calculations.
         Computed { calculation: Box<Calculation>, read_bytes: usize, complete: bool },
         Effect { calculation: Box<Calculation> },
+        Considered {
+            question: Id, original: Id, candidate: Id, decision: Adoption,
+            baseline: Box<Calculation>, revision: Box<Calculation>, comparison: Box<Calculation>,
+        },
+        Applied {
+            method: Id, calculation: Box<Calculation>,
+            #[serde(deserialize_with = "unique_json::named")]
+            conditions: BTreeMap<String, Calculation>,
+        },
+        Reversed { method: Id, notice: Id },
         Adapted {
             strategy: Id,
             #[serde(deserialize_with = "unique_json::named")]
@@ -100,6 +121,11 @@ exact_enum! {
         Checked { rule: Id, explanation: String, calculation: Box<Calculation> },
         Revised { original: Id, question: Id, evidence: IdSet, reason: String },
     }
+}
+
+vocabulary! {
+    pub enum Adoption, pub as_str;
+    "adopt" => Adopt, "retain" => Retain, "decline" => Decline, "inconclusive" => Inconclusive,
 }
 
 vocabulary! {
@@ -165,7 +191,8 @@ impl ResearchStep {
             Self::Observe { decision, .. } => Some(*decision),
             Self::Revise { previous, .. } => Some(*previous),
             Self::Compute { contributions, .. } => return contributions.clone(),
-            Self::Check { .. } | Self::Consequence { .. } => None,
+            Self::Apply { adoption, .. } | Self::Reverse { adoption, .. } => Some(*adoption),
+            Self::Check { .. } | Self::Consequence { .. } | Self::Consider { .. } => None,
         };
         parent.into_iter().collect()
     }
@@ -254,6 +281,44 @@ impl ResearchStep {
                 Ok(links)
             }
             Self::Adapt { trial, previous } => Ok(study::links(trial, *previous)),
+            Self::Consider {
+                proposal,
+                proposed_at,
+                trial,
+            } => {
+                let mut links = study::links(trial, None);
+                links.extend([
+                    link("proposal", *proposal),
+                    link("proposed-at", *proposed_at),
+                ]);
+                Ok(links)
+            }
+            Self::Apply {
+                adoption,
+                question,
+                inputs,
+            } => {
+                ensure!(
+                    inputs.len() <= science::MAX_ITEMS && inputs.keys().all(|n| science::label(n)),
+                    Problem::Invalid
+                );
+                let mut links = vec![link("adoption", *adoption), link("question", *question)];
+                links.extend(inputs.iter().map(|(n, &id)| qualified_link("input", n, id)));
+                Ok(links)
+            }
+            Self::Reverse {
+                adoption,
+                notice,
+                signature,
+                reason,
+            } => {
+                ensure!(!reason.trim().is_empty(), Problem::Invalid);
+                Ok(vec![
+                    link("adoption", *adoption),
+                    link("notice", *notice),
+                    link("signature", *signature),
+                ])
+            }
             Self::Revise { previous, question } => Ok(vec![
                 link("previous-step", *previous),
                 link("question", *question),
@@ -347,7 +412,13 @@ impl Work {
         let notices = self.notices()?;
         let state = match events.last().map(|e| &e.finding) {
             _ if !notices.is_empty() => ResearchState::Reassess,
-            Some(ResearchResult::Effect { .. }) => ResearchState::Reassess,
+            Some(ResearchResult::Effect { .. } | ResearchResult::Reversed { .. }) => {
+                ResearchState::Reassess
+            }
+            Some(ResearchResult::Considered {
+                decision: Adoption::Inconclusive,
+                ..
+            }) => ResearchState::NeedEvidence,
             Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
             Some(ResearchResult::Adapted { retained, .. }) if retained.is_empty() => {
                 ResearchState::Stopped
@@ -355,6 +426,8 @@ impl Work {
             Some(
                 ResearchResult::Reported { .. }
                 | ResearchResult::Revised { .. }
+                | ResearchResult::Applied { .. }
+                | ResearchResult::Considered { .. }
                 | ResearchResult::Adapted { .. }
                 | ResearchResult::Computed { .. }
                 | ResearchResult::Checked { .. },
@@ -385,6 +458,34 @@ impl Work {
             ensure!(original == calculation, Problem::ConclusionMismatch);
         }
         Ok(Box::new(calculation))
+    }
+
+    fn condition(
+        &mut self,
+        view: &InventoryReader<'_>,
+        docs: &Documents,
+        (policy, issuer): (Id, &Document),
+        plan: &Document,
+        (trigger, rule, inputs): (&str, Id, &BTreeMap<String, Id>),
+        budget: usize,
+    ) -> Result<(bool, Box<Calculation>)> {
+        let mut bytes = self.bytes.shared_allowance();
+        let calculation = self.reproduce(policy, issuer, budget, |grants, allowance| {
+            science::decision_rule(
+                docs,
+                &mut (view, &mut bytes),
+                grants,
+                plan,
+                (rule, inputs),
+                || json!({"plan":plan.fields,"trigger":trigger}),
+                allowance,
+            )
+        })?;
+        match calculation.value {
+            science::Value::Truth { value } => Ok((value, calculation)),
+            science::Value::Unknown => bail!(Pending),
+            _ => bail!(Problem::Incompatible),
+        }
     }
 
     fn build(
@@ -491,22 +592,14 @@ impl Work {
                     .text_field(trigger)
                     .context(Problem::Invalid)?
                     .to_owned();
-                let calculation = self.reproduce(policy, issuer, budget, |grants, allowance| {
-                    science::decision_rule(
-                        &docs,
-                        &mut (view, &mut bytes),
-                        grants,
-                        plan,
-                        (rule, inputs),
-                        || json!({"plan":plan.fields,"trigger":trigger}),
-                        allowance,
-                    )
-                })?;
-                match calculation.value {
-                    science::Value::Truth { .. } => {}
-                    science::Value::Unknown => bail!(Pending),
-                    _ => bail!(Problem::Incompatible),
-                }
+                let (_, calculation) = self.condition(
+                    view,
+                    &docs,
+                    (policy, issuer),
+                    plan,
+                    (trigger, rule, inputs),
+                    budget,
+                )?;
                 links.push(link("rule", rule));
                 (
                     plan,
@@ -609,6 +702,16 @@ impl Work {
                 let evaluated = self.trial(view, trial, (policy, issuer), budget)?;
                 let finding = self.adapt(view, &docs, trial, evaluated, history)?;
                 (get(&trial.plan)?, finding)
+            }
+            ResearchStep::Consider { proposal, .. } => {
+                let result = self.consider(view, &docs, step, (policy, issuer), budget)?;
+                (get(proposal)?, result)
+            }
+            ResearchStep::Apply { adoption, .. } | ResearchStep::Reverse { adoption, .. } => {
+                let event = history.last().context(Problem::Invalid)?;
+                let result =
+                    self.use_adoption(view, &docs, (step, event), (policy, issuer), budget)?;
+                (get(adoption)?, result)
             }
             ResearchStep::Revise { previous, question } => {
                 let revision = get(question)?;
@@ -784,6 +887,7 @@ impl Archive {
                 let (doc, finding) = work.build(&view, policy, step, budget, &events)?;
                 let notices = work.notices()?;
                 if !notices.is_empty()
+                    && !matches!(step, ResearchStep::Reverse{..})
                     && !matches!(step, ResearchStep::Consequence {notice,..} if notices.len()==1 && notices.contains(notice))
                 {
                     return work.report(events);

@@ -67,6 +67,7 @@ pub const REPORT_ROLE: &str = "report-rule";
 pub const RULE_ROLE: &str = "science-rule";
 pub const ADMISSION_ROLE: &str = "admit-definition";
 pub const ARGUMENT_ROLE: &str = "admit-argument";
+pub const ADOPTION_ROLE: &str = "adopt-trial";
 pub const CHECKER_ROLE: &str = "checker";
 pub const CHECKER_ADMISSION: &str = "admit-checker";
 pub const MAPPING_ROLE: &str = "admit-mapping";
