@@ -134,6 +134,8 @@
           "unknown_snapshot",
           "ambiguous_head_reference",
           "ambiguous_record_reference",
+          "ambiguous_custody_reference",
+          "invalid_reference",
           "reference_limit",
           "receipt_horizon_not_admitted",
           "receipt_inventory_outside_view",
@@ -486,16 +488,12 @@
               }
             ]
           },
-          "reference": {
-            "type": "string"
-          },
           "source": {
             "type": "string"
           }
         },
         "required": [
           "head",
-          "reference",
           "source",
           "parents",
           "local"

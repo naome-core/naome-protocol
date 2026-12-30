@@ -56,7 +56,10 @@ pub(super) fn messages(
                 "next_action":{"anyOf":[reference("NextAction"),{"$ref":"#/$defs/ArchiveReport/properties/next_action"}]},
                 "effect":reference("Effect"),
                 "resume":{"type":"object","additionalProperties":false,"required":["argument","value"],
-                    "properties":{"argument":{"const":"--after"},"value":{"anyOf":[reference("Id"),reference("RecordCursor"),reference("SearchCursor")]}}},
+                    "properties":{"argument":{"const":"--after"},"value":{"anyOf":[
+                        reference("Id"),reference("RecordCursor"),reference("SearchCursor"),
+                        {"type":"string","pattern":format!("^[0-9a-f]{{{}}}$", caps["cli"]["references"]["navigation_digits"])}
+                    ]}}},
                 "data":true
             },
             "if":{"properties":{"next_action":{"const":"continue_scan"}}},

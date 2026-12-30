@@ -1,5 +1,5 @@
 kind: upgrade
-body: Local navigation accepts unique snapshot and readable record prefixes. History lists registered snapshots, their declared parents and optional record visibility. History can also list private tips for one source. A question without an explicit snapshot stops on competing working tips.
+body: Local navigation returns unique short names in place of full IDs, including typed links, map keys and assessment details. The same names work in local requests at the selected snapshot and purpose. History lists snapshots, parents and optional record visibility or private tips for one source. A question without an explicit snapshot stops on competing working tips.
 custom:
   area: Local navigation
-  action: Replace custody tips SOURCE with history --tips SOURCE. Use an explicit snapshot or @SOURCE on ambiguity. Keep full IDs for verification, exchange and saved queries.
+  action: Request --full-ids for canonical results and independent pins. Use refs to expand local names together. Follow resume on continue_scan and restart older scans. Use head and id directly instead of head_reference and reference. Replace custody tips SOURCE with history --tips SOURCE. In Rust use Archive::references to present and resolve names in one view.

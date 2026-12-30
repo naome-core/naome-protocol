@@ -34,7 +34,7 @@ pub(super) enum Command {
     },
     /// Inspect a locally retained structural review receipt.
     #[command(add = Contract::read("CustodyReceipt"))]
-    Receipt { id: Id },
+    Receipt { id: CatalogRef },
     /// Inspect a locally reconstructed custody descriptor.
     #[command(add = Contract::read("Head").when("manifest", Contract::read("Manifest")))]
     Head {
@@ -92,7 +92,7 @@ struct ReviewResponse<'a> {
 pub(super) struct StreamCapture {
     blocks: u64,
     end_offset: u64,
-    head: Id,
+    pub(super) head: Id,
     length: u64,
     sha256: String,
     start_offset: u64,
@@ -113,7 +113,7 @@ pub(super) struct StreamProgress {
 pub(super) struct StreamArguments {
     #[arg(add = ByteRange::SOURCE)]
     source: String,
-    stream: Id,
+    stream: RecordRef,
     #[arg(add = FileRole::Bytes)]
     file: PathBuf,
     #[arg(long)]
@@ -127,8 +127,8 @@ pub(super) struct StreamArguments {
 }
 
 pub(super) fn capture_stream(db: &Archive, args: StreamArguments) -> Result<StreamCapture> {
-    let initial = db.resolve_head_ref(&args.parent)?;
-    let stream = args.stream;
+    let (initial, stream) =
+        db.at_record(args.parent, args.stream, "read", |head, id| Ok((head, id)))?;
     let mut parent = initial;
     let (stream_access, start, prefix) = db.stream_tail(initial, stream)?;
     let access = args.access.unwrap_or(stream_access);
@@ -187,8 +187,9 @@ pub(super) fn capture_stream(db: &Archive, args: StreamArguments) -> Result<Stre
         result
     }
 }
-pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()> {
-    let reader = || Archive::open_for_read(db_path);
+pub(super) fn run(command: Command, out: Output) -> Result<()> {
+    let effect = out.effect;
+
     match command {
         Command::Trace {
             sources,
@@ -224,8 +225,14 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
                 source_errors,
             };
             if receipt {
-                let receipt = Archive::update(db_path, |db| db.custody_save_receipt(&report))?;
-                return effect.send(&json!({"receipt":receipt,"report":response}), decision);
+                return out.run(|db| {
+                    let receipt = db.custody_save_receipt(&report)?;
+                    out.prepare(
+                        db.references(None, "read"),
+                        &json!({"receipt":receipt,"report":response}),
+                        decision,
+                    )
+                });
             }
             effect.send(&response, decision)
         }
@@ -293,30 +300,30 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
                 item.member.position = position;
                 items.push(item);
             }
-            effect.print(Archive::update(db_path, |db| {
+            out.deposit(|db| {
                 let parent = parent
                     .as_ref()
                     .map(|pin| db.resolve_head_ref(pin))
                     .transpose()?;
-                db.custody_append(&source, parent, &items)
-            })?)
+                db.custody_append_in(&source, parent, &items)
+            })
         }
         Command::Receipt { id } => {
             use serde::Deserialize;
-            let bytes = reader()?.custody_receipt(id)?;
+            let db = Archive::open_for_read(out.path)?;
+            let bytes = db.with_read_view(|| db.custody_receipt(db.resolve_custody_ref(&id)?))?;
             let data = unique_json::from_slice(&bytes)?;
             let outcome = crate::store::custody::ReviewOutcome::deserialize(&data)?;
             let budget = usize::deserialize(&data["budget"])?;
             effect.send(&data, Decision::routing(outcome, budget))
         }
-        Command::Head { head, manifest } => {
-            let db = reader()?;
+        Command::Head { head, manifest } => out.at(head, "read", |db, head, scope| {
             if manifest {
-                effect.print(db.at_head(&head, |head| db.snapshot_manifest(head))?)
+                out.complete(scope, db.snapshot_manifest(head)?)
             } else {
-                let descriptor = db.at_head(&head, |head| db.custody_head(head))?;
-                effect.send(&descriptor, Decision::coverage(descriptor.limited()))
+                let descriptor = db.custody_head(head)?;
+                out.prepare(scope, &descriptor, Decision::coverage(descriptor.limited()))
             }
-        }
+        }),
     }
 }

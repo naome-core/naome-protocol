@@ -92,7 +92,11 @@ def example(nao, directory):
     complete = pairs("working.nao")
     require([entry["result"] for entry in complete].count("unobserved") == 2, "wrong combination count")
     require([w for entry in complete for w in entry["witnesses"]] == [pair], "wrong shared plan")
-    call("extract", corrected, "partial.nao", "--omit", pair)
+    # Export requires canonical IDs. Resolve local choices before leaving this
+    # archive and give a recipient the snapshot pin through a trusted channel.
+    pin, = call("refs", "--snapshots", corrected)["data"]
+    omitted, = call("refs", "--head", pin, pair)["data"]
+    call("extract", pin, "partial.nao", "--omit", omitted)
     partial = pairs("partial.nao")
     require(all(row["result"] == "unknown" for row in partial), "mistook an omission for absence")
 
@@ -109,11 +113,12 @@ def example(nao, directory):
     require(covered and [h["id"] for h in hits] == [result], "missing related occurrence")
     # Use the agent-facing prefix for navigation, never for a saved evidence pin.
     hit, = hits
-    shown = call("show", corrected[4:16], hit["reference"])["data"]
-    require(shown["kind"] == "occurrence", "failed short navigation")
+    shown = call("show", corrected, hit["id"])["data"]
+    require(shown["kind"] == "occurrence" and shown["inputs"][0]["target"] == pair,
+            "failed short navigation")
     changes, covered = search(corrected, via("out", "target", via("out", "plan", plan)), since=observed)
     require(covered and [h["id"] for h in changes] == [notice], "unexpected change set")
-    history = call("history", "--record", hit["reference"], "--head", corrected)["data"]
+    history = call("history", "--record", hit["id"], "--head", corrected)["data"]
     require({e["head"] for e in history["entries"] if e["readable"]} == {observed, corrected},
             "unexpected visibility history")
     return dict(head=corrected, universe=universe, combinations=len(complete),

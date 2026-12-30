@@ -1,5 +1,5 @@
 //! Report decisions without changing payload identities or evaluation budgets.
-use super::{CommandFailure, Effect, error::NextAction};
+use super::{Archive, ArchiveAccess, CommandFailure, Effect, HeadRef, Id, Path, error::NextAction};
 use crate::{
     evaluation::{self, AssessmentCoverage, AssessmentScope, Receipt},
     store::{
@@ -214,6 +214,133 @@ pub(super) struct ResponseWrite(pub Effect);
 #[derive(thiserror::Error, Debug)]
 #[error("strict check failed")]
 pub(super) struct FailedCheck(pub Value);
+
+/// Prepare local data before releasing the transaction. Emit it only after
+/// the operation commits, even when a write first creates the working archive.
+#[derive(Clone, Copy)]
+pub(super) struct Output<'a> {
+    pub path: &'a Path,
+    pub access: ArchiveAccess,
+    pub effect: Effect,
+    pub schema: &'static str,
+    pub full: bool,
+}
+
+pub(super) struct Frame {
+    effect: Effect,
+    data: Vec<u8>,
+    decision: Decision,
+}
+
+impl Frame {
+    pub fn checked(self, failure: Option<CommandFailure>) -> Result<Self> {
+        if let Some(failure) = failure {
+            return Err(anyhow::Error::from(failure).context(FailedCheck(
+                crate::profile::unique_json::from_slice(&self.data)?,
+            )));
+        }
+        Ok(self)
+    }
+
+    pub fn send(self) -> Result<()> {
+        self.write(&mut std::io::stdout().lock())
+    }
+
+    pub fn write(self, output: &mut impl Write) -> Result<()> {
+        self.effect
+            .frame(output, self.decision, |w| Ok(w.write_all(&self.data)?))
+    }
+}
+
+impl Output<'_> {
+    /// Resolve, execute and render in one view. The selected parser contract
+    /// decides whether an archive can be created or must already exist.
+    pub fn run(self, run: impl FnOnce(&Archive) -> Result<Frame>) -> Result<()> {
+        use ArchiveAccess::*;
+        match self.access {
+            Read | Inspect => {
+                let db = Archive::open_for_read(self.path)?;
+                db.with_read_view(|| run(&db))
+            }
+            Write => {
+                let db = Archive::open_existing(self.path)?;
+                db.write_batch(|| run(&db))
+            }
+            CreateOrWrite => Archive::update(self.path, |db| db.write_batch(|| run(db))),
+            None => unreachable!("command without an archive"),
+        }?
+        .send()
+    }
+
+    pub fn deposit<T: Serialize>(self, run: impl FnOnce(&Archive) -> Result<T>) -> Result<()> {
+        self.run(|db| self.complete(db.references(None, "read"), run(db)?))
+    }
+
+    pub fn at(
+        self,
+        head: HeadRef,
+        purpose: &str,
+        run: impl FnOnce(&Archive, Id, store::References<'_>) -> Result<Frame>,
+    ) -> Result<()> {
+        self.run(|db| {
+            let head = db.resolve_head_ref(&head)?;
+            let scope = db.references(Some(head), purpose);
+            self.detail(scope, run(db, head, scope))
+        })
+    }
+
+    pub fn complete(self, scope: store::References<'_>, data: impl Serialize) -> Result<Frame> {
+        self.prepare(scope, &data, Decision::Complete)
+    }
+
+    pub fn prepare(
+        self,
+        scope: store::References<'_>,
+        data: &impl Serialize,
+        mut decision: Decision,
+    ) -> Result<Frame> {
+        let bytes = if self.full {
+            serde_json::to_vec(data)?
+        } else {
+            let name = match (self.schema, self.effect) {
+                ("Id", Effect::SnapshotSealed) => "head",
+                ("Id", _) => "local",
+                ("IdList", _) => "heads",
+                _ => self.schema,
+            };
+            let mut local = scope.compact(name, data)?;
+            // Each long cursor travels only once in the response envelope.
+            if let Decision::Resume(value) = &mut decision {
+                if name == "heads" {
+                    *value = local
+                        .as_array()
+                        .and_then(|tips| tips.last())
+                        .and_then(Value::as_str)
+                        .context("missing last tip")?
+                        .to_owned();
+                } else {
+                    let page = if name == "ArgumentGraph" {
+                        &mut local["unscanned"]
+                    } else {
+                        &mut local
+                    };
+                    let Some(Value::String(cursor)) =
+                        page.as_object_mut().and_then(|page| page.remove("after"))
+                    else {
+                        anyhow::bail!("missing continuation");
+                    };
+                    *value = cursor;
+                }
+            }
+            serde_json::to_vec(&local)?
+        };
+        Ok(Frame {
+            effect: self.effect,
+            data: bytes,
+            decision,
+        })
+    }
+}
 
 impl Effect {
     pub fn print(self, data: impl Serialize) -> Result<()> {

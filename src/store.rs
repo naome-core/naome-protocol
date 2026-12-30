@@ -10,8 +10,8 @@ mod point;
 mod references;
 pub mod search;
 pub use references::{
-    HeadRef, HistoryEntry, HistoryPage, MAX_PREFIX_CANDIDATES, MIN_PREFIX, NAVIGATION_DIGITS,
-    REFERENCE_BYTES, RecordRef,
+    CatalogRef, HeadRef, HistoryEntry, HistoryPage, MAX_PREFIX_CANDIDATES, MIN_PREFIX,
+    NAVIGATION_DIGITS, REFERENCE_BYTES, RecordRef, References,
 };
 
 pub use inventory::{MAX_MANIFEST_PARENTS, MAX_SOURCE_BYTES, Manifest};
@@ -130,32 +130,35 @@ pub struct UnscannedRecords {
     pub next: Id,
 }
 
-// A continuation binds a sequence of blob pins and one exclusive record.
-// Use the same field order for display, parsing and JSON.
+// Keep both complete identities. The search view already commits to its
+// pins and predicate, so it only needs one binding alongside the last record.
 macro_rules! inventory_cursor {
-    ($(#[$doc:meta])* $name:ident($($pin:ident),+), $syntax:expr, $invalid:expr) => {
+    ($(#[$doc:meta])* $name:ident($pin:ident), $tag:literal, $invalid:expr) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         #[serde(into = "String", try_from = "String")]
         pub struct $name {
-            $(pub $pin: Id,)+
+            pub $pin: Id,
             pub record: Id,
         }
 
         impl std::fmt::Display for $name {
             fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                $(write!(out, "{}/", self.$pin)?;)+
-                write!(out, "{}", self.record)
+                use data_encoding::BASE64URL_NOPAD;
+                write!(out, "{}{}{}", $tag, BASE64URL_NOPAD.encode(self.$pin.packed()),
+                    BASE64URL_NOPAD.encode(self.record.packed()))
             }
         }
 
         impl std::str::FromStr for $name {
             type Err = anyhow::Error;
-            fn from_str(rest: &str) -> Result<Self> {
-                $(let ($pin, rest) = rest.split_once('/').context($syntax)?;)+
-                let cursor = Self { $($pin: $pin.parse()?,)+ record: rest.parse()? };
-                ensure!($(!cursor.$pin.is_record() &&)+ cursor.record.is_record(), $invalid);
-                Ok(cursor)
+            fn from_str(text: &str) -> Result<Self> {
+                let mut raw = [0; 2 * Id::PACKED_LEN];
+                ensure!(text.len() == 89 && text.starts_with($tag)
+                    && data_encoding::BASE64URL_NOPAD.decode_mut(&text.as_bytes()[1..], &mut raw).is_ok()
+                    && raw[0] == 1 && raw[Id::PACKED_LEN] == 0, $invalid);
+                let (pin, record) = raw.split_at(Id::PACKED_LEN);
+                Ok(Self { $pin: Id::unpack(pin)?, record: Id::unpack(record)? })
             }
         }
 
@@ -178,8 +181,8 @@ use inventory_cursor;
 inventory_cursor!(
     /// An exclusive resume position in a particular snapshot's ordered record inventory.
     RecordCursor(head),
-    "expected a HEAD/RECORD scan cursor",
-    "expected a snapshot and record in scan cursor"
+    'r',
+    "expected an inventory scan cursor"
 );
 
 impl RecordCursor {
@@ -246,6 +249,10 @@ failures! {
         AmbiguousHeadReference,
         #[failure(ExtendReference, "multiple readable records match the reference")]
         AmbiguousRecordReference,
+        #[failure(ExtendReference, "multiple local custody receipts match the reference")]
+        AmbiguousCustodyReference,
+        #[failure(CheckInput, "invalid local reference or reference context")]
+        InvalidReference,
         #[failure(CheckLimits, "reference verification exceeds the work allowance")]
         ReferenceLimit,
         #[failure(SpecifyEnclosingSnapshot, "receipt horizon was not independently admitted; specify its enclosing snapshot")]

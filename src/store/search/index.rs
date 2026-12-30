@@ -50,7 +50,7 @@ impl Root {
     // Bind the tokenization tables as well as the projection format and exact pin.
     fn checksum(&self, db: &Connection, head: Id) -> Result<Id> {
         Ok(Id::blob(&serde_json::to_vec(&(
-            "read-search-5",
+            "read-search-6",
             char::UNICODE_VERSION,
             visibility(db, head)?,
             self.id,
@@ -126,16 +126,22 @@ pub(super) fn pair_key(first: &str, second: &str) -> String {
     label_key("b", &format!("{first}\0{second}"))
 }
 pub(super) fn equal_key(path: &[FieldPart], value: &Value) -> Result<String> {
-    // Reuse the ordered posting for equality. The original JSON still
-    // distinguishes integer and decimal tokens and resolves long prefixes.
-    let prefix = match value {
-        Value::Number(n) => format!(
-            "{}{}",
-            number_prefix(path)?,
-            number_bucket(&numeric_key(n)?)
-        ),
-        _ => format!("e/{}", bucket(&serde_json::to_vec(&(path, value))?)),
+    let Value::Number(n) = value else {
+        return Ok(format!(
+            "e/{}/",
+            bucket(&serde_json::to_vec(&(path, value))?)
+        ));
     };
+    // Ranges stop at the magnitude. Equality also distinguishes the
+    // canonical token, including signed zero and truncated coefficients.
+    let order = numeric_key(n)?;
+    let mut prefix = number_prefix(path)? + number_bucket(&order);
+    match n.as_str() {
+        token if order.len() > KEY_PREFIX_BYTES => prefix.push_str(&bucket(token.as_bytes())),
+        "-0.0" => prefix.push('-'),
+        token if token.contains(['.', 'e']) => prefix.push('.'),
+        _ => {}
+    }
     Ok(prefix + "/")
 }
 pub(super) fn number_prefix(path: &[FieldPart]) -> Result<String> {

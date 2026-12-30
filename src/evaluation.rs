@@ -1337,10 +1337,10 @@ impl Archive {
 
     /// Store the receipt and return the coverage observed in this transaction.
     pub fn assess_and_deposit_report(&self, head: Id, query: &Query) -> Result<AssessmentReport> {
-        self.assess_and_deposit_using(head, query, None)
+        self.write_batch(|| self.assess_and_deposit_in(head, query, None))
     }
 
-    fn assess_and_deposit_using(
+    pub(crate) fn assess_and_deposit_in(
         &self,
         head: Id,
         query: &Query,
@@ -1348,18 +1348,16 @@ impl Archive {
     ) -> Result<AssessmentReport> {
         validate_query(query)?;
         let mut inventory = ReadInventory::default();
-        let (id, assessment) = self.write_batch(|| {
-            let horizon = self.inventory_reader(head)?;
-            if let Some(cache) = cache.as_deref_mut() {
-                cache.begin(self)?;
-            }
-            let mut assessment = assess_in(&horizon, query, &mut inventory, cache.as_deref_mut());
-            let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
-            if let Some(cache) = cache.as_deref_mut() {
-                cache.after_write(self)?;
-            }
-            Ok((id, assessment))
-        })?;
+        debug_assert!(!self.db.is_autocommit());
+        let horizon = self.inventory_reader(head)?;
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.begin(self)?;
+        }
+        let mut assessment = assess_in(&horizon, query, &mut inventory, cache.as_deref_mut());
+        let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.after_write(self)?;
+        }
         Ok(AssessmentReport {
             id,
             receipt: assessment.trace.receipt,

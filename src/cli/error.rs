@@ -198,8 +198,51 @@ failures! {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("local command diagnostic")]
+struct LocalFailure(Value);
+
+impl super::Output<'_> {
+    /// Preserve the underlying error and its exit code. Only already reported,
+    /// typed fields can receive names in the same scope as the failed read.
+    pub fn detail<T>(
+        self,
+        scope: store::References<'_>,
+        result: anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        result.map_err(|error| {
+            if self.full {
+                return error;
+            }
+            let report = error_report(&error);
+            let Ok(mut local) = scope.compact("LocalFailure", &report) else {
+                return error;
+            };
+            if local == report {
+                return error;
+            }
+            // Avoid repeating a canonical ID in display text.
+            if local["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("1:0:") || s.contains("1:1:"))
+            {
+                local["error"] = json!(
+                    local["code"]
+                        .as_str()
+                        .unwrap_or("command_failed")
+                        .replace('_', " ")
+                );
+            }
+            error.context(LocalFailure(local))
+        })
+    }
+}
+
 /// Describe a command failure. Only the display string is free text.
 pub fn error_report(error: &Error) -> Value {
+    if let Some(local) = error.downcast_ref::<LocalFailure>() {
+        return local.0.clone();
+    }
     let (mut report, action) = fields(error);
     if let Some(input) = error.downcast_ref::<store::ArchiveInput>() {
         report["source_index"] = json!(input.source_index);

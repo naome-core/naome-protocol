@@ -395,6 +395,41 @@ fn interrupted_custody_capture_reports_the_committed_prefix_on_each_retry() -> R
     assert_eq!(progress["start_offset"], 0);
     assert_eq!(progress["end_offset"], BATCH_BYTES);
     assert_eq!(capture()?["stream_progress"], *progress);
+    let local = |args: &[&str]| {
+        client(root)
+            .local()
+            .args(["--db", "lab.nao"])
+            .args(args)
+            .output()
+    };
+    let name = format!("b:{}", &stream[4..16]);
+    let repeated = cli::failure(&local(&[
+        "capture",
+        "stream",
+        "site",
+        &name,
+        "input",
+        "--parent",
+        &parent[4..16],
+    ])?)?;
+    let compact = &repeated["stream_progress"];
+    assert_eq!(repeated["effect"], "stream_prefix_saved");
+    assert_eq!(compact["end_offset"], progress["end_offset"]);
+    assert_eq!(compact["stream"], name);
+    assert_eq!(compact["parent"], &parent[4..16]);
+    let tip = compact["head"].as_str().unwrap();
+    assert_eq!(tip, &progress["head"].as_str().unwrap()[4..16]);
+    let page = cli::report(&local(&["history", "--tips", "site", "--limit", "1"])?)?;
+    assert_eq!(page["data"], json!([tip]));
+    assert_eq!(page["resume"]["value"], tip);
+    assert_eq!(
+        cli::data(&local(&["history", "--tips", "site", "--after", tip])?)?,
+        json!([])
+    );
+    cli::data(&local(&[
+        "recover", "stream", tip, &name, "31", "77", "selected",
+    ])?)?;
+    assert_eq!(std::fs::read(root.join("selected"))?, [0; 77]);
     let tips = run(&["history", "--tips", "site", "--limit", "1"])?;
     assert_eq!(tips["data"], json!([progress["head"]]));
     assert_eq!(tips["resume"]["value"], progress["head"]);

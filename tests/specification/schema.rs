@@ -2,6 +2,8 @@
 //! internal types. Admission, canonical bytes and dependent types live in rules.
 #[path = "cli.rs"]
 mod cli;
+#[path = "navigation.rs"]
+mod navigation;
 
 use naome_protocol::{evaluation, profile::Kind, science};
 use serde_json::{Value, json};
@@ -459,7 +461,7 @@ pub fn generate(
         "Entry":{"type":"array","prefixItems":[{"type":"string"},reference("Id")],"minItems":2,"items":false},
         "OpenTasks":{"type":"array","items":reference("TaskEntry")},
         "Costs":{"type":"object","additionalProperties":reference("u64")},
-        "RecordCursor":{"type":"string","pattern":"^1:1:[0-9a-f]{64}/1:0:[0-9a-f]{64}$"},
+        "RecordCursor":{"type":"string","pattern":"^r[A-Za-z0-9_-]{88}$"},
         "Diagnostic":{"type":"object","propertyNames":{"not":{"enum":evaluation::ReceiptBranch::RESERVED_FIELDS}}},
     });
     macro_rules! integers {
@@ -764,8 +766,7 @@ pub fn generate(
         .push(json!("suite_id"));
     defs["GradeReport"] = report;
     owners.insert("SearchCursor", "search");
-    defs["SearchCursor"] =
-        json!({"type":"string","pattern":"^(1:1:[0-9a-f]{64}/){3}1:0:[0-9a-f]{64}$"});
+    defs["SearchCursor"] = json!({"type":"string","pattern":"^s[A-Za-z0-9_-]{88}$"});
     let limits = &caps["search"];
     for (name, maximum) in [
         ("budget", "max_steps"),
@@ -834,6 +835,7 @@ pub fn generate(
     }
     defs["WasmGrant"]["properties"]["pages"]["minimum"] = json!(1);
     share_shapes(&mut defs, &mut owners);
+    modules.get_mut("cli").unwrap()["generated"]["navigation"] = navigation::generate(&defs);
     for (name, value) in defs.as_object().unwrap() {
         let owner = match name.as_str() {
             "Id" | "Hex" | "Kind" | "PublicKey" | "u8" | "u32" | "u64" | "usize" | "i8" | "i64"

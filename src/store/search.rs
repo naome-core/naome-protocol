@@ -34,8 +34,8 @@ failures! {
 
 super::inventory_cursor!(
     /// A scan position scoped to one head, structural query and readable view.
-    SearchCursor(head, query, view),
-    SearchError::InvalidSearchCursor,
+    SearchCursor(view),
+    's',
     SearchError::InvalidSearchCursor
 );
 
@@ -62,7 +62,6 @@ pub enum SearchStop {
 #[derive(Debug, Serialize)]
 pub struct SearchPage {
     pub head: Id,
-    pub head_reference: String,
     pub source: String,
     pub since: Option<Id>,
     pub query: Id,
@@ -79,7 +78,6 @@ pub struct SearchPage {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct SearchHit {
     pub id: Id,
-    pub reference: String,
     pub kind: Kind,
     /// Omit oversized labels instead of returning unbounded snippets.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,12 +261,7 @@ impl Archive {
                     .map(|id| index::visibility(&self.db, id))
                     .transpose()?;
                 let view = Id::blob(&serde_json::to_vec(&(identity, here, prior))?);
-                Ok(SearchCursor {
-                    head,
-                    query: identity,
-                    view,
-                    record,
-                })
+                Ok(SearchCursor { view, record })
             };
             let cursor = after.map(|p| p.record);
             if let Some(p) = after {
@@ -321,7 +314,6 @@ impl Archive {
                 last: None,
                 page: SearchPage {
                     head,
-                    head_reference: self.head_reference(head)?,
                     query: identity,
                     source: view.source().into(),
                     since: query.since,
@@ -457,7 +449,6 @@ impl Search<'_, '_> {
             let label = |s: &str| (s.len() <= LABEL_BYTES).then(|| s.to_owned());
             self.page.hits.push(SearchHit {
                 id,
-                reference: self.plan.view.short_reference(id)?,
                 kind: doc.kind,
                 subject: label(&doc.subject),
                 scope: label(&doc.scope),

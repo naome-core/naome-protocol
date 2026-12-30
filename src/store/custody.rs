@@ -243,29 +243,37 @@ impl Archive {
         parent: Option<Id>,
         items: &[Item],
     ) -> Result<Admission> {
-        self.write_batch(|| {
-            let admission = self.admit_batch(
-                source,
-                parent,
-                items,
-                &parent.into_iter().collect(),
-                parent.is_none(),
-                None,
-            )?;
-            self.register_local(
-                admission.head,
-                parent,
-                parent.is_none() && items.iter().all(|item| !item.member.absent),
-            )?;
-            // A local append supplies its own batch at the exact child pin.
-            // Neither the parent's omissions nor other inherited gaps are filled.
-            if self.has_omissions(admission.head)? {
-                for item in items.iter().filter(|item| !item.member.absent) {
-                    self.mark_supplied(admission.head, item.member.id)?;
-                }
+        self.write_batch(|| self.custody_append_in(source, parent, items))
+    }
+
+    pub(crate) fn custody_append_in(
+        &self,
+        source: &str,
+        parent: Option<Id>,
+        items: &[Item],
+    ) -> Result<Admission> {
+        debug_assert!(!self.db.is_autocommit());
+        let admission = self.admit_batch(
+            source,
+            parent,
+            items,
+            &parent.into_iter().collect(),
+            parent.is_none(),
+            None,
+        )?;
+        self.register_local(
+            admission.head,
+            parent,
+            parent.is_none() && items.iter().all(|item| !item.member.absent),
+        )?;
+        // A local append supplies its own batch at the exact child pin.
+        // Neither the parent's omissions nor other inherited gaps are filled.
+        if self.has_omissions(admission.head)? {
+            for item in items.iter().filter(|item| !item.member.absent) {
+                self.mark_supplied(admission.head, item.member.id)?;
             }
-            Ok(admission)
-        })
+        }
+        Ok(admission)
     }
 
     pub(super) fn admit_batch(

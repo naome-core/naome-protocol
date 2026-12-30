@@ -12,10 +12,10 @@ In an empty directory, create a file named `reading.txt` containing the word `re
 
 ```sh
 nao capture file reading.txt text/plain
-nao snapshot research
+nao snapshot research --full-ids
 ```
 
-Use the snapshot ID in the second command’s `data` field in place of `SNAPSHOT_ID`. Extract a fresh file for a second lab. The recipient checks the independently obtained ID, merges the evidence into a local archive and looks up the original descriptor.
+Use the full snapshot ID in the second command’s `data` field in place of `SNAPSHOT_ID`. Local results usually use short names. Use `--full-ids` for evidence or `nao refs` to expand names in the same archive. Extract a fresh file for a second lab. The recipient checks the independently obtained ID, merges the evidence into a local archive and looks up the original descriptor.
 
 ```sh
 nao extract SNAPSHOT_ID study.nao

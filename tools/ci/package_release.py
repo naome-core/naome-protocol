@@ -67,11 +67,11 @@ def verify_research_handoff(run, invoke, inputs):
     ]}
     page = run("--db", receiver, "search", "-", "--head", current,
                data=json.dumps({"filter": criteria, "since": initial}).encode())
-    notices = {hit["id"]: hit["reference"] for hit in page["hits"]}
+    notices = {hit["id"] for hit in page["hits"]}
     if (page["index"] != "ready" or page["limited"] or page["stop"] is not None
-            or set(notices) != {study["N"], study["M"]}):
+            or notices != {study["N"], study["M"]}):
         raise ValueError("packaged search did not identify both new calibration notices")
-    impact = run("--db", receiver, "impact", page["head_reference"], notices[study["N"]])
+    impact = run("--db", receiver, "impact", page["head"], study["N"])
     affected = {item for ids in impact["by_kind"].values() for item in ids}
     if not set(fixture["receipts"]) <= affected or fixture["control"] in affected:
         raise ValueError("received correction did not route original assessments")
@@ -87,7 +87,7 @@ def verify_research_handoff(run, invoke, inputs):
     if checked["head"] != corrected or checked["replayed"] != revised["receipt"]:
         raise ValueError("a later competing correction changed the prior assessment")
     requests = "".join(json.dumps({"head": head, "query": query}) + "\n" for head in (initial, current))
-    result = invoke("--db", receiver, "assess-session", input=requests, text=True,
+    result = invoke("--full-ids", "--db", receiver, "assess-session", input=requests, text=True,
                     stdout=subprocess.PIPE, check=True)
     first, second = [json.loads(line)["data"] for line in result.stdout.splitlines()]
     if (first["receipt"]["result"] != "supported"
@@ -172,7 +172,7 @@ def verify(nao, directory, version):
         return subprocess.run([nao, *args], cwd=directory, env=environment, timeout=60, **options)
 
     def frame(*args, data=None):
-        return json.loads(invoke(*args, input=data, stdout=subprocess.PIPE, check=True).stdout)
+        return json.loads(invoke("--full-ids", *args, input=data, stdout=subprocess.PIPE, check=True).stdout)
 
     def run(*args, data=None):
         return frame(*args, data=data)["data"]
@@ -225,6 +225,10 @@ def verify(nao, directory, version):
     (directory / "Messung µ.txt").write_bytes(reading)
     object_id = run("blob", "Messung µ.txt")["id"]
     head = run("snapshot", "release smoke", "--root", object_id)
+    local = json.loads(invoke("status", stdout=subprocess.PIPE, check=True).stdout)
+    name = local["data"]["archive"]["full_snapshot"]["id"]
+    if name == head or run("refs", "--snapshots", name) != [head]:
+        raise ValueError("packaged CLI failed to resolve its working snapshot")
     for label, selection in [("study", ()), ("point", ("--member", object_id))]:
         receiver = f"{label} receiver.nao"
         checked = admit_file(run, head, f"{label}.nao", receiver, *selection)

@@ -4,7 +4,9 @@ use crate::wire::{Id, IdSet};
 use anyhow::{Context, Error, Result, ensure};
 use rusqlite::params;
 use serde::Serialize;
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
+
+mod json;
 
 pub const MIN_PREFIX: usize = 4;
 pub const NAVIGATION_DIGITS: usize = 12;
@@ -21,9 +23,20 @@ enum Head {
     Tip(Option<String>),
 }
 
-/// A record prefix or a full ID. Full blob IDs remain valid on mixed object paths.
+/// A record prefix, a b: prefixed payload digest, or a full object ID.
 #[derive(Clone, Debug)]
 pub struct RecordRef(Selector);
+
+/// An absolute position in the registered snapshot or private routing receipt catalog.
+#[derive(Clone, Debug)]
+pub struct CatalogRef(Selector);
+
+impl FromStr for CatalogRef {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        Ok(Self(parse(text, "1:1:")?))
+    }
+}
 
 #[derive(Clone, Debug)]
 enum Selector {
@@ -67,7 +80,12 @@ impl FromStr for HeadRef {
 impl FromStr for RecordRef {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
-        Ok(Self(parse(text, "1:0:")?))
+        Ok(Self(if let Some(blob) = text.strip_prefix("b:") {
+            ensure!(!blob.contains(':'), "expected a blob digest prefix");
+            parse(blob, "1:1:")?
+        } else {
+            parse(text, "1:0:")?
+        }))
     }
 }
 
@@ -86,18 +104,6 @@ impl From<Id> for RecordRef {
 impl Default for HeadRef {
     fn default() -> Self {
         Self(Head::Tip(None))
-    }
-}
-
-// Keep the full pin for unregistered predecessors and collisions.
-// A navigation hint must name this exact object in its authorized namespace.
-fn navigation(id: Id, unique: impl FnOnce(&str) -> Result<bool>) -> Result<String> {
-    let full = id.to_string();
-    let prefix = &full[..4 + NAVIGATION_DIGITS];
-    if unique(prefix)? {
-        Ok(prefix[4..].to_owned())
-    } else {
-        Ok(full)
     }
 }
 
@@ -125,8 +131,36 @@ impl Archive {
         )
     }
 
-    pub(super) fn head_reference(&self, head: Id) -> Result<String> {
-        navigation(head, |prefix| Ok(self.matching_heads(prefix)? == [head]))
+    /// Short names are a presentation of this archive's current authorized view.
+    /// Use None only for ordinary local objects, excluding point-only grants.
+    pub fn references<'a>(&'a self, head: Option<Id>, purpose: &'a str) -> References<'a> {
+        References {
+            archive: self,
+            head,
+            purpose,
+        }
+    }
+
+    /// The catalog addresses local routing reports, never evidence members.
+    pub fn resolve_custody_ref(&self, reference: &CatalogRef) -> Result<Id> {
+        match &reference.0 {
+            Selector::Exact(id) => Ok(*id),
+            Selector::Prefix(prefix) => self.with_read_view(|| {
+                match self.candidates(
+                  "SELECT id FROM custody_receipts WHERE id BETWEEN ?1 AND ?2 ORDER BY id LIMIT 2",
+                  bounds(prefix)?,
+                )?.as_slice() {
+                    [id] => Ok(*id),
+                    [] => Err(ArchiveError::UnknownCustodyReceipt.into()),
+                    _ => Err(ArchiveError::AmbiguousCustodyReference.into()),
+                }
+            }),
+        }
+    }
+
+    /// A page cursor may never follow a moving tip.
+    pub fn resolve_history_ref(&self, position: &CatalogRef) -> Result<Id> {
+        self.resolve_head_ref(&HeadRef(Head::Pin(position.0.clone())))
     }
 
     /// Resolve within the same transaction as the subsequent use of the pin.
@@ -184,90 +218,128 @@ impl Archive {
     /// Resolve a record in the selected inventory under the caller's actual use.
     /// Full IDs are literal pins. The consumer still performs its normal checks.
     pub fn resolve_record_ref(&self, head: Id, record: &RecordRef, purpose: &str) -> Result<Id> {
-        match &record.0 {
-            Selector::Exact(id) => Ok(*id),
-            Selector::Prefix(prefix) => {
-                self.with_read_view(|| self.inventory_reader(head)?.record_prefix(prefix, purpose))
-            }
-        }
+        self.references(Some(head), purpose).resolve(record)
     }
 
     #[cfg(feature = "cli")]
-    pub(crate) fn history_record(&self, pin: Option<HeadRef>, record: RecordRef) -> Result<Id> {
+    pub(crate) fn history_record(
+        &self,
+        pin: Option<HeadRef>,
+        record: RecordRef,
+    ) -> Result<(Option<Id>, Id)> {
         // A literal ID needs no working tip. Always validate an explicit selector.
         if pin.is_none()
             && let Selector::Exact(id) = record.0
         {
-            return Ok(id);
+            return Ok((None, id));
         }
         let head = self.active_manifest_id(self.resolve_head_ref(&pin.unwrap_or_default())?)?;
-        self.resolve_record_ref(head, &record, "read")
+        Ok((Some(head), self.resolve_record_ref(head, &record, "read")?))
     }
 
-    /// Only commands that already support unsealed local reads use this namespace.
-    #[cfg(feature = "cli")]
-    pub(crate) fn local_record_ref(&self, record: &RecordRef) -> Result<Id> {
-        let prefix = match &record.0 {
-            Selector::Exact(id) => return Ok(*id),
-            Selector::Prefix(prefix) => prefix,
-        };
-        self.with_read_view(|| {
-            let [first, last] = bounds(prefix)?;
-            let candidates = self.candidates(
-                "SELECT id FROM objects WHERE id BETWEEN ?1 AND ?2 AND NOT point_only
-                 AND data IS NOT NULL ORDER BY id LIMIT ?3",
-                params![first, last, MAX_PREFIX_CANDIDATES as i64 + 1],
-            )?;
-            unique_record(candidates, |id, bytes| {
-                let access = self
-                    .catalog_access(id)?
-                    .context(rusqlite::Error::QueryReturnedNoRows)?;
-                bytes.charge(self.size(access)?)?;
-                self.check_access(access, "read")?;
-                bytes.charge(self.size(id)?)?;
-                self.resolve_local(id)?;
-                Ok(())
+    /// Only commands that already support unsealed reads use this namespace.
+    pub fn local_record_ref(&self, record: &RecordRef) -> Result<Id> {
+        self.references(None, "read").resolve(record)
+    }
+}
+
+/// A reusable choice of scope, with no cached grant or prefix mapping.
+/// Each call verifies its references in one transaction. Use Archive::at_head
+/// to include application reads in that same transaction.
+#[derive(Clone, Copy)]
+pub struct References<'a> {
+    archive: &'a Archive,
+    head: Option<Id>,
+    purpose: &'a str,
+}
+
+impl<'a> References<'a> {
+    /// A literal is never a grant. Reading its target still requires normal authorization.
+    pub fn resolve(self, object: &RecordRef) -> Result<Id> {
+        self.batch(|batch| batch.object(object, false))
+    }
+
+    /// Resolve one vector together, retaining order and duplicates.
+    pub fn resolve_all(self, objects: &[RecordRef]) -> Result<Vec<Id>> {
+        self.batch(|batch| objects.iter().map(|r| batch.object(r, false)).collect())
+    }
+
+    fn batch<T>(self, run: impl FnOnce(&mut Batch<'a>) -> Result<T>) -> Result<T> {
+        self.archive.with_read_view(|| {
+            run(&mut Batch {
+                scope: self,
+                reader: None,
+                bytes: ReadBudget::new(REFERENCE_BYTES),
+                remaining: MAX_PREFIX_CANDIDATES,
+                names: BTreeMap::new(),
             })
         })
     }
 }
 
-impl InventoryReader<'_> {
-    /// The caller already verified this record. Most short references have
-    /// a single inventory row. Only a collision needs another access check.
-    pub(super) fn short_reference(&self, id: Id) -> Result<String> {
-        navigation(id, |prefix| {
-            let candidates =
-                self.tree
-                    .borrow_mut()
-                    .prefix_after(self.manifest().inventory, prefix, None, 2)?;
-            Ok(candidates == [id] || self.record_prefix(prefix, "read").is_ok_and(|r| r == id))
-        })
-    }
+struct Batch<'a> {
+    scope: References<'a>,
+    reader: Option<InventoryReader<'a>>,
+    bytes: ReadBudget,
+    remaining: usize,
+    names: BTreeMap<(&'static str, String), Id>,
+}
 
-    fn record_prefix(&self, prefix: &str, purpose: &str) -> Result<Id> {
-        let candidates = self.tree.borrow_mut().prefix_after(
-            self.manifest().inventory,
-            prefix,
-            None,
-            MAX_PREFIX_CANDIDATES + 1,
-        )?;
-        unique_record(candidates, |id, bytes| {
-            ensure!(
-                id.to_string().starts_with(prefix),
-                ArchiveError::ArchiveReadFailed
-            );
-            if purpose == "read" {
-                self.resolve_bounded(id, bytes)?;
-            } else {
-                let access = self.read_access(id, false)?;
-                bytes.charge(self.archive.size(access)?)?;
-                let usage = super::AccessUse::Purpose(purpose);
-                self.archive.check_scoped_access(access, usage.purpose())?;
-                usage.check_derivative(id, &self.read_payload(id, bytes)?)?;
+impl Batch<'_> {
+    fn object(&mut self, object: &RecordRef, local: bool) -> Result<Id> {
+        let prefix = match &object.0 {
+            Selector::Exact(id) => return Ok(*id),
+            Selector::Prefix(prefix) => prefix,
+        };
+        let db = self.scope.archive;
+        let purpose = self.scope.purpose;
+        let limit = self.remaining + 1;
+        if !local && let Some(head) = self.scope.head {
+            if self.reader.is_none() {
+                self.reader = Some(db.inventory_reader(head)?);
             }
-            Ok(())
-        })
+            let view = self.reader.as_ref().unwrap();
+            let candidates = view.tree.borrow_mut().prefix_after(
+                view.manifest().inventory,
+                prefix,
+                None,
+                limit,
+            )?;
+            unique_record(candidates, &mut self.remaining, |id| {
+                ensure!(
+                    id.to_string().starts_with(prefix),
+                    ArchiveError::ArchiveReadFailed
+                );
+                if purpose == "read" {
+                    view.resolve_bounded(id, &mut self.bytes)?;
+                } else {
+                    let access = view.read_access(id, false)?;
+                    self.bytes.charge(db.size(access)?)?;
+                    db.check_scoped_access(access, purpose)?;
+                    super::AccessUse::Purpose(purpose)
+                        .check_derivative(id, &view.read_payload(id, &self.bytes)?)?;
+                }
+                Ok(())
+            })
+        } else {
+            ensure!(purpose == "read", ArchiveError::UnavailableInput);
+            let [first, last] = bounds(prefix)?;
+            let candidates = db.candidates(
+                "SELECT id FROM objects WHERE id BETWEEN ?1 AND ?2 AND NOT point_only
+                 AND data IS NOT NULL ORDER BY id LIMIT ?3",
+                params![first, last, limit as i64],
+            )?;
+            unique_record(candidates, &mut self.remaining, |id| {
+                let access = db
+                    .catalog_access(id)?
+                    .context(ArchiveError::ArchiveReadFailed)?;
+                self.bytes.charge(db.size(access)?)?;
+                db.check_access(access, "read")?;
+                self.bytes.charge(db.size(id)?)?;
+                db.raw(id)?.context(NotVisible("unavailable"))?;
+                Ok(())
+            })
+        }
     }
 }
 
@@ -284,16 +356,15 @@ pub(super) fn visible<T>(read: Result<T>, limit: impl Into<Error>) -> Result<boo
 
 fn unique_record(
     candidates: Vec<Id>,
-    mut verify: impl FnMut(Id, &mut ReadBudget) -> Result<()>,
+    remaining: &mut usize,
+    mut verify: impl FnMut(Id) -> Result<()>,
 ) -> Result<Id> {
-    ensure!(
-        candidates.len() <= MAX_PREFIX_CANDIDATES,
-        ArchiveError::ReferenceLimit
-    );
-    let mut budget = ReadBudget::new(REFERENCE_BYTES);
+    *remaining = remaining
+        .checked_sub(candidates.len())
+        .ok_or(ArchiveError::ReferenceLimit)?;
     let mut found = None;
     for id in candidates {
-        if visible(verify(id, &mut budget), ArchiveError::ReferenceLimit)? {
+        if visible(verify(id), ArchiveError::ReferenceLimit)? {
             ensure!(found.is_none(), ArchiveError::AmbiguousRecordReference);
             found = Some(id);
         }
@@ -305,7 +376,6 @@ fn unique_record(
 #[derive(Debug, Serialize)]
 pub struct HistoryEntry {
     pub head: Id,
-    pub reference: String,
     pub source: String,
     pub parents: IdSet,
     pub local: bool,
@@ -363,7 +433,6 @@ impl Archive {
                 };
                 entries.push(HistoryEntry {
                     head,
-                    reference: self.head_reference(head)?,
                     source: manifest.source,
                     parents: manifest.parents,
                     local: row.get(1)?,

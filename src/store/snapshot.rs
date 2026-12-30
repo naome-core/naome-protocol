@@ -715,43 +715,46 @@ impl Archive {
 
     /// Continue a full local tip, inferring the source when only one is eligible.
     pub fn continue_local_tip(&self, source: Option<&str>) -> Result<Id> {
-        self.write_batch(|| {
-            let mut query = self.db.prepare_cached(&format!(
-                "WITH tips AS (
+        self.write_batch(|| self.continue_local_tip_in(source))
+    }
+
+    pub(crate) fn continue_local_tip_in(&self, source: Option<&str>) -> Result<Id> {
+        debug_assert!(!self.db.is_autocommit());
+        let mut query = self.db.prepare_cached(&format!(
+            "WITH tips AS (
                     SELECT t.head, s.high_water, s.withdrawal_serial, t.source
                     FROM ({LIVE_TIPS}) t LEFT JOIN archive_seals s ON s.id=t.head
                  )
                  SELECT * FROM tips WHERE ?1 IS NOT NULL OR source IN
                     (SELECT source FROM tips WHERE high_water IS NOT NULL)"
-            ))?;
-            let mut rows = query.query([source])?;
-            let mut full = None;
-            let mut competing_append = false;
-            while let Some(row) = rows.next()? {
-                let id: Id = row.get(0)?;
-                if let Some(water) = row.get::<_, Option<i64>>(1)? {
-                    ensure!(full.is_none(), ArchiveError::AmbiguousTip);
-                    full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
-                } else {
-                    let tip = self.custody_head(id)?;
-                    // Selected cuts build a new tree. Explicit custody appends bootstrap a
-                    // lineage or name their physical parent as their sole origin.
-                    competing_append |= tip.bootstrap
-                        || tip
-                            .parent
-                            .is_some_and(|parent| tip.origins.iter().copied().eq([parent]));
-                }
-            }
-            drop(rows);
-            let (parent, water, withdrawal_serial, source) = full.ok_or(ArchiveError::NoFullTip)?;
-            ensure!(!competing_append, ArchiveError::AmbiguousTip);
-            self.active_manifest(parent)?;
-            if (water, withdrawal_serial) == self.archive_revision()? {
-                Ok(parent)
+        ))?;
+        let mut rows = query.query([source])?;
+        let mut full = None;
+        let mut competing_append = false;
+        while let Some(row) = rows.next()? {
+            let id: Id = row.get(0)?;
+            if let Some(water) = row.get::<_, Option<i64>>(1)? {
+                ensure!(full.is_none(), ArchiveError::AmbiguousTip);
+                full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
             } else {
-                self.snapshot_id(&source, [parent].into())
+                let tip = self.custody_head(id)?;
+                // Selected cuts build a new tree. Explicit custody appends bootstrap a
+                // lineage or name their physical parent as their sole origin.
+                competing_append |= tip.bootstrap
+                    || tip
+                        .parent
+                        .is_some_and(|parent| tip.origins.iter().copied().eq([parent]));
             }
-        })
+        }
+        drop(rows);
+        let (parent, water, withdrawal_serial, source) = full.ok_or(ArchiveError::NoFullTip)?;
+        ensure!(!competing_append, ArchiveError::AmbiguousTip);
+        self.active_manifest(parent)?;
+        if (water, withdrawal_serial) == self.archive_revision()? {
+            Ok(parent)
+        } else {
+            self.snapshot_id(&source, [parent].into())
+        }
     }
 
     pub(crate) fn archive_revision(&self) -> Result<(i64, i64)> {
@@ -899,32 +902,41 @@ impl Archive {
         source: &str,
         parents: IdSet,
         roots: IdSet,
+        limits: ArchiveLimits,
+    ) -> Result<Snapshot> {
+        self.write_batch(|| self.selected_snapshot_with_limits_in(source, parents, roots, limits))
+    }
+
+    pub(crate) fn selected_snapshot_with_limits_in(
+        &self,
+        source: &str,
+        parents: IdSet,
+        roots: IdSet,
         mut limits: ArchiveLimits,
     ) -> Result<Snapshot> {
+        debug_assert!(!self.db.is_autocommit());
         ensure!(!roots.is_empty(), super::ArchiveFailure::InvalidSelection);
-        self.write_batch(|| {
-            let mut pending: Vec<_> = roots.iter().copied().collect();
-            let mut objects = roots;
-            while let Some(id) = pending.pop() {
-                limits.charge(self.size(id)?)?;
-                let (bytes, access) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
-                limits.charge(self.size(access)?)?;
-                self.check_access(access, "read")?;
-                let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
-                // Records carry their own grant. A blob's grant is custody metadata.
-                let blob_grant = record.is_none().then_some(access);
-                for dependency in blob_grant
-                    .into_iter()
-                    .chain(record.iter().flat_map(Record::inputs))
-                {
-                    limits.charge(0)?;
-                    if objects.insert(dependency) {
-                        pending.push(dependency);
-                    }
+        let mut pending: Vec<_> = roots.iter().copied().collect();
+        let mut objects = roots;
+        while let Some(id) = pending.pop() {
+            limits.charge(self.size(id)?)?;
+            let (bytes, access) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
+            limits.charge(self.size(access)?)?;
+            self.check_access(access, "read")?;
+            let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
+            // Records carry their own grant. A blob's grant is custody metadata.
+            let blob_grant = record.is_none().then_some(access);
+            for dependency in blob_grant
+                .into_iter()
+                .chain(record.iter().flat_map(Record::inputs))
+            {
+                limits.charge(0)?;
+                if objects.insert(dependency) {
+                    pending.push(dependency);
                 }
             }
-            self.seal_members(source, parents, objects)
-        })
+        }
+        self.seal_members(source, parents, objects)
     }
 
     /// Check a payload and its access descriptor through their authenticated inventory paths.
@@ -1008,6 +1020,46 @@ mod tests {
         let later = reader.explain(&cut, &roots, "read", 2, 0);
         assert_eq!(later.visited, [a].into());
         assert!(later.frontier.contains_key(&b));
+        Ok(())
+    }
+
+    #[test]
+    fn names_and_authorized_reads_share_one_view_and_expire_on_withdrawal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("evidence.nao");
+        let writer = Archive::open(&path)?;
+        writer.db.busy_timeout(std::time::Duration::ZERO)?;
+        let id = writer
+            .blob(b"original", Id::blob(crate::profile::PUBLIC))?
+            .id;
+        let head = writer.snapshot_id("sample", Default::default())?;
+        let reader = Archive::open_for_read(&path)?;
+        let scope = reader.references(Some(head), "read");
+        let name = format!("b:{}", &id.to_string()[4..16]);
+        reader.at_head(&"@sample".parse()?, |selected| {
+            assert_eq!(selected, head);
+            assert_eq!(scope.compact("member", &id)?, name);
+            // The second connection cannot invalidate the first connection's
+            // view between presenting a name, resolving it and reading the bytes.
+            let failed = writer.withdraw(id).unwrap_err();
+            assert_eq!(
+                failed
+                    .downcast_ref::<rusqlite::Error>()
+                    .unwrap()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            let actual = scope.resolve(&name.parse()?)?;
+            assert_eq!(reader.resolve(head, actual, "read")?, b"original");
+            Ok(())
+        })?;
+        writer.withdraw(id)?;
+        assert_eq!(
+            scope.resolve(&name.parse()?).unwrap_err().downcast_ref(),
+            Some(&ArchiveError::UnavailableInput)
+        );
+        assert_eq!(scope.compact("member", &id)?, serde_json::json!(id));
+        assert!(reader.resolve(head, id, "read").is_err());
         Ok(())
     }
 

@@ -55,7 +55,12 @@ pub fn failure(out: &Output) -> Result<Value> {
 
 pub fn explicit(root: &Path, db: impl AsRef<OsStr>, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nao"));
-    command.current_dir(root).arg("--db").arg(db).args(args);
+    command
+        .current_dir(root)
+        .arg("--full-ids")
+        .arg("--db")
+        .arg(db)
+        .args(args);
     command
 }
 
@@ -67,12 +72,15 @@ pub fn run_json(root: &Path, db: impl AsRef<OsStr>, args: &[&str]) -> Result<Val
 pub struct Cli<'a>(pub &'a Path, pub &'a Path);
 
 impl Cli<'_> {
+    /// Compare complete identities in conformance fixtures.
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nao"));
+        let mut command = self.local();
+        command.arg("--full-ids").args(args);
         command
-            .current_dir(self.1)
-            .env("NAO_ARCHIVE", self.0)
-            .args(args);
+    }
+    pub fn local(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nao"));
+        command.current_dir(self.1).env("NAO_ARCHIVE", self.0);
         command
     }
     pub fn invoke(&self, args: &[&str]) -> Result<Output> {

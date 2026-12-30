@@ -1,4 +1,4 @@
-use super::{Archive, Effect, Id, Path, PathBuf, Result, Subcommand, input};
+use super::{Archive, Id, Output, PathBuf, Result, Subcommand, input};
 use super::{ArgumentRules, Contract, FileRole, Quantity};
 use crate::{profile::PUBLIC, science::Permissions};
 
@@ -56,7 +56,7 @@ pub(super) enum Command {
         input: super::RecordRef,
         /// Convert a numeric result to this exact unit definition. Default is the reference scale.
         #[arg(long, implicit = "reference_scale")]
-        unit: Option<Id>,
+        unit: Option<super::RecordRef>,
         /// Limit dependency traversal and interpreter work separately. Maximum 100000.
         #[arg(long, default_value_t = 10000, add = Quantity::EVALUATION)]
         #[arg(add = super::Charges(&["dependencies", "interpreter_operations"]))]
@@ -64,14 +64,14 @@ pub(super) enum Command {
     },
 }
 
-pub(super) fn run(path: &Path, command: Command, effect: Effect) -> Result<()> {
+pub(super) fn run(command: Command, out: Output) -> Result<()> {
     match command {
         Command::Admit { request, access } => {
             let request: ScienceAdmission = input(&request)?;
             let policy = request
                 .permissions
                 .document(&request.receiver, &request.definitions)?;
-            effect.print(Archive::update(path, |db| {
+            out.effect.print(Archive::update(out.path, |db| {
                 db.document(&policy, access.unwrap_or(Id::blob(PUBLIC)))
             })?)
         }
@@ -81,25 +81,21 @@ pub(super) fn run(path: &Path, command: Command, effect: Effect) -> Result<()> {
             projection,
             attestation,
             budget,
-        } => effect.print(Archive::open_for_read(path)?.verify_disclosure(
-            head,
-            policy,
-            projection,
-            attestation,
-            budget,
-        )?),
+        } => out.at(head.into(), "read", |db, head, scope| {
+            let report = db.verify_disclosure(head, policy, projection, attestation, budget)?;
+            out.complete(scope, report)
+        }),
         Command::Compute {
             head,
             policy,
             input,
             unit,
             budget,
-        } => {
-            let db = Archive::open_for_read(path)?;
-            effect.print(db.at_record(head, input, "read", |head, input| {
-                db.compute(head, policy, input, unit, budget)
-            })?)
-        }
+        } => out.at(head, "read", |db, head, scope| {
+            let input = scope.resolve(&input)?;
+            let unit = unit.as_ref().map(|r| scope.resolve(r)).transpose()?;
+            out.complete(scope, db.compute(head, policy, input, unit, budget)?)
+        }),
     }
 }
 

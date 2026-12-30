@@ -1,6 +1,7 @@
 """Check the published schema with an independent validator and a real nao binary."""
 
 from functools import partial
+import base64
 import hashlib
 import json
 import os
@@ -101,9 +102,10 @@ class Client:
                     return node, variant["operation"]
         return node, node["operation"]
 
-    def invoke(self, work, db, *args, data=None, reject=0, raw=False):
+    def invoke(self, work, db, *args, data=None, reject=0, raw=False, local=False):
         location = ["--db", db] if db is not None else []
-        proc = subprocess.run([self.nao, *location, *args], input=data, capture_output=True,
+        mode = [] if local else [self.protocol.caps["cli"]["references"]["full"]]
+        proc = subprocess.run([self.nao, *location, *mode, *args], input=data, capture_output=True,
                               cwd=work, env=self.env, timeout=120)
         require(proc.returncode == reject and not (proc.stdout if reject else proc.stderr),
                 f"unexpected response to {args}: {proc.returncode} {proc.stderr[:400]}")
@@ -324,16 +326,56 @@ def verify(nao, directory):
             "explicit scan used the local projection")
     require(cli(search["command"], "-", "--head", head, value=dict(query, scan=True)) == scanned,
             "the scan option did not select the same path as the query")
-    head_ref = page["head_reference"]
     require(before["hits"] == page["hits"] and page["index"] == "ready" and page["after"],
             "the indexed and scanned first pages differ")
+    # Derive the local presentation independently for these public, unique
+    # objects. Keep the query hash and all user fields literally unchanged.
+    refs = caps["cli"]["references"]
+    slots = spec["generated"]["navigation"]
+    require(refs["slots"] == "generated.navigation" and refs["full"] in tree["shared"],
+            "missing local navigation discovery")
+
+    def shorten(plan, data):
+        if plan is None or data is None:
+            return data
+        if isinstance(plan, str):
+            if plan in ("head", "member"):
+                check("Id", data)
+                marker = refs["blob_prefix"] if plan == "member" and data.startswith("1:1:") else ""
+                return marker + data[4:4 + refs["navigation_digits"]]
+            return shorten(slots[plan], data)
+        if isinstance(plan, list):
+            return [shorten(plan[0], row) for row in data]
+        return {shorten(plan.get("$keys"), k): shorten(plan.get("$values", plan.get(k)), v)
+                for k, v in data.items()}
+
+    head_ref = shorten("head", head)
+    require(cli(refs["expand"], "--snapshots", head_ref) == [head], "wrong working pin")
+    local_query = shorten(search["query"], query)
+    require(local_query != query, "local input did not shorten any link")
+    local = invoke(search["command"], "-", "--head", head_ref, data=compact(local_query), local=True)
+    check(report["result"], local)
+    expected_page = shorten(search["result"], page)
+    cursor = expected_page.pop("after")
+    require(local["data"] == expected_page and local["resume"] == {"argument": "--after", "value": cursor},
+            "wrong local witnesses or continuation")
+    position = base64.b64decode(cursor[1:], altchars=b"-_", validate=True)
+    require(cursor.startswith("s") and len(position) == 66 and position[0] == 1
+            and catalog_id(position[33:]) == page["hits"][-1]["id"], "wrong search cursor bytes")
+    local_value = invoke("science", "compute", head_ref, reader, shorten("member", observation), local=True)
+    require(local_value["data"] == shorten("Calculation", result), "local calculation changed its values")
     hits = list(page["hits"])
     while page["after"]:
         page = cli(search["command"], "-", "--head", head, "--after", page["after"], value=query)
         hits.extend(page["hits"])
     require(len(hits) == 2 and observation in {hit["id"] for hit in hits}, "search lost an observation")
-    for hit in hits:
-        retrieved = cli("show", head_ref, hit["reference"])
+    short_ids = [shorten("member", hit["id"]) for hit in hits]
+    require(cli(refs["expand"], "--head", head_ref, *short_ids) == [hit["id"] for hit in hits],
+            "wrong batch resolution")
+    for hit, name in zip(hits, short_ids):
+        retrieved = cli("show", head_ref, name)
+        require(invoke("show", head_ref, name, local=True)["data"] == shorten("Document", retrieved),
+                "local document and independent links disagree")
         witness, = hit["links"]
         require(retrieved["inputs"][witness["input"]]["target"] == schema_id, "wrong navigation witness")
     require(cli("history", "--record", observation)["record"] == observation, "wrong history selection")

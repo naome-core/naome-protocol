@@ -897,7 +897,7 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let hits = result["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["id"], json!(correction));
-    let impact = cli.run(&["impact", pin, identifier(&hits[0]["reference"])])?;
+    let impact = cli.run(&["impact", pin, identifier(&hits[0]["id"])])?;
     assert!(
         impact["by_kind"]["assessment"]
             .as_array()
@@ -2145,7 +2145,7 @@ fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdraw
     let mut child = Command::new(env!("CARGO_BIN_EXE_nao"))
         .current_dir(root)
         .env("NAO_ARCHIVE", &path)
-        .arg("assess-session")
+        .args(["--full-ids", "assess-session"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -2439,6 +2439,30 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
     assert_eq!(short["budget_bytes"], 699_999);
     assert_eq!(short["required_bytes"], 700_000);
     assert_eq!(short["next_action"], "increase_byte_budget");
+    let local = Cli(&path, root)
+        .local()
+        .args([
+            "recover",
+            "file",
+            &head.to_string()[4..16],
+            &descriptor.to_string()[4..16],
+            "complete.bin",
+            "--bytes",
+            "699999",
+        ])
+        .output()?;
+    let issue = support::cli::failure(&local)?;
+    assert_eq!(issue["head"], &head.to_string()[4..16]);
+    assert_eq!(issue["descriptor"], &descriptor.to_string()[4..16]);
+    for field in [
+        "code",
+        "next_action",
+        "budget_bytes",
+        "required_bytes",
+        "effect",
+    ] {
+        assert_eq!(issue[field], short[field]);
+    }
     assert!(!root.join("complete.bin").exists());
     let recovered = recover(
         descriptor,
@@ -3053,6 +3077,29 @@ fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() ->
     )?;
     let value = response_data(&response)?;
     assert!(value["receipt"].is_string());
+    let db = root.join("review");
+    let client = Cli(&db, root);
+    let short = support::cli::pipe(
+        client
+            .local()
+            .args(["custody", "trace", "-", &first, "--receipt"]),
+        &serde_json::to_vec(&federation)?,
+    )?;
+    let local = response_data(&short)?;
+    let name = local["receipt"].as_str().unwrap();
+    assert_eq!(name, &value["receipt"].as_str().unwrap()[4..16]);
+    assert_eq!(local["report"], value["report"]);
+    assert_eq!(
+        client.run(&["refs", "--receipts", name])?,
+        json!([value["receipt"]])
+    );
+    let receipt = client.run(&["custody", "receipt", name])?;
+    assert_eq!(
+        receipt,
+        client.run(&["custody", "receipt", value["receipt"].as_str().unwrap()])?
+    );
+    client.reject(&["refs", "--snapshots", name], "unknown_snapshot")?;
+    client.reject(&["refs", "--receipts", "@"], "invalid_arguments")?;
     let report = &value["report"];
     assert_eq!(report["standing"], "open");
     assert_eq!(
@@ -3241,5 +3288,104 @@ fn status_returns_a_single_error_for_a_path_that_json_cannot_represent() -> Resu
     assert!(!path.exists());
     assert_eq!(error["next_action"], "select_archive_explicitly");
     assert_eq!(error["effect"], "none");
+    Ok(())
+}
+
+#[test]
+fn local_assessment_session_and_replay_expand_to_the_same_canonical_receipt() -> Result<()> {
+    use support::cli::{pipe, report};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("evidence.nao");
+    let cli = Cli(&path, root.path());
+    let archive = Archive::open(&path)?;
+    let study = fixture::seed(&archive)?;
+    let pin = study.s0;
+    let head = &pin.to_string()[4..16];
+    let names = archive.references(Some(pin), "read");
+    let q = &study.queries[2];
+    let compact = names.compact("AssessmentQuery", q)?;
+    assert_eq!(identifier(&compact["target"]).len(), 12);
+    assert_eq!(compact["policy"], json!(q.policy));
+    assert_eq!(names.expand("AssessmentQuery", compact.clone())?, json!(q));
+    let bytes = serde_json::to_vec(&compact)?;
+    assert!(serde_json::from_slice::<naome_protocol::evaluation::Query>(&bytes).is_err());
+    let request = |value: &Value| {
+        pipe(
+            cli.local().args(["assess", head, "-"]),
+            &serde_json::to_vec(value)?,
+        )
+    };
+    let unchanged = fs::read(&path)?;
+    let mut invalid = compact.clone();
+    invalid["policy"] = json!(&q.policy.to_string()[4..16]);
+    assert_eq!(failure(&request(&invalid)?)?["code"], "invalid_json");
+    let mut duplicate = compact.clone();
+    let repeated = duplicate["arguments"][0].clone();
+    duplicate["arguments"] = json!([repeated, q.arguments[0]]);
+    let problem = failure(&request(&duplicate)?)?;
+    assert_eq!(problem["code"], "duplicate_argument");
+    assert_eq!(problem["argument"], repeated);
+    assert!(!problem.to_string().contains(&q.arguments[0].to_string()));
+    assert_eq!(fs::read(&path)?, unchanged);
+    let response = report(&request(&compact)?)?;
+    let local = &response["data"];
+    let receipt = identifier(&local["id"]);
+    assert_eq!(receipt.len(), 12);
+    assert_eq!(local["assessment_scope"]["evidence_head"], head);
+    assert_eq!(local["assessment_scope"]["target"], compact["target"]);
+    let exact = names.expand("AssessmentReport", local.clone())?;
+    let id: Id = serde_json::from_value(exact["id"].clone())?;
+    assert_eq!(id, archive.local_record_ref(&receipt.parse()?)?);
+    let canonical =
+        response_data(&cli.stdin(&["assess", &pin.to_string(), "-"], &serde_json::to_vec(q)?)?)?;
+    assert_eq!(exact, canonical);
+    let warrants = response_data(&pipe(
+        cli.local()
+            .args(["assess", head, "-", "--explain-warrants"]),
+        &bytes,
+    )?)?;
+    let original = response_data(&cli.stdin(
+        &["assess", head, "-", "--explain-warrants"],
+        &serde_json::to_vec(q)?,
+    )?)?;
+    assert_eq!(names.expand("WarrantReport", warrants)?, original);
+    let frame = json!({"head":head,"query":compact});
+    let session = report(&pipe(
+        cli.local().arg("assess-session"),
+        &serde_json::to_vec(&frame)?,
+    )?)?;
+    let restored = names.expand("AssessmentReport", session["data"].clone())?;
+    assert_eq!(restored["receipt"], exact["receipt"]);
+    assert_eq!(restored["id"], exact["id"]);
+    let replay = response_data(
+        &cli.local()
+            .args(["replay", receipt, "--require-match"])
+            .output()?,
+    )?;
+    assert_eq!(replay["matches"], true);
+    assert_eq!(
+        names.expand("LocalReplay", replay)?,
+        json!(archive.replay_local_assessment(id)?)
+    );
+    let joint = archive.snapshot_id("joint", [pin].into())?;
+    let joint_pin = joint.to_string();
+    let scope = archive.references(Some(joint), "read");
+    let at = &joint_pin[4..16];
+    let argv = ["replay", receipt, "--head", at, "--require-match"];
+    let linked = response_data(&cli.local().args(argv).output()?)?;
+    assert_eq!(scope.expand("ReceiptReplay", linked)?, cli.run(&argv)?);
+    let next = ["reassess", receipt, "--head", at];
+    let follow = response_data(&cli.local().args(next).output()?)?;
+    let expanded = scope.expand("Reassessment", follow.clone())?;
+    assert_eq!(expanded, cli.run(&next)?);
+    assert_eq!(expanded["previous"], json!(id));
+    let successor = archive.local_record_ref(&identifier(&follow["id"]).parse()?)?;
+    assert!(archive.replay_local_assessment(successor)?.matches);
+    let saved = archive.read(joint, id, "read")?;
+    let raw = serde_json::to_string(&saved)?;
+    assert!(raw.contains(&q.target.to_string()));
+    assert!(raw.contains(&q.arguments[0].to_string()));
+    assert!(raw.contains(&pin.to_string()));
+    assert!(!raw.contains(&format!("\\\"{head}\\\"")));
     Ok(())
 }

@@ -31,7 +31,7 @@ pub(super) fn serve(
     archive: &Archive,
     mut input: impl BufRead,
     mut output: impl Write,
-    effect: Effect,
+    out: super::Output,
 ) -> Result<()> {
     let mut progress = Progress::default();
     let mut session = AssessmentSession::new(archive);
@@ -47,17 +47,22 @@ pub(super) fn serve(
             return Ok(());
         }
         ensure!(n as u64 <= LINE_LIMIT, RequestTooLarge);
-        let assessment = serde_json::from_slice::<SessionRequest>(&line)
-            .map_err(Into::into)
-            .and_then(|request| {
-                session.assess_and_deposit_report(request.head, &Query::try_from(request.query)?)
-            });
+        let assessment = archive.write_batch(|| {
+            let head = super::request_head(archive, &line, "head")?;
+            let scope = archive.references(Some(head), "read");
+            let request: SessionRequest = scope.decode("SessionRequest", &line)?;
+            ensure!(
+                head == request.head,
+                crate::store::ArchiveError::InvalidReference
+            );
+            let query = out.detail(scope, Query::try_from(request.query).map_err(Into::into))?;
+            let value = out.detail(scope, session.assess_in(head, &query))?;
+            out.prepare(scope, &value, Decision::assessment(&value))
+        });
         match assessment {
-            Ok(value) => {
+            Ok(frame) => {
                 progress.receipts_saved += 1;
-                effect.frame(&mut output, Decision::assessment(&value), |w| {
-                    Ok(serde_json::to_writer(w, &value)?)
-                })?;
+                frame.write(&mut output)?;
             }
             Err(error) => {
                 write_line(&mut output, Effect::None, |w| {

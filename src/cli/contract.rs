@@ -253,7 +253,8 @@ pub(super) fn capabilities() -> Value {
             "navigation_digits":crate::store::NAVIGATION_DIGITS,
             "max_candidates":crate::store::MAX_PREFIX_CANDIDATES,
             "max_bytes":crate::store::REFERENCE_BYTES,
-            "head":"head_ref","record":"record_ref","tip":"@"
+            "head":"head_ref","record":"record_ref","catalog":"catalog_ref","tip":"@",
+            "blob_prefix":"b:", "full":"--full-ids", "expand":"refs", "slots":"generated.navigation"
         },
         "max_capture_chunks":crate::payload::MAX_CAPTURE_CHUNKS,
         "max_federation_heads":crate::store::custody::Federation::MAX_HEADS,
@@ -593,7 +594,7 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
     types!(
         crate::comparison::ComparisonRule=>"string",
         super::search::Position=>"search_position",
-        super::HeadRef=>"head_ref",super::RecordRef=>"record_ref",
+        super::CatalogRef=>"catalog_ref",super::HeadRef=>"head_ref",super::RecordRef=>"record_ref",
         Id=>"id",String=>"string",std::path::PathBuf=>"path",u64=>"u64",usize=>"usize",
         PublicKey=>"public_key",crate::store::RecordCursor=>"record_cursor",
     );

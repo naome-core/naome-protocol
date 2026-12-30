@@ -217,11 +217,13 @@ fn independent_full_reference_and_pages_agree_on_typed_filters() -> Result<()> {
     assert_eq!(scan.index, SearchIndex::Bypassed);
     assert_eq!(scan.examined, docs.len());
     assert_eq!(scan.hits, page.hits);
-    let hit = &page.hits[0];
+    let view = db.references(Some(head), "read");
+    let compact = view.compact("SearchPage", &page)?;
     assert_eq!(
-        db.resolve_record_ref(head, &hit.reference.parse()?, "read")?,
-        hit.id
+        view.resolve(&compact["hits"][0]["id"].as_str().unwrap().parse()?)?,
+        page.hits[0].id
     );
+    assert_eq!(view.expand("SearchPage", compact)?, json!(page));
     Ok(())
 }
 
@@ -363,10 +365,16 @@ fn exact_decimal_boundaries_do_not_round_or_expand_exponents() -> Result<()> {
                 "{number}"
             );
             let mut q = query(&format!(r#"{{"eq":{number}}}"#))?;
-            // Equal magnitudes and long decimal prefixes can share an index key.
-            // A false positive on the first page must not hide a later exact hit.
             q.budget = 1;
             assert_eq!(ids(&collect(&db, head, &q, status)?), [expected[i]].into());
+            if status == SearchIndex::Ready {
+                // Equal magnitudes, signed zeros and long shared prefixes must
+                // not spend the first page on other canonical tokens here.
+                let page = db.search(head, &q, None)?;
+                assert_eq!(page.examined, 1, "{number}");
+                assert_eq!(ids(&page.hits), [expected[i]].into(), "{number}");
+                assert!(page.after.is_none(), "{number}");
+            }
         }
     }
     Ok(())
@@ -1114,8 +1122,15 @@ fn cli_reports_scans_index_and_navigation_with_typed_failures() -> Result<()> {
     assert_eq!(page["status"], "partial");
     assert_eq!(page["next_action"], "continue_scan");
     assert_eq!(page["data"]["head"], pin);
-    let head_ref = page["data"]["head_reference"].as_str().unwrap();
+    let local_page = cli::report(&cli::pipe(
+        cli.local().args(["search", "-"]),
+        &serde_json::to_vec(&query)?,
+    )?)?;
+    let head_ref = local_page["data"]["head"].as_str().unwrap();
     assert_eq!(head_ref, &pin[4..16]);
+    assert!(local_page["data"].get("head_reference").is_none());
+    assert_eq!(page["resume"], local_page["resume"]);
+    assert!(local_page["data"]["after"].is_null());
     let after = page["resume"]["value"].as_str().unwrap();
     let inventory = |args: &[&str], filter: Value| {
         cli.stdin(
@@ -1165,7 +1180,11 @@ fn cli_reports_scans_index_and_navigation_with_typed_failures() -> Result<()> {
     assert_eq!(delta["since"], before.to_string());
     let hit = &delta["hits"][0];
     assert_eq!(hit["id"], second.to_string());
-    let short = hit["reference"].as_str().unwrap();
+    let compact = db
+        .references(Some(head), "read")
+        .compact("SearchHit", hit)?;
+    let short = compact["id"].as_str().unwrap();
+    assert_eq!(short, &second.to_string()[4..16]);
     assert_eq!(cli.run(&["show", head_ref, short])?["subject"], "sensor");
     cli.run(&["explain", prefix, short])?;
     for (q, code) in [

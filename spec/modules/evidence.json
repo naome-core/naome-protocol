@@ -312,7 +312,7 @@
         "type": "array"
       },
       "RecordCursor": {
-        "pattern": "^1:1:[0-9a-f]{64}/1:0:[0-9a-f]{64}$",
+        "pattern": "^r[A-Za-z0-9_-]{88}$",
         "type": "string"
       },
       "SavedQuery": {

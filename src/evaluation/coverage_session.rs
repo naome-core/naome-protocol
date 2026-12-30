@@ -46,8 +46,12 @@ impl<'a> AssessmentSession<'a> {
         head: Id,
         query: &Query,
     ) -> Result<AssessmentReport> {
+        self.archive.write_batch(|| self.assess_in(head, query))
+    }
+
+    pub(crate) fn assess_in(&mut self, head: Id, query: &Query) -> Result<AssessmentReport> {
         self.archive
-            .assess_and_deposit_using(head, query, Some(&mut self.cache))
+            .assess_and_deposit_in(head, query, Some(&mut self.cache))
     }
 }
 
@@ -59,7 +63,7 @@ struct CachedRecord {
 }
 
 #[derive(Default)]
-pub(super) struct CoverageCache {
+pub(crate) struct CoverageCache {
     records: BTreeMap<Id, CachedRecord>,
     profile_verified: bool,
     work: NoticeScanWork,
