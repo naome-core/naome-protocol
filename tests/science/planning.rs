@@ -456,3 +456,106 @@ fn revising_a_premise_requires_new_evidence_and_preserves_both_objectives() -> R
     assert_eq!(peer.revisit(now, policy, previous, WORK)?, first);
     Ok(())
 }
+
+#[test]
+fn executable_conditions_preserve_the_boundary_and_the_triggering_evidence() -> Result<()> {
+    use support::fixture::{public_key, sign};
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let method = s.program(
+        &[("x", qty)],
+        json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
+        vec![link("result-type", qty)],
+    )?;
+    let lower = s.above(qty, unit, 0)?;
+    let recheck = s.above(qty, unit, 5)?;
+    let label = "recalibrate";
+    let plan = |rule| {
+        s.put(
+            Kind::Plan,
+            json!({"use_range":"above zero","recalibrate":"above five ticks"}),
+            vec![
+                link("method", method),
+                named("trigger", "use_range", lower),
+                named("trigger", label, rule),
+            ],
+        )
+    };
+    let registration = plan(recheck)?;
+    let non_boolean = plan(method)?;
+    let policy = s.receive(Default::default(), json!({"notice":[public_key(9)]}))?;
+    let withheld = s.policy(Some(recheck))?;
+    let values = [s.number(unit, 4)?, s.number(unit, 5)?, s.number(unit, 6)?];
+    let head = s.db.snapshot_id("operating range", Default::default())?;
+    let step = |plan, x: Option<Id>| ResearchStep::Check {
+        plan,
+        trigger: label.into(),
+        inputs: x.map(|id| ("x".into(), id)).into_iter().collect(),
+    };
+    let run = |plan, policy, x| s.db.investigate(head, policy, &step(plan, x), WORK);
+    for absent in [None, Some(Id::blob(b"missing"))] {
+        assert_eq!(
+            run(registration, policy, absent)?.state,
+            ResearchState::NeedEvidence
+        );
+    }
+    assert!(run(non_boolean, policy, Some(values[0])).is_err());
+    assert!(run(registration, withheld, Some(values[0])).is_err());
+    assert_eq!(
+        s.db.snapshot_id("operating range", Default::default())?,
+        head
+    );
+    let mut last = None;
+    for (i, &id) in values.iter().enumerate() {
+        let request = step(registration, Some(id));
+        let (sealed, result) = rounds::transfer(&s.db, head, policy, &request, WORK)?;
+        let event = &result.events[0];
+        let ResearchResult::Checked {
+            rule,
+            ref explanation,
+            ref calculation,
+        } = event.finding
+        else {
+            panic!()
+        };
+        assert_eq!(rule, recheck);
+        assert_eq!(event.request, request);
+        assert_eq!(explanation, "above five ticks");
+        assert_eq!(
+            calculation.value,
+            naome_protocol::science::Value::Truth { value: i == 2 }
+        );
+        assert!(calculation.definitions.contains(&method));
+        assert_eq!(s.db.read(sealed, event.id, "read")?.one("input")?, id);
+        last = Some((sealed, event.id, result));
+    }
+    let (sealed, id, result) = last.unwrap();
+    let notice = s.withdraw(values[2], "unstable reference")?;
+    sign(&s.db, notice, SCOPE, "notice", 9)?;
+    let observation = s.number(unit, 7)?;
+    let after = s.db.snapshot_id("new evidence", [sealed].into())?;
+    assert_eq!(s.db.revisit(sealed, policy, id, WORK)?, result);
+    assert_eq!(
+        s.db.revisit(after, policy, id, WORK)?.state,
+        ResearchState::Reassess
+    );
+    assert!(
+        s.db.investigate(
+            after,
+            policy,
+            &ResearchStep::Observe {
+                decision: id,
+                observation
+            },
+            WORK
+        )
+        .is_err()
+    );
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, sealed)?;
+    peer.withdraw(Id::blob(b"6"))?;
+    assert_eq!(
+        peer.revisit(sealed, policy, id, WORK)?.state,
+        ResearchState::NeedEvidence
+    );
+    Ok(())
+}

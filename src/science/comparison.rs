@@ -22,7 +22,12 @@ impl Registration {
         observations: Observations<'_>,
         bytes: &mut ReadBudget,
     ) -> Result<(Calculation, Option<Json>)> {
-        let roots: Vec<_> = self.programs().map(|(_, id)| id).collect();
+        let triggers = plan.triggers()?;
+        let roots: Vec<_> = self
+            .programs()
+            .map(|(_, id)| id)
+            .chain(triggers.values().copied())
+            .collect();
         let Registration {
             method,
             check,
@@ -52,6 +57,9 @@ impl Registration {
         let mut engine = Engine::new(&docs, super::Grants::read(policy)?, plan, budget);
         if named {
             engine = engine.reading(&mut reader);
+        }
+        for &rule in triggers.values() {
+            engine.function(rule, 0)?.signature.parameters_for(None)?;
         }
         let mut program = engine.function(check.unwrap_or(method), 0)?;
         // Irregular studies supply the complete canonical log to both programs.

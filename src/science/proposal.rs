@@ -21,6 +21,17 @@ pub(crate) fn decision_rule(
     let mut engine =
         Engine::new(docs, super::Grants::read(policy)?, question, budget).reading(reader);
     let program = engine.function(rule, 0)?;
+    if question.kind == crate::profile::Kind::Plan {
+        let method = match (
+            question.unqualified("method")?,
+            question.unqualified("comparison")?,
+        ) {
+            (Some(id), None) | (None, Some(id)) => id,
+            _ => bail!(Invalid),
+        };
+        engine.function(method, 0)?;
+        program.signature.parameters_for(None)?;
+    }
     let mut names = inputs
         .iter()
         .map(|(name, &id)| (name.as_str(), id))
@@ -30,7 +41,10 @@ pub(crate) fn decision_rule(
         if let Some(id) = names.remove(name) {
             engine.parameter(id, ty, 1)
         } else {
-            check_record(name == "context" && engine.types[&ty].accepts_document())?;
+            ensure!(
+                name == "context" && engine.types[&ty].accepts_document(),
+                crate::investigation::Pending
+            );
             engine.json_input(ty, context.take().context(Invalid)?())
         }
     })?;

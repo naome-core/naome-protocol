@@ -5,6 +5,7 @@ use crate::{
     profile::{link, qualified_link},
     store::{Archive, ReadBudget},
 };
+pub(crate) use workflow::Pending;
 pub use workflow::{ResearchEvent, ResearchResult, ResearchState, ResearchStep, ResearchTrace};
 
 json_object! {

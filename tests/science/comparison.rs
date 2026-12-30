@@ -465,13 +465,15 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     )?;
     let parent = support::study_arm(&study.db, 8, vec![])?;
     let candidate = support::study_arm(&study.db, 9, vec![link("method", parent)])?;
+    let trigger = study.above(time, tick, 20)?;
     let plan = |rule, check: Option<Id>| {
         study.put(Kind::Plan,json!({
         "rule":"defined-study","comparison_budget":1000,"independent_roles":["sample"],"design":"paired latency",
         "schedule":["candidate","parent"],
-        "limits":{"candidate":{"runs":2},"parent":{"runs":2}},"use_range":"same task family","reassess_when":"new workload"
+        "limits":{"candidate":{"runs":2},"parent":{"runs":2}},"use_range":"same task family","reassess_when":"more than twenty ticks"
     }),vec![named("arm","parent",parent),named("arm","candidate",candidate),link("protected",protected),
-        link("comparison",delta),link("criterion",rule)].into_iter().chain(check.map(|id|link("study-check",id))).collect())
+        link("comparison",delta),link("criterion",rule)].into_iter().chain(check.map(|id|link("study-check",id)))
+        .chain(check.map(|_|named("trigger","reassess_when",trigger))).collect())
     };
     let loose = plan(permissive, None)?;
     let tight = plan(strict, None)?;
@@ -600,6 +602,21 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
             json!([3, 1])
         );
         assert!(result.roles("parent").next().is_none());
+        if request.plan == checked {
+            assert_eq!(result.one("trigger")?, trigger);
+            let fresh = study.number(tick, 21)?;
+            let pin = study.db.snapshot_id("recheck", [issued.id()?].into())?;
+            let step = naome_protocol::investigation::ResearchStep::Check {
+                plan: checked,
+                trigger: "reassess_when".into(),
+                inputs: [("x".into(), fresh)].into(),
+            };
+            let (_, events) = rounds::transfer(&study.db, pin, policy, &step, 10000)?;
+            assert_eq!(
+                json!(events.events[0].finding)["calculation"]["value"]["value"],
+                true
+            );
+        }
         assert_eq!(result.one("policy")?, policy);
         let peer = Archive::memory()?;
         let head = peer.merge_head(&study.db, issued.id()?)?;

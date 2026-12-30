@@ -10,6 +10,28 @@ use crate::{
 use anyhow::Error;
 use serde_json::Value;
 
+pub const TRIGGER: &str = "trigger";
+
+impl Document {
+    /// Each executable condition has an explanation on the same immutable plan.
+    pub(crate) fn triggers(&self) -> Result<BTreeMap<&str, Id>> {
+        ensure!(self.kind == Kind::Plan, Problem::Invalid);
+        let mut rules = BTreeMap::new();
+        for edge in self.links(TRIGGER) {
+            let field = edge.qualifier.as_str();
+            ensure!(
+                name(field)
+                    && self.text_field(field).is_some_and(|s| !s.trim().is_empty())
+                    && edge.target.is_record()
+                    && rules.insert(field, edge.target).is_none(),
+                Problem::Invalid
+            );
+        }
+        ensure!(rules.len() <= MAX_ITEMS, Problem::Limit);
+        Ok(rules)
+    }
+}
+
 pub const DEFINED_STUDY: &str = "defined-study";
 pub const EVIDENCE_COMPARISON: &str = "evidence-comparison";
 
@@ -53,6 +75,7 @@ impl ComparisonRule {
         let plan_links = plan.inputs.iter().all(|edge| match edge.role.as_str() {
             "comparison" | "study-check" | "criterion" => edge.qualifier.is_empty(),
             "arm" => study && name(&edge.qualifier),
+            TRIGGER => study && matches!(edge.qualifier.as_str(), "use_range" | "reassess_when"),
             "protected" | "question" | "source-input" => study && edge.qualifier.is_empty(),
             _ => false,
         });
@@ -331,6 +354,7 @@ impl InventoryReader<'_> {
             (Observations::Named(&report), BTreeMap::new())
         };
         links.extend(registration.programs().map(|(role, id)| link(role, id)));
+        links.extend(plan.links(TRIGGER).cloned());
         let grants = self
             .read_bounded(policy, &mut bytes)
             .context(Problem::Unavailable(policy))?;
@@ -439,7 +463,7 @@ impl InventoryReader<'_> {
         held: &IdSet,
     ) -> Result<BTreeSet<String>> {
         use TrialRejection::*;
-        let roots: Vec<_> = arms.values().copied().collect();
+        let mut roots: Vec<_> = arms.values().copied().collect();
         for &id in &roots {
             let item = self.read(id).context(TrialProtocolMismatch)?;
             ensure!(
@@ -459,6 +483,7 @@ impl InventoryReader<'_> {
             !roles.is_empty() && roles.iter().all(|role| !role.trim().is_empty()),
             Error::new(TrialProtocolMismatch).context("missing independence roles")
         );
+        roots.extend(plan.roles(TRIGGER));
         let methods = self.evidence_walk(&roots, self.member_count());
         ensure!(
             methods.frontier.is_empty(),

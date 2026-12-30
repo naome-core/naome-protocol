@@ -521,7 +521,8 @@
         "observation": "member",
         "original": "member",
         "plan": "member",
-        "question": "member"
+        "question": "member",
+        "rule": "member"
       },
       "ResearchStep": {
         "alternatives": {
@@ -532,6 +533,7 @@
           "$values": "member"
         },
         "observation": "member",
+        "plan": "member",
         "previous": "member",
         "question": "member",
         "rule": "member"

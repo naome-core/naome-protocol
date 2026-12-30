@@ -80,6 +80,8 @@ def example(nao, directory):
     plans = {label: sender.record("plan", dict(action=action, objective="bound drift"),
                                    [edge("question", question)])
              for label, action in [("false", "repeat"), ("true", "cross-check")]}
+    conditions = sender.record("plan", dict(reassess_when="Drift above five ticks"),
+                               [edge("method", rules[1]), edge("trigger", rules[0], "reassess_when")])
     initial = value(4)
     head = sender.call("snapshot", "instrument")
 
@@ -104,15 +106,22 @@ def example(nao, directory):
     revision = sender.call("science", "investigate", sender.seal(), policies[0], "-",
                            data=dict(step="revise", previous=outcome["events"][-1]["id"],
                                      question=revised))
+    condition = dict(step="check", plan=conditions, trigger="reassess_when", inputs=dict(x=result))
+    evaluated = sender.call("science", "investigate", sender.seal(), policies[0], "-", data=condition)
+    if evaluated["events"][0]["finding"]["calculation"]["value"] != {"type": "truth", "value": True}:
+        raise ValueError("the observed repeat must trigger reassessment")
     final = sender.seal()
     sender.exchange(peer, final)
     resumed = peer.call("science", "revisit", final, policies[1], decision)
     if resumed != outcome or resumed["state"] != "continue":
         raise ValueError("missing report at the recipient")
+    triggered = evaluated["events"][0]["id"]
+    if peer.call("science", "revisit", final, policies[1], triggered) != evaluated:
+        raise ValueError("the comparison with the registered boundary changed")
     branch = revision["events"][-1]["id"]
     if peer.call("science", "revisit", final, policies[1], branch) != revision:
         raise ValueError("the revised question must preserve its basis")
-    return dict(head=final, decision=decision, report=resumed["events"][-1]["id"], revision=branch,
+    return dict(head=final, decision=decision, reassessment=triggered, report=resumed["events"][-1]["id"], revision=branch,
                 choices=[c["events"][0]["finding"]["plan"] for c in choices], state=resumed["state"])
 
 

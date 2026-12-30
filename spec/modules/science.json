@@ -538,6 +538,7 @@
           "shared_result_nodes": 8192
         },
         "investigation": {
+          "condition_role": "trigger",
           "input": "ResearchStep",
           "output": "ResearchTrace",
           "record": "investigate",
@@ -913,6 +914,7 @@
       ]
     },
     "investigation": {
+      "check": "Bind a Plan with exactly one unqualified method or comparison, plus trigger links to Boolean programs qualified by distinct labels. Each label names a nonblank explanation field on the Plan. Require at most max_items triggers and named evidence inputs. Record plan, then input links in parameter name order, policy, the selected rule and snapshot. Bind the rule and method under the recipient grants. Bind the trigger inputs as for choose, supplying {plan,trigger} with plan fields for an unbound context. Use need_evidence for absent operands or an unknown value. Store checked with the rule ID, its explanation and the full Boolean calculation. True means the named condition holds, false that it does not. This is a separate observation of a condition. It neither executes a plan nor changes the earlier result.",
       "choose": "Anchor on a Question. Link question, rule, optional previous-step, then input and alternative groups, each qualified by its sorted label. Require a nonblank reason, distinct alternative Plan IDs, one or more alternatives and at most max_items per group. Plans share subject, scope and question and preserve any pinned objective exactly. A continuation binds the preceding observation as an input and keeps the question. Require every named input exactly once. An otherwise unbound document parameter context receives the question fields and alternative fields keyed by label as {question,alternatives}. Run the admitted program and retain its Calculation. Select by Boolean text true or false, vocabulary term or JSON string, matched literally to an alternative. An unknown value leaves the choice open.",
       "cost": "Limit each request to the evaluation step ceiling. Charge one shared allowance for current records, loaded dependency nodes including source blobs, historical members on every nested cut, checked events and executed operations. Each event also limits a dependency walk and each interpreter run by its saved budget. Share the standard read byte limit with fresh permissions at each cut. Refuse an incomplete scan. These are bounded research chains, not an external job scheduler.",
       "event": "Record an investigation/1 Decision with the subject and scope of its anchor, fields method, budget, request (ResearchStep) and finding (ResearchResult). After the step links add policy and any selected plan, then snapshot. Each link has an empty qualifier unless specified. The snapshot is the input inventory, outside its own membership. Require the complete read closure for the derived grant. Seal before resuming. Decisions linked to a snapshot convey read access only.",
@@ -1182,7 +1184,8 @@
       "result": "A Boolean comparison supplies criterion_met. With criterion pass the closed comparison metric to this Boolean program. Otherwise require study-check and a bytes, format or json result encoding an object with exactly result and selected under rules.portable.json. Use any JSON result and distinct observed arm names. An empty array is a valid choice. An unobserved, duplicated or unknown selection yields invalid_study_selection. Record registered and tested task counts, observation count, calculation, result, applicability and reassessment conditions in a Derivation. Each selected link binds the method ID to its arm name. A recipient can recompute the comparison from the same registration and signed evidence under its own grants. An affirmative result grants no permission to change a deployed method. Retain the signed evidence, registration, policy, protected tasks, calculation and conditions with any criterion_met, including false. A rejected study creates no result.",
       "schedule": "Optional schedule lists each arm exactly once. Require one row per task and arm, in manifest order then schedule order. Require exact exhaustion of each resource. Report invalid pairs by zero-based task index and expected task.",
       "scope": "The signature binds the report. It cannot establish actual resource use. For a reproducible procedure, a recipient can repeat each run on the named input and compare its measured cost with the signed row. For example, an evidence series (rules.interpretation) exposes the fuel used by each portable method during reassessment. Match the method, input and metering schedule, retain repetitions and flag any missing runs. Replaying the comparison alone uses the same reported costs.",
-      "separation": "Each protected task must bind each independence role. At precommitment walk the complete input closure of every method Profile in the study, then the closure of each protected task. Require complete, readable closures. Reject a protected task in the methods' closure or a target shared between that closure and any task dependency with a declared independence role."
+      "separation": "Each protected task must bind each independence role. At precommitment walk the complete input closure of every method Profile in the study, then the closure of each protected task. Require complete, readable closures. Reject a protected task in the methods' closure or a target shared between that closure and any task dependency with a declared independence role.",
+      "triggers": "The optional trigger links in rules.investigation.check can name use_range or reassess_when. Include their dependencies in the precommitted separation walk. At the sealed cut load their program graphs with the comparison, bind the Boolean signatures in ascending trigger name order before the first comparison function, and charge the same limits and grants. In the result append those links in plan order after the program links. Evaluate each condition separately against the evidence at its requested cut. No trigger follows from explanatory text alone."
     },
     "terms": [
       "The constructors object maps 1 through max_items distinct labels to ordered arrays of 0 to arity operand types. Use \"self\" for recursion within this datatype. For each other type label supply one component-type link qualified by that label to a data type. Use every binding.",
@@ -3574,6 +3577,30 @@
           {
             "additionalProperties": false,
             "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "explanation": {
+                "type": "string"
+              },
+              "result": {
+                "const": "checked"
+              },
+              "rule": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "rule",
+              "explanation",
+              "calculation",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "evidence": {
                 "$ref": "#/$defs/IdSet"
               },
@@ -3668,6 +3695,33 @@
             "required": [
               "decision",
               "observation",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "inputs": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              "plan": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "check"
+              },
+              "trigger": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "plan",
+              "trigger",
+              "inputs",
               "step"
             ],
             "type": "object"

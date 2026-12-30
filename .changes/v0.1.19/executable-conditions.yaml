@@ -1,0 +1,4 @@
+kind: change
+body: Plans can bind a Boolean program to a named condition alongside its explanation. An agent can check validity or a need for recalibration against new observations and replay the recorded result.
+custom:
+  area: Method applicability

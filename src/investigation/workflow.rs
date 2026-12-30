@@ -30,6 +30,13 @@ exact_enum! {
             decision: Id,
             observation: Id,
         },
+        /// Evaluate one named validity, calibration or reassessment condition.
+        Check {
+            plan: Id,
+            trigger: String,
+            #[serde(deserialize_with = "unique_json::named")]
+            inputs: BTreeMap<String, Id>,
+        },
         /// A new Question documents its own reason, evidence and predecessor.
         Revise { previous: Id, question: Id },
     }
@@ -42,6 +49,7 @@ exact_enum! {
     pub enum ResearchResult {
         Selected { plan: Id, calculation: Box<Calculation> },
         Reported { observation: Id },
+        Checked { rule: Id, explanation: String, calculation: Box<Calculation> },
         Revised { original: Id, question: Id, evidence: IdSet, reason: String },
     }
 }
@@ -72,7 +80,7 @@ pub struct ResearchTrace {
 
 #[derive(Debug, thiserror::Error)]
 #[error("incomplete research evidence")]
-struct Pending;
+pub(crate) struct Pending;
 
 impl ResearchTrace {
     pub fn is_open(&self) -> bool {
@@ -108,6 +116,7 @@ impl ResearchStep {
             Self::Choose { previous, .. } => *previous,
             Self::Observe { decision, .. } => Some(*decision),
             Self::Revise { previous, .. } => Some(*previous),
+            Self::Check { .. } => None,
         }
     }
 
@@ -152,6 +161,25 @@ impl ResearchStep {
                 link("decision", *decision),
                 link("observation", *observation),
             ]),
+            Self::Check {
+                plan,
+                trigger,
+                inputs,
+            } => {
+                ensure!(
+                    science::label(trigger)
+                        && inputs.len() <= science::MAX_ITEMS
+                        && inputs.keys().all(|n| science::label(n)),
+                    Problem::Invalid
+                );
+                let mut links = vec![link("plan", *plan)];
+                links.extend(
+                    inputs
+                        .iter()
+                        .map(|(name, &id)| qualified_link("input", name, id)),
+                );
+                Ok(links)
+            }
             Self::Revise { previous, question } => Ok(vec![
                 link("previous-step", *previous),
                 link("question", *question),
@@ -229,9 +257,11 @@ impl Work {
         let state = match events.first().map(|e| &e.finding) {
             _ if !notices.is_empty() => ResearchState::Reassess,
             Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
-            Some(ResearchResult::Reported { .. } | ResearchResult::Revised { .. }) => {
-                ResearchState::Continue
-            }
+            Some(
+                ResearchResult::Reported { .. }
+                | ResearchResult::Revised { .. }
+                | ResearchResult::Checked { .. },
+            ) => ResearchState::Continue,
             None => ResearchState::NeedEvidence,
         };
         events.reverse();
@@ -240,6 +270,25 @@ impl Work {
             events,
             notices,
         })
+    }
+
+    /// Recompute with both grants. Reproduction never grants a receiver the
+    /// author's authority or a fresh allowance for another computation.
+    fn reproduce(
+        &mut self,
+        policy: Id,
+        issuer: &Document,
+        budget: usize,
+        mut run: impl FnMut(&Document, usize) -> Result<Calculation>,
+    ) -> Result<Box<Calculation>> {
+        let calculation = run(&self.recipient, budget.min(self.left))?;
+        self.charge(calculation.operations)?;
+        if self.policy != policy {
+            let original = run(issuer, budget.min(self.left))?;
+            self.charge(original.operations)?;
+            ensure!(original == calculation, Problem::ConclusionMismatch);
+        }
+        Ok(Box::new(calculation))
     }
 
     fn build(
@@ -314,7 +363,7 @@ impl Work {
                     json!({"question":target.fields,
                     "alternatives": alternatives.iter().map(|(k,id)|(k,&docs[id].fields)).collect::<BTreeMap<_,_>>()})
                 };
-                let mut run = |grants: &Document, allowance| {
+                let run = |grants: &Document, allowance| {
                     science::decision_rule(
                         &docs,
                         &mut (view, &mut bytes),
@@ -325,21 +374,49 @@ impl Work {
                         allowance,
                     )
                 };
-                let calculation = run(&self.recipient, budget.min(self.left))?;
-                self.charge(calculation.operations)?;
-                if self.policy != policy {
-                    let original = run(issuer, budget.min(self.left))?;
-                    self.charge(original.operations)?;
-                    ensure!(original == calculation, Problem::ConclusionMismatch);
-                }
+                let calculation = self.reproduce(policy, issuer, budget, run)?;
                 let key = calculation.value.choice()?.context(Pending)?;
                 let plan = *alternatives.get(&key).context(Problem::Invalid)?;
                 links.push(link("plan", plan));
-                (
-                    target,
-                    ResearchResult::Selected {
+                (target, ResearchResult::Selected { plan, calculation })
+            }
+            ResearchStep::Check {
+                plan,
+                trigger,
+                inputs,
+            } => {
+                let plan = get(plan)?;
+                let &rule = plan
+                    .triggers()?
+                    .get(trigger.as_str())
+                    .context(Problem::Invalid)?;
+                let explanation = plan
+                    .text_field(trigger)
+                    .context(Problem::Invalid)?
+                    .to_owned();
+                let calculation = self.reproduce(policy, issuer, budget, |grants, allowance| {
+                    science::decision_rule(
+                        &docs,
+                        &mut (view, &mut bytes),
+                        grants,
                         plan,
-                        calculation: Box::new(calculation),
+                        (rule, inputs),
+                        || json!({"plan":plan.fields,"trigger":trigger}),
+                        allowance,
+                    )
+                })?;
+                match calculation.value {
+                    science::Value::Truth { .. } => {}
+                    science::Value::Unknown => bail!(Pending),
+                    _ => bail!(Problem::Incompatible),
+                }
+                links.push(link("rule", rule));
+                (
+                    plan,
+                    ResearchResult::Checked {
+                        rule,
+                        explanation,
+                        calculation,
                     },
                 )
             }
@@ -352,6 +429,7 @@ impl Work {
                 ensure!(
                     chosen.kind == Kind::Decision
                         && chosen.has_role("plan")
+                        && chosen.has_role("question")
                         && value.kind == Kind::Occurrence
                         && value.scope == chosen.scope
                         && value.subject == chosen.subject
