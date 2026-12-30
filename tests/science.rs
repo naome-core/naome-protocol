@@ -1517,3 +1517,6 @@ mod adoption;
 
 #[path = "science/strategy.rs"]
 mod strategy;
+
+#[path = "science/freedom.rs"]
+mod freedom;

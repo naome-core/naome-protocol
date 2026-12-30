@@ -9,6 +9,20 @@ use naome_protocol::{
 use std::collections::BTreeMap;
 use support::fixture::{public_key, sign};
 
+#[test]
+fn an_explicit_adoption_grant_requires_distinct_record_ids() -> Result<()> {
+    let s = Study::new()?;
+    let observation = s.put(Kind::Occurrence, json!({}), vec![])?;
+    for adoptions in [vec![s.source], vec![observation, observation]] {
+        let permissions = Permissions {
+            adoptions,
+            ..Default::default()
+        };
+        assert!(permissions.document("reader", &[]).is_err());
+    }
+    Ok(())
+}
+
 /// Compare the two exact mismatch totals on a registered alternating schedule.
 /// This reader only handles this fixture's canonical row grammar.
 fn metric(s: &mut Study, raw: Id) -> Result<Id> {
@@ -367,12 +381,29 @@ fn exercise(d: Discipline) -> Result<()> {
         json!({SCOPE:{(reference.to_string()):[public_key(6)],(unrelated.to_string()):[public_key(6)]}}),
     );
     let adopt = db.document(&acceptance, recipient.access)?;
+    let mut annotated = acceptance.clone();
+    annotated
+        .inputs
+        .iter_mut()
+        .filter(|l| l.role == "adopt-trial")
+        .for_each(|l| {
+            l.qualifier = "archive shelf".into();
+        });
+    let annotation = db.document(&annotated, recipient.access)?;
     let head = db.snapshot_id("observations", [sent].into())?;
     let consider = |trial| ResearchStep::Consider {
         trial,
         proposal,
         proposed_at,
     };
+    rounds::blocked(
+        db,
+        head,
+        annotation,
+        &consider(recorded[0].clone()),
+        WORK,
+        None,
+    )?;
     for trial in altered {
         let rejected = db
             .investigate(head, adopt, &consider(trial), WORK)
@@ -415,6 +446,8 @@ fn exercise(d: Discipline) -> Result<()> {
     let (sealed, accepted) = &decisions[0];
     let id = accepted.events[0].id;
     assert_eq!(db.revisit(*sealed, policy, id, WORK)?, *accepted);
+    // Reproducing the issuer's decision never consumes a local adoption grant.
+    assert_eq!(db.revisit(*sealed, annotation, id, WORK)?, *accepted);
     assert_eq!(
         db.revisit(*sealed, limited, id, WORK)
             .unwrap_err()
@@ -443,6 +476,7 @@ fn exercise(d: Discipline) -> Result<()> {
         db.investigate(future, policy, &apply(id, question), WORK)
             .is_err()
     );
+    rounds::blocked(db, future, annotation, &apply(id, question), WORK, None)?;
     assert!(
         db.investigate(future, adopt, &apply(id, other), WORK)
             .is_err()

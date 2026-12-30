@@ -327,6 +327,9 @@ impl Permissions {
         }
         let doc = Document::new(Kind::Policy, receiver, RESEARCH_POLICY, fields, links)?;
         doc.interpretations()?;
+        // The builder explicitly requests this grant. An independently
+        // authored policy needs it checked only when using an adoption.
+        doc.admissions(super::ADOPTION_ROLE)?;
         Grants::read(&doc)?;
         Ok(doc)
     }
@@ -358,7 +361,6 @@ pub(crate) struct Grants {
 impl Grants {
     pub(crate) fn read(policy: &Document) -> Result<Rc<Self>> {
         let execution = ExecutionTrust::read(policy)?;
-        policy.admissions(super::ADOPTION_ROLE)?;
         let limits: ScienceLimits = policy.field_or_default("science_limits").context(Invalid)?;
         ensure!(
             ScienceLimits::CEILINGS.covers(limits),
