@@ -112,13 +112,9 @@ struct Compiler<'a, 'doc> {
 impl<'a> Compiler<'a, '_> {
     fn import(&mut self, role: &'static str, name: &'a str) -> Result<Id> {
         check_record(label(name) && name != "self")?;
-        let key = (role, name);
-        if let Some(id) = self.imports.get(&key) {
-            return Ok(*id);
-        }
-        let id = self.links.named(role, name)?;
-        self.imports.insert(key, id);
-        Ok(id)
+        Ok(*check_once(self.imports.entry((role, name)), || {
+            self.links.named(role, name)
+        })?)
     }
 
     fn pattern(
@@ -281,11 +277,6 @@ impl Frame<'_> {
             Expr::Call(callee, args) => {
                 let program = callee.as_deref().unwrap_or(self.current);
                 let args = self.arguments(args, engine, depth)?;
-                // Charge a pending call's signature even if its body is skipped.
-                if args.contains(&Value::Unknown) {
-                    engine.request_definition(program.id, depth + 1, true)?;
-                    return Ok(Value::Unknown);
-                }
                 engine.invoke(program, &args, depth + 1)?
             }
         })

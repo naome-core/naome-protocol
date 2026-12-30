@@ -342,20 +342,16 @@ pub(crate) fn synthesize<'r>(
         }
     }
     let program = engine.function(method, 0)?;
-    let mut args = Vec::with_capacity(program.signature.parameters.len());
     let mut used = BTreeSet::new();
     let mut resolved = BTreeMap::new();
     let mut projections = BTreeMap::new();
-    for (name, kind) in &program.signature.parameters {
-        if let Some(record) = series.remove(name.as_str()) {
-            args.push(engine.series(record, *kind, &evidence)?);
-            projections.insert(name.clone(), record);
-            continue;
+    let args = super::program::values(&program.signature.parameters, |name, kind| {
+        if let Some(record) = series.remove(name) {
+            projections.insert(name.to_owned(), record);
+            return engine.series(record, kind, &evidence);
         }
-        let Some(selection) = facts.remove(name.as_str()) else {
-            let input = inputs.remove(name.as_str()).context(Invalid)?;
-            args.push(engine.parameter(input, *kind, 1)?);
-            continue;
+        let Some(selection) = facts.remove(name) else {
+            return engine.parameter(inputs.remove(name).context(Invalid)?, kind, 1);
         };
         let [op, left, rest @ ..] = selection.as_slice() else {
             bail!(Invalid)
@@ -380,9 +376,9 @@ pub(crate) fn synthesize<'r>(
             Fact::Calculated(Some(id)) => id.to_string(),
             Fact::Calculated(None) | Fact::Evidence => a.view.proof.argument.to_string(),
         };
-        args.push(engine.project(a, fact, *kind)?);
-        resolved.insert(name.clone(), origin);
-    }
+        resolved.insert(name.to_owned(), origin);
+        engine.project(a, fact, kind)
+    })?;
     ensure!(
         !projections.is_empty() || used.len() == evidence.len(),
         SelectionMismatch

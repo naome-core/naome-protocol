@@ -190,6 +190,18 @@ pub(super) struct Signature {
     pub predicate: Option<Box<Predicate>>,
 }
 
+/// A named input list is always evaluated in signature order. The caller
+/// supplies its source of operands, including any method-specific checks.
+pub(super) fn values(
+    parameters: &[(String, Id)],
+    mut bind: impl FnMut(&str, Id) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    parameters
+        .iter()
+        .map(|(name, kind)| bind(name, *kind))
+        .collect()
+}
+
 impl Signature {
     // A machine binds four ordinary programs, with the initial result fixing the state type.
     pub fn machine(
@@ -487,28 +499,24 @@ impl Engine<'_> {
         mut claim: Option<(Id, Named<'_>)>,
         depth: usize,
     ) -> Result<Vec<Value>> {
-        let mut args = Vec::with_capacity(program.signature.parameters.len());
-        for (name, kind) in &program.signature.parameters {
+        let args = values(&program.signature.parameters, |name, kind| {
             if let Some((target, fields)) = &mut claim
-                && let Some(id) = fields.remove(name.as_str())
+                && let Some(id) = fields.remove(name)
             {
                 check_record(id == *target)?;
-                let value = match self.target.formal_goal()? {
+                return match self.target.formal_goal()? {
                     Some(goal) => self.json_input(
-                        *kind,
+                        kind,
                         BTreeMap::from([
                             ("predicate", &self.target.fields["predicate"]),
                             (goal.name, goal.value),
                         ]),
-                    )?,
-                    None => self.json_input(*kind, &self.target.fields)?,
+                    ),
+                    None => self.json_input(kind, &self.target.fields),
                 };
-                args.push(value);
-            } else {
-                let id = inputs.remove(name.as_str()).context(Invalid)?;
-                args.push(self.parameter(id, *kind, depth + 1)?);
             }
-        }
+            self.parameter(inputs.remove(name).context(Invalid)?, kind, depth + 1)
+        })?;
         check_record(inputs.is_empty() && claim.is_none_or(|(_, fields)| fields.is_empty()))?;
         Ok(args)
     }
@@ -527,15 +535,19 @@ impl Engine<'_> {
         self.run(program, args, depth, None)
     }
 
-    /// A resolved call still incurs its definition request, including the
-    /// depth, budget and admission checks of a first use after inspection.
+    /// The caller has bound each operand's type. A pending expression still
+    /// pays for inspecting its signature. Running a body requires admission.
     pub(super) fn invoke(
         &mut self,
         program: &Program,
         inputs: &[Value],
         depth: usize,
     ) -> Result<Value> {
-        self.request_definition(program.id, depth, false)?;
+        let pending = inputs.contains(&Value::Unknown);
+        self.request_definition(program.id, depth, pending)?;
+        if pending {
+            return Ok(Value::Unknown);
+        }
         self.run(program, inputs, depth, None)
     }
 
@@ -553,21 +565,18 @@ impl Engine<'_> {
             Code::Wasm(module) => module.evaluate(self, args, p.signature.output, depth)?,
             Code::Cases(clauses) => Clause::evaluate(clauses, p, self, args, depth)?,
             Code::Machine([initialize, halt, step, output]) => {
-                let id = &p.id;
+                let id = p.id;
                 let limit = *self
                     .grants
                     .machines
-                    .get(id)
-                    .context(UnapprovedMachine(*id))?;
-                self.trace
-                    .machines
-                    .entry(*id)
-                    .or_insert(super::MachineUse {
-                        limit,
-                        calls: 0,
-                        transitions: 0,
-                    })
-                    .calls += 1;
+                    .get(&id)
+                    .context(UnapprovedMachine(id))?;
+                let usage = self.trace.machines.entry(id).or_insert(super::MachineUse {
+                    limit,
+                    calls: 0,
+                    transitions: 0,
+                });
+                usage.calls += 1;
                 let mut state = self.invoke(initialize, args, depth + 1)?;
                 loop {
                     if state == Value::Unknown {
@@ -585,9 +594,9 @@ impl Engine<'_> {
                     let usage = self
                         .trace
                         .machines
-                        .get_mut(id)
-                        .context(UnapprovedMachine(*id))?;
-                    ensure!(usage.transitions < usage.limit, MachineLimit(*id));
+                        .get_mut(&id)
+                        .context(UnapprovedMachine(id))?;
+                    ensure!(usage.transitions < limit, MachineLimit(id));
                     usage.transitions += 1;
                     state = self.invoke(step, input, depth + 1)?;
                 }
@@ -866,19 +875,15 @@ impl Engine<'_> {
                 }
                 let rows = groups.first().map_or(1, |c| c.len());
                 check_type(groups.iter().all(|c| c.len() == rows))?;
-                let pending = params.contains(&Unknown);
-                if pending || rows == 0 {
-                    // A pending call pays for its signature. An empty fold uses
-                    // only the signature already requested during binding.
-                    if pending {
-                        e.request_definition(program.id, f.depth + 1, true)?;
-                    }
+                // Even a pending call pays for its signature. An empty fold
+                // with known arguments needs no additional call.
+                if columns == 0 || params.contains(&Unknown) {
+                    let result = e.invoke(&program, &params, f.depth + 1)?;
                     check_type(accepts && preserves)?;
-                    return Ok(if pending {
-                        Unknown
-                    } else {
-                        params.swap_remove(0)
-                    });
+                    return Ok(result);
+                }
+                if rows == 0 {
+                    check_type(accepts && preserves)?;
                 }
                 for row in 0..rows {
                     for (arg, c) in params.iter_mut().skip(1).zip(&groups) {
@@ -886,7 +891,7 @@ impl Engine<'_> {
                     }
                     let next = e.invoke(&program, &params, f.depth + 1)?;
                     check_type(preserves)?;
-                    if columns == 0 || next == Unknown {
+                    if next == Unknown {
                         return Ok(next);
                     }
                     params[0] = next;

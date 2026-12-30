@@ -116,34 +116,28 @@ impl Relation {
         engine.request_definition(program.id, 0, false)?;
         let mut args = Vec::new();
         for (operand, (_, kind)) in self.arguments.iter().zip(&program.signature.parameters) {
-            let literal;
-            let field = match operand {
-                Operand::FromField(key) | Operand::ToField(key) => {
-                    let doc = if matches!(operand, Operand::FromField(_)) {
-                        from
-                    } else {
-                        to
-                    };
-                    if key == "value" && doc.kind == Kind::Occurrence && doc.has_role("unit") {
-                        // This branch decodes the field instead of reported().
-                        // The visited node and its definition are separate costs.
-                        engine.spend(1)?;
-                        let unit = doc.one("unit").context(Invalid)?;
-                        let number = doc.field("value").context(Invalid)?;
-                        let value = engine.relation_value(unit, number, source.as_mut())?;
-                        check_type(value.kind() == Some(*kind))?;
-                        args.push(value);
-                        continue;
-                    }
-                    doc.fields.get(key).context(Invalid)?
-                }
+            let (doc, key) = match operand {
+                Operand::FromField(key) => (from, key),
+                Operand::ToField(key) => (to, key),
                 Operand::Qualifier => {
                     check_record(label(qualifier))?;
-                    literal = Json::String(qualifier.to_owned());
-                    &literal
+                    args.push(engine.reported(*kind, &Json::String(qualifier.into()), 0)?);
+                    continue;
                 }
             };
-            args.push(engine.reported(*kind, field, 0)?);
+            args.push(
+                if key == "value" && doc.kind == Kind::Occurrence && doc.has_role("unit") {
+                    // Both the field and the unit definition incur a cost.
+                    engine.spend(1)?;
+                    let unit = doc.one("unit").context(Invalid)?;
+                    let number = doc.field("value").context(Invalid)?;
+                    let value = engine.relation_value(unit, number, source.as_mut())?;
+                    check_type(value.kind() == Some(*kind))?;
+                    value
+                } else {
+                    engine.reported(*kind, doc.fields.get(key).context(Invalid)?, 0)?
+                },
+            );
         }
         engine.run(program, &args, 0, None)?.truth()
     }

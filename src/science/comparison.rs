@@ -70,20 +70,18 @@ impl Registration {
                 let order = data.schedule.context(IncompleteStudy)?;
                 check_type(order.len() == params.len())?;
                 let rows = data.observations;
-                let mut args = Vec::new();
-                for (arm, schema) in params {
-                    let &index = order.get(arm.as_str()).context(Incompatible)?;
-                    let record = data.arms[arm.as_str()];
-                    let kind = engine.types[schema].item()?;
+                super::program::values(params, |arm, schema| {
+                    let &index = order.get(arm).context(Incompatible)?;
+                    let record = data.arms[arm];
+                    let kind = engine.types[&schema].item()?;
                     let values = rows
                         .iter()
                         .skip(index)
                         .step_by(order.len())
                         .map(|row| engine.reported(kind, &row["value"], 0))
                         .collect::<Result<Vec<_>>>()?;
-                    args.push(engine.group_value(*schema, record, values));
-                }
-                args
+                    Ok(engine.group_value(schema, record, values))
+                })?
             }
         };
         if check.is_some() {
@@ -95,17 +93,14 @@ impl Registration {
             // Only a canonical log is positional. Never let the validator's
             // order determine which named value the metric receives.
             if named || matches!(args.first(), Some(Value::Group { .. })) {
-                let mut arms = params
+                let mut arms: std::collections::BTreeMap<_, _> = params
                     .iter()
-                    .map(|(name, _)| name)
+                    .map(|(name, _)| name.as_str())
                     .zip(args)
-                    .collect::<std::collections::BTreeMap<_, _>>();
-                args = metric
-                    .signature
-                    .parameters
-                    .iter()
-                    .map(|(name, _)| arms.remove(name).context(Incompatible))
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect();
+                args = super::program::values(&metric.signature.parameters, |name, _| {
+                    arms.remove(name).context(Incompatible)
+                })?;
                 check_type(arms.is_empty())?;
             }
             program = metric;

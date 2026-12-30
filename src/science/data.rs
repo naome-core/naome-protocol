@@ -63,21 +63,17 @@ impl Engine<'_> {
             check_record(links.relations.get(role.as_str()) == Some(relation))?;
         }
         let mut members = links.take("field");
-        let mut values = Vec::with_capacity(fields.len());
         if members.len() < fields.len() {
             check_record(doc.kind == Kind::Occurrence)?;
             self.cite(id, links)?;
         }
-        for (name, kind) in fields {
-            let kind = *kind;
-            values.push(
-                match (members.remove(name.as_str()), doc.fields.get(name)) {
-                    (Some(child), None) => self.member(child, kind, depth)?,
-                    (None, Some(raw)) => self.reported(kind, raw, depth)?,
-                    _ => bail!(Invalid),
-                },
-            );
-        }
+        let values = super::program::values(fields, |name, kind| {
+            match (members.remove(name), doc.fields.get(name)) {
+                (Some(child), None) => self.member(child, kind, depth),
+                (None, Some(raw)) => self.reported(kind, raw, depth),
+                _ => bail!(Invalid),
+            }
+        })?;
         check_record(members.is_empty())?;
         if let Some(check) = &schema.validator {
             ensure!(self.invoke(check, &values, depth)?.truth()?, Prerequisite);
