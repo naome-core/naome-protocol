@@ -52,7 +52,11 @@ fn collect(
         assert_eq!(page.query, query.identity()?);
         result.extend(page.hits);
         let Some(next) = page.after else {
-            assert!(page.stop.is_none());
+            assert!(
+                page.stop.is_none(),
+                "{query:?} at {cursor:?} stopped with {:?}",
+                page.stop
+            );
             assert!(result.windows(2).all(|pair| pair[0].id < pair[1].id));
             return Ok(result);
         };
@@ -957,6 +961,71 @@ fn exchange_omissions_point_reads_and_supplements_do_not_share_indexes_or_grants
         [secret].into()
     );
     assert!(db.search(recipient, &q, None)?.hits.is_empty());
+    Ok(())
+}
+
+#[test]
+fn disjunction_and_reverse_expansion_resume_across_overlapping_frontiers() -> Result<()> {
+    let db = Archive::memory()?;
+    let left = record(&db, Kind::Question, "coast", json!({}), vec![])?;
+    let right = record(&db, Kind::Question, "inland", json!({}), vec![])?;
+    let mut plans = BTreeSet::new();
+    for site in 0..15 {
+        let links = match site % 3 {
+            0 => vec![link("uses", left)],
+            1 => vec![link("uses", right)],
+            _ => vec![link("uses", left), link("uses", right)],
+        };
+        plans.insert(record(
+            &db,
+            Kind::Plan,
+            "survey",
+            json!({ "site": site }),
+            links,
+        )?);
+    }
+    let head = db.snapshot("sites", Default::default())?.id()?;
+    db.index_search(head, false)?;
+    let via = |filter: Value| json!({"link": {"direction": "out", "filter": filter}});
+    let mut retried = false;
+    for filter in [
+        via(json!({"any": [{"id": left}, {"id": right}]})),
+        json!({"any": [via(json!({"id": left})), via(json!({"id": right}))]}),
+        // A branch without postings must fall back to the full inventory.
+        json!({"any": [via(json!({"id": left})), {"not": {"kind": "question"}}]}),
+    ] {
+        let mut query = request(filter)?;
+        let reference = collect(&db, head, &unindexed(&query), SearchIndex::Bypassed)?;
+        assert_eq!(ids(&reference), plans);
+        // Reading one owner and checking its edge and peer twice costs
+        // five steps. An unfinished owner must remain resumable.
+        query.budget = 4;
+        let mut after = None;
+        let mut hits = vec![];
+        loop {
+            let page = db.search(head, &query, after)?;
+            hits.extend(page.hits);
+            match (page.after, page.stop) {
+                (Some(next), _) if after.is_none_or(|a| a.record < next.record) => {
+                    after = Some(next)
+                }
+                (None, Some(SearchStop::Steps)) if query.budget == 4 => {
+                    query.budget = 5;
+                    retried = true;
+                }
+                (None, None) => break,
+                other => panic!("search failed to advance: {other:?}"),
+            }
+        }
+        assert_eq!(json!(hits), json!(reference));
+        for budget in [5, 6, 9] {
+            query.budget = budget;
+            query.limit = 2;
+            let indexed = collect(&db, head, &query, SearchIndex::Ready)?;
+            assert_eq!(json!(indexed), json!(reference));
+        }
+    }
+    assert!(retried);
     Ok(())
 }
 

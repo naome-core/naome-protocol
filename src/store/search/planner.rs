@@ -51,17 +51,27 @@ impl Batch {
         self.ids.last().copied().filter(|_| self.more)
     }
 
-    fn union(mut self, other: Self, limit: usize) -> Self {
-        let through = self.frontier().into_iter().chain(other.frontier()).min();
-        self.ids.extend(other.ids);
-        self.ids.sort_unstable();
-        self.ids.dedup();
-        if let Some(end) = through {
-            self.ids.retain(|id| *id <= end);
+    // A union is usable only when every branch supplies a bounded superset.
+    // The earliest frontier is the last position covered by all branches.
+    fn any(
+        seeds: impl Iterator<Item = Result<Option<Self>>>,
+        limit: usize,
+    ) -> Result<Option<Self>> {
+        let mut batch = Self::default();
+        for seed in seeds {
+            let Some(other) = seed? else { return Ok(None) };
+            let through = batch.frontier().into_iter().chain(other.frontier()).min();
+            let mut ids = batch.ids;
+            ids.extend(other.ids);
+            ids.sort_unstable();
+            ids.dedup();
+            if let Some(end) = through {
+                ids.truncate(ids.partition_point(|id| *id <= end));
+            }
+            batch = Self::sorted(ids, limit);
+            batch.more |= through.is_some();
         }
-        let mut batch = Self::sorted(self.ids, limit);
-        batch.more |= through.is_some();
-        batch
+        Ok(Some(batch))
     }
 }
 
@@ -196,14 +206,7 @@ impl Planner<'_, '_> {
                 return Batch::all(nodes.iter().map(|child| self.seed(probe, child)));
             }
             Filter::Any(nodes) => {
-                let mut batch = Batch::default();
-                for child in nodes {
-                    let Some(set) = self.seed(probe, child)? else {
-                        return Ok(None);
-                    };
-                    batch = batch.union(set, limit);
-                }
-                return Ok(Some(batch));
+                return Batch::any(nodes.iter().map(|child| self.seed(probe, child)), limit);
             }
             Filter::Id(id) => {
                 let ids = (self.listed(probe, *id)? && Some(*id) > after)
@@ -224,15 +227,10 @@ impl Planner<'_, '_> {
                 FieldTest::Range(r) => {
                     let prefix = index::number_prefix(&f.path)?;
                     let (lo, hi) = r.bounds()?;
-                    let lo = format!(
-                        "{prefix}{}",
-                        index::number_bucket(lo.as_deref().unwrap_or(""))
-                    );
-                    let hi = format!(
-                        "{prefix}{}~",
-                        index::number_bucket(hi.as_deref().unwrap_or(""))
-                    );
-                    return self.range(probe, &lo, &hi);
+                    let bucket = |n: Option<String>| {
+                        prefix.clone() + index::number_bucket(&n.unwrap_or_default())
+                    };
+                    return self.range(probe, &bucket(lo), &(bucket(hi) + "~"));
                 }
                 _ => return Ok(None),
             },
@@ -257,36 +255,29 @@ impl Planner<'_, '_> {
                 if targets.more || targets.ids.len() > 16 {
                     return Ok(None);
                 }
-                let mut batch = Batch::default();
-                for target in targets.ids {
+                let neighbors = targets.ids.into_iter().map(|target| {
                     let rows = match link.direction {
-                        Direction::Out => {
-                            let Some(rows) = self.incoming(target, after, limit + 1)? else {
-                                return Ok(None);
-                            };
-                            // Record IDs precede blobs. The latter cannot be
-                            // research owners and must never become cursors.
-                            rows.into_iter().take_while(|id| id.is_record()).collect()
-                        }
-                        Direction::In => {
-                            let Some(backlinks) = &self.backlinks else {
-                                return Ok(None);
-                            };
-                            let Some(rows) = backlinks.inputs(target, limit)? else {
-                                return Ok(None);
-                            };
-                            let mut visible = Vec::new();
-                            for id in rows {
-                                if Some(id) > after && self.listed(probe, id)? {
-                                    visible.push(id);
-                                }
-                            }
-                            visible
-                        }
+                        Direction::Out => self.incoming(target, after, limit + 1)?,
+                        Direction::In => match &self.backlinks {
+                            Some(index) => index.inputs(target, limit)?,
+                            None => None,
+                        },
                     };
-                    batch = batch.union(Batch::sorted(rows, limit), limit);
-                }
-                return Ok(Some(batch));
+                    let Some(rows) = rows else { return Ok(None) };
+                    // A reverse hit is an indexed owner. A forward hit may
+                    // name any object, including an unlisted or withheld one.
+                    let mut owners = Vec::new();
+                    for id in rows {
+                        if id.is_record()
+                            && Some(id) > after
+                            && (link.direction == Direction::Out || self.listed(probe, id)?)
+                        {
+                            owners.push(id);
+                        }
+                    }
+                    Ok(Some(Batch::sorted(owners, limit)))
+                });
+                return Batch::any(neighbors, limit);
             }
             Filter::Link(_) | Filter::Not(_) => return Ok(None),
         };
