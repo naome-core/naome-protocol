@@ -19,6 +19,8 @@ mod proposal;
 pub(crate) use proposal::decision_rule;
 mod relation;
 mod report;
+mod segment;
+pub(crate) use segment::Checkpoints;
 mod selector;
 mod source;
 mod synthesis;
@@ -524,6 +526,7 @@ pub(crate) struct Engine<'a> {
     registers: Vec<Value>,
     budget: usize,
     result_limit: usize,
+    operation_limit: usize,
     trace: Calculation,
 }
 
@@ -548,6 +551,7 @@ impl<'a> Engine<'a> {
             registers: Vec::new(),
             budget,
             result_limit: MAX_RESULT_NODES,
+            operation_limit: crate::evaluation::MAX_EVALUATION_STEPS,
             // Only finish can return this trace. The result and the derivation
             // subset become known once every operand and source has been checked.
             trace: Calculation::default(),

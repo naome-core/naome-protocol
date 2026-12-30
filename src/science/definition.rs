@@ -419,6 +419,7 @@ impl Engine<'_> {
             // Profiles constrain the whole calculation, including work already
             // done and every further import. No call receives a fresh allowance.
             ensure!(self.trace.operations <= operations, Budget);
+            self.operation_limit = self.operation_limit.min(operations);
             self.budget = self.budget.min(operations);
             self.result_limit = self.result_limit.min(nodes);
             self.trace.result_nodes.get_or_insert(0);

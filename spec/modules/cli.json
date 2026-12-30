@@ -530,12 +530,16 @@
           "$values": "member"
         },
         "before": "member",
+        "contributions": [
+          "member"
+        ],
         "decision": "member",
         "inputs": {
           "$values": "member"
         },
         "notice": "member",
         "observation": "member",
+        "part": "member",
         "plan": "member",
         "previous": "member",
         "question": "member",

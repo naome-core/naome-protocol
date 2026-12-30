@@ -42,6 +42,13 @@ exact_enum! {
         },
         /// Measure the effect of replacing an operand. This cannot clear a notice.
         Consequence { notice: Id, signature: Id, before: Id, after: Id, rule: Id },
+        /// Compute a method application from its verified direct contributions.
+        Compute {
+            plan: Id,
+            part: Id,
+            #[serde(default, deserialize_with = "unique_json::set")]
+            contributions: IdSet,
+        },
         /// A new Question documents its own reason, evidence and predecessor.
         Revise { previous: Id, question: Id },
     }
@@ -54,6 +61,8 @@ exact_enum! {
     pub enum ResearchResult {
         Selected { plan: Id, calculation: Box<Calculation> },
         Reported { observation: Id },
+        /// Operation and program counters include all constituent calculations.
+        Computed { calculation: Box<Calculation>, read_bytes: usize, complete: bool },
         Effect { calculation: Box<Calculation> },
         Checked { rule: Id, explanation: String, calculation: Box<Calculation> },
         Revised { original: Id, question: Id, evidence: IdSet, reason: String },
@@ -117,13 +126,15 @@ impl ResearchTrace {
 }
 
 impl ResearchStep {
-    fn previous(&self) -> Option<Id> {
-        match self {
+    fn predecessors(&self) -> IdSet {
+        let parent = match self {
             Self::Choose { previous, .. } => *previous,
             Self::Observe { decision, .. } => Some(*decision),
             Self::Revise { previous, .. } => Some(*previous),
+            Self::Compute { contributions, .. } => return contributions.clone(),
             Self::Check { .. } | Self::Consequence { .. } => None,
-        }
+        };
+        parent.into_iter().collect()
     }
 
     fn links(&self) -> Result<Vec<Link>> {
@@ -199,6 +210,16 @@ impl ResearchStep {
                 link("after", *after),
                 link("rule", *rule),
             ]),
+            Self::Compute {
+                plan,
+                part,
+                contributions,
+            } => {
+                ensure!(contributions.len() <= science::MAX_ITEMS, Problem::Limit);
+                let mut links = vec![link("plan", *plan), link("part", *part)];
+                links.extend(contributions.iter().map(|&id| link("contribution", id)));
+                Ok(links)
+            }
             Self::Revise { previous, question } => Ok(vec![
                 link("previous-step", *previous),
                 link("question", *question),
@@ -221,6 +242,7 @@ struct Work {
     records: ReadInventory,
     premises: IdSet,
     corrections: BTreeMap<Id, Id>,
+    checked: science::Checkpoints,
 }
 
 impl Work {
@@ -259,6 +281,7 @@ impl Work {
         .collect::<Result<_>>()?;
         Ok(Self {
             corrections,
+            checked: Default::default(),
             left,
             bytes,
             recipient,
@@ -286,20 +309,20 @@ impl Work {
             .collect())
     }
 
-    fn report(&self, mut events: Vec<ResearchEvent>) -> Result<ResearchTrace> {
+    fn report(&self, events: Vec<ResearchEvent>) -> Result<ResearchTrace> {
         let notices = self.notices()?;
-        let state = match events.first().map(|e| &e.finding) {
+        let state = match events.last().map(|e| &e.finding) {
             _ if !notices.is_empty() => ResearchState::Reassess,
             Some(ResearchResult::Effect { .. }) => ResearchState::Reassess,
             Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
             Some(
                 ResearchResult::Reported { .. }
                 | ResearchResult::Revised { .. }
+                | ResearchResult::Computed { .. }
                 | ResearchResult::Checked { .. },
             ) => ResearchState::Continue,
             None => ResearchState::NeedEvidence,
         };
-        events.reverse();
         Ok(ResearchTrace {
             state,
             events,
@@ -332,6 +355,7 @@ impl Work {
         policy: Id,
         step: &ResearchStep,
         budget: usize,
+        history: &[ResearchEvent],
     ) -> Result<(Document, ResearchResult)> {
         ensure!(budget <= MAX_EVALUATION_STEPS, Problem::Limit);
         let mut links = step.links()?;
@@ -527,6 +551,22 @@ impl Work {
                 })?;
                 (prior, ResearchResult::Effect { calculation })
             }
+            ResearchStep::Compute {
+                plan,
+                part,
+                contributions,
+            } => {
+                let (finding, used) = self.checked.compute(
+                    &docs,
+                    (view, &mut bytes),
+                    (&self.recipient, issuer),
+                    (*plan, *part, contributions),
+                    history,
+                    budget.min(self.left),
+                )?;
+                self.charge(used)?;
+                (get(part)?, finding)
+            }
             ResearchStep::Revise { previous, question } => {
                 let revision = get(question)?;
                 let event = get(previous)?;
@@ -593,56 +633,82 @@ impl Work {
             })
     }
 
-    /// Descend through the recorded snapshots, never through newly supplied
-    /// observations or definitions outside the earlier decision's cut.
-    fn verify(&mut self, view: &InventoryReader<'_>, mut id: Id) -> Result<Vec<ResearchEvent>> {
-        let mut events = Vec::new();
-        let mut pin: Option<crate::store::Snapshot> = None;
-        loop {
-            let (event, saved) = match &pin {
-                Some(snapshot) => self.verify_one(&view.archive.inventory(snapshot)?, id)?,
-                None => self.verify_one(view, id)?,
-            };
-            let previous = event.request.previous();
-            events.push(event);
-            let Some(parent) = previous else { break };
-            pin = Some(saved);
-            id = parent;
+    /// Reconstruct contributions before their consumers. Each frame retains
+    /// its own enclosing permissions. All retained snapshot members have been
+    /// charged against the same finite request before loading them.
+    fn verify(&mut self, view: &InventoryReader<'_>, roots: IdSet) -> Result<Vec<ResearchEvent>> {
+        struct Frame {
+            id: Id,
+            record: Document,
+            saved: crate::store::Snapshot,
+            request: ResearchStep,
+            start: usize,
         }
-        Ok(events)
-    }
-
-    fn verify_one(
-        &mut self,
-        at: &InventoryReader<'_>,
-        id: Id,
-    ) -> Result<(ResearchEvent, crate::store::Snapshot)> {
-        self.charge(1)?;
-        let record = read(at, id, &mut self.bytes.shared_allowance())?;
-        ensure!(
-            record.kind == Kind::Decision && record.text_field("method") == Some(METHOD),
-            Problem::Invalid
-        );
-        let snapshot = record.one("snapshot")?;
-        let policy = record.one("policy")?;
-        let budget = record.field("budget")?;
-        let request: ResearchStep = record.structured_field("request")?;
-        let saved = self.horizon(at, snapshot)?;
-        let (expected, finding) =
-            self.build(&at.archive.inventory(&saved)?, policy, &request, budget)?;
-        ensure!(expected == record, Problem::ConclusionMismatch);
-        self.premises.insert(id);
-        Ok((
-            ResearchEvent {
+        let mut events = Vec::new();
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut seen = IdSet::new();
+        let mut pending = vec![roots.into_iter()];
+        while let Some(ids) = pending.last_mut() {
+            if let Some(id) = ids.next() {
+                self.charge(1)?;
+                ensure!(seen.insert(id), Problem::SelectionMismatch);
+                let mut inspect = |at: &InventoryReader<'_>| -> Result<Frame> {
+                    let record = read(at, id, &mut self.bytes.shared_allowance())?;
+                    ensure!(
+                        record.kind == Kind::Decision
+                            && record.text_field("method") == Some(METHOD),
+                        Problem::Invalid
+                    );
+                    let request: ResearchStep = record.structured_field("request")?;
+                    let saved = self.horizon(at, record.one("snapshot")?)?;
+                    Ok(Frame {
+                        id,
+                        record,
+                        saved,
+                        request,
+                        start: events.len(),
+                    })
+                };
+                let frame = match stack.last() {
+                    Some(parent) => inspect(&view.archive.inventory(&parent.saved)?)?,
+                    None => inspect(view)?,
+                };
+                pending.push(frame.request.predecessors().into_iter());
+                stack.push(frame);
+                continue;
+            }
+            pending.pop();
+            let Some(Frame {
                 id,
-                snapshot,
+                record,
+                saved,
+                request,
+                start,
+            }) = stack.pop()
+            else {
+                break;
+            };
+            let policy = record.one("policy")?;
+            let budget = record.field("budget")?;
+            let (expected, finding) = self.build(
+                &view.archive.inventory(&saved)?,
+                policy,
+                &request,
+                budget,
+                &events[start..],
+            )?;
+            ensure!(expected == record, Problem::ConclusionMismatch);
+            self.premises.insert(id);
+            events.push(ResearchEvent {
+                id,
+                snapshot: record.one("snapshot")?,
                 policy,
                 budget,
                 request,
                 finding,
-            },
-            saved,
-        ))
+            });
+        }
+        Ok(events)
     }
 
     fn completion(&self, id: Id) -> Result<Option<Id>> {
@@ -671,11 +737,8 @@ impl Archive {
             ResearchTrace::checked(|| {
                 let view = self.inventory(head)?;
                 let mut work = Work::new(&view, policy, budget)?;
-                let mut events = match step.previous() {
-                    Some(id) => work.verify(&view, id)?,
-                    None => vec![],
-                };
-                let (doc, finding) = work.build(&view, policy, step, budget)?;
+                let mut events = work.verify(&view, step.predecessors())?;
+                let (doc, finding) = work.build(&view, policy, step, budget, &events)?;
                 let notices = work.notices()?;
                 if !notices.is_empty()
                     && !matches!(step, ResearchStep::Consequence {notice,..} if notices.len()==1 && notices.contains(notice))
@@ -685,15 +748,13 @@ impl Archive {
                 if let ResearchStep::Observe { decision, .. } = step
                     && let Some(id) = work.completion(*decision)?
                 {
-                    let recorded = work.verify(&view, id)?;
-                    ensure!(recorded[0].request == *step, Problem::SelectionMismatch);
+                    let recorded = work.verify(&view, [id].into())?;
+                    ensure!(recorded.last().is_some_and(|e| &e.request == step), Problem::SelectionMismatch);
                     return work.report(recorded);
                 }
                 view.deposit_manifest()?;
                 let id = view.deposit_derived(&doc, &mut work.bytes, None)?;
-                events.insert(
-                    0,
-                    ResearchEvent {
+                events.push(ResearchEvent {
                         id,
                         snapshot: head,
                         policy,
@@ -714,7 +775,7 @@ impl Archive {
             ResearchTrace::checked(|| {
                 let mut work = Work::new(view, policy, budget)?;
                 let id = work.completion(entry)?.unwrap_or(entry);
-                let events = work.verify(view, id)?;
+                let events = work.verify(view, [id].into())?;
                 work.report(events)
             })
         })

@@ -538,6 +538,17 @@
           "shared_result_nodes": 8192
         },
         "investigation": {
+          "compute": {
+            "cumulative": [
+              "operations",
+              "read_bytes",
+              "machines",
+              "wasm",
+              "result_nodes"
+            ],
+            "inputs": "contributions",
+            "plan_target": "calculation"
+          },
           "condition_role": "trigger",
           "effect_authorization": "compare-selector",
           "input": "ResearchStep",
@@ -917,6 +928,12 @@
     "investigation": {
       "check": "Bind a Plan with exactly one unqualified method or comparison, plus trigger links to Boolean programs qualified by distinct labels. Each label names a nonblank explanation field on the Plan. Require at most max_items triggers and named evidence inputs. Record plan, then input links in parameter name order, policy, the selected rule and snapshot. Bind the rule and method under the recipient grants. Bind the trigger inputs as for choose, supplying {plan,trigger} with plan fields for an unbound context. Use need_evidence for absent operands or an unknown value. Store checked with the rule ID, its explanation and the full Boolean calculation. True means the named condition holds, false that it does not. This is a separate observation of a condition. It neither executes a plan nor changes the earlier result.",
       "choose": "Anchor on a Question. Link question, rule, optional previous-step, then input and alternative groups, each qualified by its sorted label. Require a nonblank reason, distinct alternative Plan IDs, one or more alternatives and at most max_items per group. Plans share subject, scope and question and preserve any pinned objective exactly. A continuation binds the preceding observation as an input and keeps the question. Require every named input exactly once. An otherwise unbound document parameter context receives the question fields and alternative fields keyed by label as {question,alternatives}. Run the admitted program and retain its Calculation. Select by Boolean text true or false, vocabulary term or JSON string, matched literally to an alternative. An unknown value leaves the choice open.",
+      "compute": {
+        "cost": "In each part sum counters of verified direct contributions, then charge local execution once. In Calculation, operations, result_nodes, machine calls and transitions, portable calls and fuel are cumulative. Take the maximum portable peak pages per module. Keep exact machine and module grants and the strictest operations and result node constraints of all bound profiles. Charge each stage's expanded derivations including imported values and its own output. Other evidence remains with the stage that used it. For read_bytes sum the consumed logical bytes of each interpreter's payload and access reads with fresh access accounting per part. Plan limits are inclusive. Verification separately shares the caller's step and byte limits across scans, metadata, input loading, historical inventories and execution. Interruptions do not reserve external resources. Revisit and resubmit only the missing part at a sealed cut.",
+        "plan": "Bind one Plan with an unqualified calculation link to a method Derivation, operations at most the evaluation ceiling and read_bytes at most the evaluation byte ceiling. The Plan and each part must have the same subject and scope. Start at the target. Recursively follow input links whose endpoints are Derivations with method links. Require at most max_items distinct method applications. A part is one of these applications.",
+        "reproduction": "Visit the contribution tree in postorder, siblings in ascending Decision ID order. Verify each event under its own cut within all enclosing horizons. The recipient re-evaluates the complete tree and checks every issuer's grants, including its transitive inputs, required limits and source rules. Only a value reproduced in this verification can fill a direct method input. Keep all other bindings and checks of compute. Emit computed with complete true only at the target. A checkpoint never implies standing or a grant for another consumer.",
+        "steps": "Anchor on part. Link plan, part and then contribution Decisions in ascending ID order. Each direct method input needs exactly one contribution, for that input and this exact Plan. Reuse an input bound in several slots by one contribution. An absent input contribution or a result that is not closed leaves need_evidence. Reject any repeated Decision or part, extra or altered contribution, scope mismatch or plan substitution. Share a subtree by referring to its root once at a cut. Independent branches cannot both charge the same contribution."
+      },
       "consequence": "Anchor on the original Derivation. Link notice, signature, before, after and rule. Use corrections.rules.selectors.consequence. Keep the notice in every successful reproduction and retain reassess, even if the effect is false. For every investigation include all signed input corrections under the selected recipient policy to any premise, in addition to the ordinary notice scan. An effect record may be issued in the presence of its own correction only. Other steps never dismiss that correction.",
       "cost": "Limit each request to the evaluation step ceiling. Charge one shared allowance for current records, loaded dependency nodes including source blobs, historical members on every nested cut, checked events and executed operations. Each event also limits a dependency walk and each interpreter run by its saved budget. Share the standard read byte limit with fresh permissions at each cut. Refuse an incomplete scan. These are bounded research chains, not an external job scheduler.",
       "event": "Record an investigation/1 Decision with the subject and scope of its anchor, fields method, budget, request (ResearchStep) and finding (ResearchResult). After the step links add policy and any selected plan, then snapshot. Each link has an empty qualifier unless specified. The snapshot is the input inventory, outside its own membership. Require the complete read closure for the derived grant. Seal before resuming. Decisions linked to a snapshot convey read access only.",
@@ -3582,6 +3599,30 @@
               "calculation": {
                 "$ref": "#/$defs/Calculation"
               },
+              "complete": {
+                "type": "boolean"
+              },
+              "read_bytes": {
+                "$ref": "#/$defs/usize"
+              },
+              "result": {
+                "const": "computed"
+              }
+            },
+            "required": [
+              "calculation",
+              "read_bytes",
+              "complete",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
               "result": {
                 "const": "effect"
               }
@@ -3772,6 +3813,29 @@
               "before",
               "after",
               "rule",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "contributions": {
+                "$ref": "#/$defs/IdSet"
+              },
+              "part": {
+                "$ref": "#/$defs/Id"
+              },
+              "plan": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "compute"
+              }
+            },
+            "required": [
+              "plan",
+              "part",
               "step"
             ],
             "type": "object"
