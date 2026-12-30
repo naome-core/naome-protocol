@@ -6,6 +6,7 @@ use super::{
 };
 use crate::prelude::*;
 use crate::science::Report;
+use std::{cell::LazyCell, rc::Rc};
 
 // None means a positive source omitted its value. An empty set is a qualitative warrant.
 // Borrow the original reports until an owning API or a delegate needs a copy.
@@ -30,9 +31,14 @@ impl Receipt {
         if self.argument_evidence.is_empty() {
             return Ok(None);
         }
+        // Defer deduplication to the final union. Several conditions can
+        // inherit one argument's values without copying that list.
+        type Values<'r> = Option<Rc<[&'r Report]>>;
+        let empty: Values = Some([].into());
+        let mut shared = Some(BTreeSet::new());
         let mut defaults = Vec::new();
         let mut changes = BTreeMap::<Id, Vec<_>>::new();
-        for view in self.arguments() {
+        for (index, view) in self.arguments().enumerate() {
             let view = view?;
             let arg = view.proof;
             // A review is a judgement without a reported value. Only a
@@ -41,8 +47,8 @@ impl Receipt {
                 continue;
             }
             let delegated = arg.basis == Some(WarrantBasis::Delegated);
-            let reports = std::cell::LazyCell::new(|| {
-                let values: BTreeSet<_> = view
+            let reports = LazyCell::new(|| {
+                let values: Rc<[_]> = view
                     .branches
                     .iter()
                     .filter_map(|b| match b {
@@ -52,17 +58,19 @@ impl Receipt {
                     .collect();
                 (!values.is_empty() || delegated && arg.qualitative_only).then_some(values)
             });
-            let mut value = if admits_report(arg.result) {
+            let admitted = admits_report(arg.result);
+            let mut value = if admitted {
                 reports.clone()
             } else {
-                Some(BTreeSet::new())
+                empty.clone()
             };
+            let mut variable = false;
             for (id, branch) in view.conditions() {
-                // A measurement condition can select a score but not a reported value.
-                if matches!(
-                    branch,
-                    ReceiptBranch::Measurement { .. } | ReceiptBranch::Score { .. }
-                ) || selected.is_some_and(|wanted| wanted != id)
+                if selected.is_some_and(|wanted| wanted != id)
+                    || matches!(
+                        branch,
+                        ReceiptBranch::Measurement { .. } | ReceiptBranch::Score { .. }
+                    )
                 {
                     continue;
                 }
@@ -71,35 +79,47 @@ impl Receipt {
                     continue;
                 }
                 let scoped = match branch {
-                    _ if !admits_report(Some(warrant.result)) => Some(BTreeSet::new()),
+                    _ if !admits_report(Some(warrant.result)) => empty.clone(),
                     _ if delegated && !arg.report_cases_checked => None,
                     ReceiptBranch::Report { report, .. } => Some([report].into()),
                     ReceiptBranch::Delegated {
                         reports: Some(case),
                         ..
                     } => case.as_ref().map(|set| set.iter().collect()),
-                    _ if admits_report(arg.result) => continue,
+                    _ if admitted => continue,
                     _ => reports.clone(),
                 };
                 if selected.is_some() {
                     value = scoped;
                 } else if scoped != value {
-                    changes
-                        .entry(id)
-                        .or_default()
-                        .push((defaults.len(), scoped));
+                    variable = true;
+                    changes.entry(id).or_default().push((index, scoped));
                 }
             }
-            defaults.push(value);
+            // Combine evidence common to all cases once. An unknown
+            // contribution remains unknown unless that argument is replaced.
+            if !variable {
+                shared = shared.and_then(|mut set| {
+                    set.extend(value?.iter().copied());
+                    Some(set)
+                });
+            } else if value.as_ref().is_none_or(|v| !v.is_empty()) {
+                defaults.push((index, value));
+            }
         }
-        // The changes for each condition are already in argument order.
-        let combine = |case: &[(usize, Contribution<'a>)]| {
-            let mut case = case.iter().peekable();
-            defaults
-                .iter()
-                .enumerate()
-                .try_fold(BTreeSet::new(), |mut union, (i, default)| {
-                    let value = case.next_if(|(at, _)| *at == i).map_or(default, |(_, v)| v);
+        if shared.is_none() || changes.is_empty() {
+            return Ok(shared);
+        }
+        // Each override list is already sorted by the contributing argument.
+        let combine = |case: &[(usize, Values<'a>)]| {
+            let mut edits = case.iter().peekable();
+            let unchanged = defaults.iter().filter(|(index, _)| {
+                while edits.next_if(|(at, _)| at < index).is_some() {}
+                edits.next_if(|(at, _)| at == index).is_none()
+            });
+            unchanged
+                .chain(case)
+                .try_fold(shared.clone()?, |mut union, (_, value)| {
                     union.extend(value.as_ref()?.iter().copied());
                     Some(union)
                 })
@@ -315,3 +335,7 @@ impl DelegatedCases {
         Ok(())
     }
 }
+
+#[cfg(all(test, repository_tests))]
+#[path = "../../tests/internal/report_cases.rs"]
+mod report_cases;
