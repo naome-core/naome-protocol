@@ -149,6 +149,13 @@ fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u6
         .transpose()
 }
 
+/// A reconstruction checks a predecessor's binding under the selected
+/// head's permissions and budget. It grants no reads at that predecessor.
+enum MemberRead<'a> {
+    At(Id, &'a str),
+    Rebuild(Id, &'a mut ArchiveLimits),
+}
+
 impl Archive {
     pub fn custody_head(&self, id: Id) -> Result<Head> {
         self.custody_head_if_present(id)?.context(UnknownSnapshot)
@@ -353,13 +360,20 @@ impl Archive {
                 if let Some(&old) = known.get(&key)
                     && old != id
                 {
-                    let parent = previous.as_ref().context("missing stream parent")?;
+                    let (prior, pin) = previous
+                        .as_ref()
+                        .zip(parent)
+                        .context("missing stream parent")?;
                     ensure!(
-                        last_block(&mut tree, parent, slot.stream)? == Some((slot.block, old)),
+                        last_block(&mut tree, prior, slot.stream)? == Some((slot.block, old)),
                         StreamConflict
                     );
+                    let scope = match &mut replay {
+                        Some((selected, limits)) => MemberRead::Rebuild(*selected, limits),
+                        None => MemberRead::At(pin, "read"),
+                    };
                     let (prefix, original_access) =
-                        self.read_bound_member(&mut tree, parent, old, "read", replay.as_mut())?;
+                        self.read_member(&mut tree, prior, old, scope)?;
                     ensure!(
                         access == original_access
                             && item.bytes.len() > prefix.len()
@@ -515,30 +529,18 @@ impl Archive {
         tree: &mut Tree<'_>,
         h: &Head,
         id: Id,
-        purpose: &str,
-    ) -> Result<(Vec<u8>, Id)> {
-        self.read_bound_member(tree, h, id, purpose, None)
-    }
-
-    fn read_bound_member(
-        &self,
-        tree: &mut Tree<'_>,
-        h: &Head,
-        id: Id,
-        purpose: &str,
-        replay: Option<&mut (Id, &mut ArchiveLimits)>,
+        scope: MemberRead<'_>,
     ) -> Result<(Vec<u8>, Id)> {
         let access = tree
             .get(h.tree, &object(id))?
             .context(NotVisible("outside inventory"))?;
-        // A complete reconstruction checks the parent's binding using bytes
-        // admitted at the selected head. It grants no reads at the parent.
-        let pin = if let Some((selected, limits)) = replay {
-            limits.charge(self.size(access)?)?;
-            limits.charge(self.size(id)?)?;
-            *selected
-        } else {
-            h.manifest()?.id()?
+        let (pin, purpose) = match scope {
+            MemberRead::At(pin, purpose) => (pin, purpose),
+            MemberRead::Rebuild(selected, limits) => {
+                limits.charge(self.size(access)?)?;
+                limits.charge(self.size(id)?)?;
+                (selected, "read")
+            }
         };
         ensure!(!self.omitted(pin, id)?, NotVisible("withheld member"));
         for grant in super::grant_chain(access) {
@@ -565,7 +567,8 @@ impl Archive {
         self.with_read_view(|| {
             let h = self.custody_head(head)?;
             let mut tree = Tree::new(&self.db);
-            let (_, access) = self.read_member(&mut tree, &h, stream, "read")?;
+            let (_, access) =
+                self.read_member(&mut tree, &h, stream, MemberRead::At(head, "read"))?;
             read(&h, &mut tree, access)
         })
     }
@@ -584,7 +587,7 @@ impl Archive {
             let Some((block, id)) = last_block(tree, h, stream)? else {
                 return Ok((access, 0, vec![]));
             };
-            let (mut bytes, _) = self.read_member(tree, h, id, "read")?;
+            let (mut bytes, _) = self.read_member(tree, h, id, MemberRead::At(head, "read"))?;
             ensure!((1..=BLOCK).contains(&bytes.len()), InvalidStreamBlock);
             let end = block
                 .checked_mul(BLOCK as u64)
@@ -608,7 +611,9 @@ impl Archive {
     ) -> Result<(Vec<u8>, PageIo)> {
         self.with_read_view(|| {
             let mut tree = Tree::new(&self.db);
-            let (bytes, _) = self.read_member(&mut tree, &self.custody_head(head)?, id, purpose)?;
+            let header = self.custody_head(head)?;
+            let (bytes, _) =
+                self.read_member(&mut tree, &header, id, MemberRead::At(head, purpose))?;
             Ok((bytes, tree.io))
         })
     }
@@ -626,7 +631,7 @@ impl Archive {
                 let id = tree
                     .get(h.tree, &position(&slot))?
                     .context(NotVisible("unavailable raw block"))?;
-                let (data, _) = self.read_member(tree, h, id, "read")?;
+                let (data, _) = self.read_member(tree, h, id, MemberRead::At(head, "read"))?;
                 let start = (cursor % BLOCK as u64) as usize;
                 let n = (BLOCK - start).min((end - cursor) as usize);
                 out.extend_from_slice(data.get(start..start + n).context(InvalidStreamRange)?);

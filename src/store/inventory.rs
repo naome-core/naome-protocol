@@ -129,6 +129,15 @@ impl Manifest {
         )
     }
 
+    /// Visit every authenticated member and verify the declared count.
+    pub(super) fn members(
+        &self,
+        db: &Connection,
+        member: impl FnMut(Id) -> Result<()>,
+    ) -> Result<()> {
+        self.pages(db, |_, _| Ok(()), member)
+    }
+
     /// Tree::read authenticates the canonical bytes before either visitor sees a page.
     /// A complete traversal additionally enforces the committed member count.
     pub(super) fn pages(

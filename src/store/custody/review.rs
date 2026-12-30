@@ -101,6 +101,7 @@ impl NoticeRoute {
 // Keep each authenticated tree, descriptor and payload reader on the same pin.
 struct Source<'a> {
     archive: &'a Archive,
+    pin: Id,
     head: Head,
     tree: Tree<'a>,
 }
@@ -117,9 +118,12 @@ impl Source<'_> {
     }
 
     fn document(&mut self, id: Id) -> Result<Document> {
-        let (bytes, _) = self
-            .archive
-            .read_member(&mut self.tree, &self.head, id, "read")?;
+        let (bytes, _) = self.archive.read_member(
+            &mut self.tree,
+            &self.head,
+            id,
+            MemberRead::At(self.pin, "read"),
+        )?;
         Document::decode(&crate::wire::Record::decode(&bytes)?)
     }
 
@@ -196,6 +200,7 @@ impl Federation {
                 unresolved.extend(h.unresolved.iter().copied());
                 inventories.push(Source {
                     archive: store,
+                    pin: id,
                     head: h,
                     tree: Tree::new(&store.db),
                 });

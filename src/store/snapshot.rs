@@ -64,14 +64,10 @@ impl Manifest {
     }
     pub(super) fn load(self, db: &Connection) -> Result<Snapshot> {
         let mut objects = BTreeSet::new();
-        self.pages(
-            db,
-            |_, _| Ok(()),
-            |id| {
-                objects.insert(id);
-                Ok(())
-            },
-        )?;
+        self.members(db, |id| {
+            objects.insert(id);
+            Ok(())
+        })?;
         Ok(Snapshot {
             view: SnapshotView {
                 manifest: self,
@@ -950,20 +946,24 @@ impl Archive {
         self.active_manifest(id)?.load(&self.db)
     }
 
+    /// Both ordinary and grouping headers must match their canonical commitment.
+    pub(super) fn stored_manifest(&self, id: Id, sql: &str) -> Result<Option<Manifest>> {
+        self.lookup::<Vec<u8>>(sql, params![id, Manifest::MAX_BYTES as i64])?
+            .map(|b| Manifest::decode(id, &super::packing::read_json(b, Manifest::MAX_BYTES)?))
+            .transpose()
+    }
+
     pub(super) fn active_manifest(&self, id: Id) -> Result<Manifest> {
-        let b: Option<Vec<u8>> = self.lookup(
+        if let Some(header) = self.stored_manifest(
+            id,
             "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END FROM heads WHERE id=?1",
-            params![id, Manifest::MAX_BYTES as i64],
-        )?;
-        if b.is_none()
-            && let Some(h) = self.custody_head_if_present(id)?
-        {
-            // Complete predecessor batches can be read after reconstruction.
-            // Direct replay still requires explicit admission of the receipt cut.
-            return h.manifest();
+        )? {
+            return Ok(header);
         }
-        let b = b.context(ArchiveError::UnknownSnapshot)?;
-        Manifest::decode(id, &super::packing::read_json(b, Manifest::MAX_BYTES)?)
+        // Reconstructed predecessors support reads. Replay requires explicit admission.
+        self.custody_head_if_present(id)?
+            .context(ArchiveError::UnknownSnapshot)?
+            .manifest()
     }
 
     /// Resolve a linked receipt inventory using only evidence in the caller's view.

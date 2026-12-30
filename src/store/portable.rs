@@ -510,18 +510,14 @@ impl Admission<'_> {
         self.dst.keep_descriptor(&h, Descriptor::Inventory)?;
         self.inventory(manifest)?;
         let admitted = self.dst.registered_head(id)?;
-        manifest.pages(
-            &self.src.db,
-            |_, _| Ok(()),
-            |member| {
-                self.limits.charge(0)?;
-                self.access(&h, member)?;
-                if !admitted && self.src.omitted(id, member)? {
-                    self.withhold(id, member)?;
-                }
-                Ok(())
-            },
-        )
+        manifest.members(&self.src.db, |member| {
+            self.limits.charge(0)?;
+            self.access(&h, member)?;
+            if !admitted && self.src.omitted(id, member)? {
+                self.withhold(id, member)?;
+            }
+            Ok(())
+        })
     }
 
     fn withhold(&self, head: Id, id: Id) -> Result<()> {
@@ -577,37 +573,41 @@ impl Admission<'_> {
         // from a different horizon. The input report still describes this file.
         let prior = known.then(|| super::InventoryReader::paged(self.dst, manifest.clone()));
         let mut reconstruct = true;
-        manifest.pages(
-            &self.src.db,
-            |_, _| Ok(()),
-            |id| {
-                self.limits.charge(0)?;
-                let access = self.access(h, id)?;
-                let excluded = matches!(selection, Selection::Except(ids) if ids.contains(&id) || ids.contains(&access));
-                let gap = if access == custody::absent_policy() {
-                    Some(Gap::ABSENT)
-                } else if exclude_all || excluded || chosen.as_ref().is_some_and(|set| !set.contains(&id)) {
-                    Some(Gap::NOT_SELECTED)
-                } else if self.src.omitted(head, id)? || self.src.point_only(id)? {
-                    Some(Gap::WITHHELD)
-                } else {
-                    self.copy_member(h, id, access)?
-                };
-                if let Some(reason) = gap {
-                    self.report.gap(id, reason);
-                    reconstruct = reconstruct && prior.as_ref().is_some_and(|reader| {
-                        reader.read_access(id, false).is_ok_and(|bound| bound == access)
+        manifest.members(&self.src.db, |id| {
+            self.limits.charge(0)?;
+            let access = self.access(h, id)?;
+            let excluded = matches!(selection,
+                Selection::Except(ids) if ids.contains(&id) || ids.contains(&access)
+            );
+            let gap = if access == custody::absent_policy() {
+                Some(Gap::ABSENT)
+            } else if exclude_all
+                || excluded
+                || chosen.as_ref().is_some_and(|set| !set.contains(&id))
+            {
+                Some(Gap::NOT_SELECTED)
+            } else if self.src.omitted(head, id)? || self.src.point_only(id)? {
+                Some(Gap::WITHHELD)
+            } else {
+                self.copy_member(h, id, access)?
+            };
+            if let Some(reason) = gap {
+                self.report.gap(id, reason);
+                reconstruct = reconstruct
+                    && prior.as_ref().is_some_and(|reader| {
+                        reader
+                            .read_access(id, false)
+                            .is_ok_and(|bound| bound == access)
                     });
-                    if !known {
-                        self.withhold(head, id)?;
-                    }
-                } else {
-                    self.dst.mark_supplied(head, id)?;
-                    self.report.supplied += 1;
+                if !known {
+                    self.withhold(head, id)?;
                 }
-                Ok(())
-            },
-        )?;
+            } else {
+                self.dst.mark_supplied(head, id)?;
+                self.report.supplied += 1;
+            }
+            Ok(())
+        })?;
         // A missing public header can only be derived by actually rebuilding
         // the predecessor. An input's local reconstruction flag is not proof.
         ensure!(
@@ -782,25 +782,21 @@ impl Admission<'_> {
     fn related(&mut self, h: &Head, roots: &IdSet) -> Result<IdSet> {
         ensure!(!roots.is_empty(), ArchiveFailure::InvalidSelection);
         let mut reverse = BTreeMap::<Id, Vec<Id>>::new();
-        h.manifest()?.pages(
-            &self.src.db,
-            |_, _| Ok(()),
-            |id| {
-                if id.is_record()
-                    && let Some((_, Some(r))) = self.selectable(h, id)?
-                {
-                    let notice = r.profile == *PROFILE_ID
-                        && matches!(Kind::decode(r.kind), Ok(Kind::Attestation | Kind::Notice));
-                    for edge in r.edges {
-                        self.limits.charge(0)?;
-                        if notice || roots.contains(&edge.target) {
-                            reverse.entry(edge.target).or_default().push(id);
-                        }
+        h.manifest()?.members(&self.src.db, |id| {
+            if id.is_record()
+                && let Some((_, Some(r))) = self.selectable(h, id)?
+            {
+                let notice = r.profile == *PROFILE_ID
+                    && matches!(Kind::decode(r.kind), Ok(Kind::Attestation | Kind::Notice));
+                for edge in r.edges {
+                    self.limits.charge(0)?;
+                    if notice || roots.contains(&edge.target) {
+                        reverse.entry(edge.target).or_default().push(id);
                     }
                 }
-                Ok(())
-            },
-        )?;
+            }
+            Ok(())
+        })?;
         super::reachable(roots.iter().copied(), |id, todo| {
             self.limits.charge(0)?;
             // A public notice about withheld or external evidence still matters.

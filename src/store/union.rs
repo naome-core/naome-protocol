@@ -17,33 +17,29 @@ impl Archive {
             let reader = self.inventory(head)?;
             let manifest = reader.manifest();
             limits.charge(manifest.bytes()?.len())?;
-            manifest.pages(
-                &self.db,
-                |_, _| Ok(()),
-                |id| {
-                    limits.charge(0)?;
-                    if !objects.insert(id) && !withheld.contains(&id) {
-                        return Ok(());
+            manifest.members(&self.db, |id| {
+                limits.charge(0)?;
+                if !objects.insert(id) && !withheld.contains(&id) {
+                    return Ok(());
+                }
+                let access = reader.read_access(id, false).and_then(|acl| {
+                    limits.charge(self.size(acl)?)?;
+                    self.policy_bytes(acl, None)?
+                        .context(NotVisible("unavailable access policy"))
+                        .map(drop)
+                });
+                match access {
+                    Ok(()) => {
+                        limits.charge(self.size(id)?)?;
+                        withheld.remove(&id);
                     }
-                    let access = reader.read_access(id, false).and_then(|acl| {
-                        limits.charge(self.size(acl)?)?;
-                        self.policy_bytes(acl, None)?
-                            .context(NotVisible("unavailable access policy"))
-                            .map(drop)
-                    });
-                    match access {
-                        Ok(()) => {
-                            limits.charge(self.size(id)?)?;
-                            withheld.remove(&id);
-                        }
-                        Err(e) if e.is::<NotVisible>() => {
-                            withheld.insert(id);
-                        }
-                        Err(e) => return Err(e),
+                    Err(e) if e.is::<NotVisible>() => {
+                        withheld.insert(id);
                     }
-                    Ok(())
-                },
-            )?;
+                    Err(e) => return Err(e),
+                }
+                Ok(())
+            })?;
         }
         self.seal_ids(
             "joint review",
@@ -66,14 +62,9 @@ impl Archive {
     }
 
     pub(super) fn group_manifest(&self, id: Id) -> Result<Option<Manifest>> {
-        let bytes: Option<Vec<u8>> = self.lookup(
-            "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END
-             FROM archive_groups WHERE id=?1",
-            params![id, Manifest::MAX_BYTES as i64],
-        )?;
-        bytes
-            .map(|b| Manifest::decode(id, &super::packing::read_json(b, Manifest::MAX_BYTES)?))
-            .transpose()
+        self.stored_manifest(id,
+            "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END FROM archive_groups WHERE id=?1",
+        )
     }
 
     pub(super) fn keep_group(&self, manifest: &Manifest) -> Result<Id> {
