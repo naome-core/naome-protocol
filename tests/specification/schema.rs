@@ -1,5 +1,10 @@
 //! Generate structural JSON Schema for the wire declarations, not the engine's
 //! internal types. Admission, canonical bytes and dependent types live in rules.
+#[path = "cli.rs"]
+mod cli;
+#[path = "navigation.rs"]
+mod navigation;
+
 use naome_protocol::{evaluation, profile::Kind, science};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -93,17 +98,22 @@ fn shape(file: &str, ty: &Type) -> Value {
     };
     match name.as_str() {
         "bool" => json!({"type":"boolean"}),
-        "String" | "str" | "M" => json!({"type":"string"}),
+        "Decimal" if file == "store/search/query" => json!({"type":"number"}),
+        "String" | "str" | "M" | "PathBuf" => json!({"type":"string"}),
         // Concrete parameters of TaskEntry and suite submissions.
-        "Query" => reference("AssessmentQuery"),
-        "Json" | "IgnoredAny" => json!(true),
-        "Value" if path.segments.first().unwrap().ident == "serde_json" => json!(true),
-        "Value" if file.starts_with("science") => reference("ScientificValue"),
-        "Value" => json!(true),
-        "Position" if file == "store/custody" => reference("StreamPosition"),
-        "Resources" if file == "comparison" => reference("Costs"),
+        "Query" | "QueryInput" => reference("AssessmentQuery"),
+        "Value"
+            if file.starts_with("science")
+                && path.segments.first().unwrap().ident != "serde_json" =>
+        {
+            reference("ScientificValue")
+        }
+        "Json" | "IgnoredAny" | "Value" => json!(true),
+        "Position" if matches!(file, "store/custody" | "cli/custody") => {
+            reference("StreamPosition")
+        }
         "K" => reference("OpenTaskKey"),
-        "A" | "SelectedArguments" => {
+        "A" | "SelectedArguments" | "IdSet" => {
             json!({"type":"array","uniqueItems":true,"items":reference("Id")})
         }
         "Option" => json!({"anyOf":[elem(),{"type":"null"}]}),
@@ -148,7 +158,7 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
         let optional = ty.get("anyOf").is_some();
         let decode = attrs.get("deserialize_with").map(String::as_str);
         match decode {
-            Some("identity_field") => ty = ty["anyOf"][0].take(),
+            Some("present_field") => ty = ty["anyOf"][0].take(),
             Some("tokens") => {
                 ty = json!({"type":"object","minProperties":1,"additionalProperties":reference("Hex")})
             }
@@ -161,11 +171,11 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
                 | "Fraction::optional"
                 | "classifications"
                 | "present_reports"
-                | "crate::profile::unique_json::buffered"
-                | "crate::profile::unique_json::named"
-                | "crate::profile::unique_json::set"
-                | "crate::profile::unique_json::sets"
-                | "crate::profile::unique_json::value",
+                | "unique_json::buffered"
+                | "unique_json::named"
+                | "unique_json::set"
+                | "unique_json::sets"
+                | "unique_json::value",
             )
             | None => (),
             _ => panic!("unhandled decoder {decode:?}"),
@@ -188,6 +198,11 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
             match default.as_str() {
                 "zero" => ty["default"] = json!(science::Fraction::ZERO),
                 "always" => ty = json!({"default":true}),
+                "default_budget" | "default_byte_limit" | "default_limit"
+                    if file == "store/search/query" =>
+                {
+                    // Fill these properties from search capabilities below.
+                }
                 "default_byte_limit" => ty["default"] = json!(evaluation::default_byte_limit()),
                 "" => (),
                 _ => panic!("unknown default {default}"),
@@ -198,15 +213,21 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
     json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
 }
 
-// The two vocabulary! declarations supply their exact wire tags before each variant.
-type Vocabulary = (String, String, Vec<(String, Variant)>);
+// The vocabulary! declarations supply their exact wire tags before each variant.
+type Vocabulary = (String, Option<String>, Vec<(String, Variant)>);
 fn vocabulary(input: ParseStream<'_>) -> syn::Result<Vocabulary> {
     input.parse::<syn::Visibility>()?;
     input.parse::<Token![enum]>()?;
     let name = input.parse::<Ident>()?;
     input.parse::<Token![,]>()?;
-    let tag = input.parse::<LitStr>()?;
-    input.parse::<Token![,]>()?;
+    let tag = if input.peek(LitStr) {
+        let field = input.parse::<LitStr>()?;
+        input.parse::<Token![,]>()?;
+        Some(field.value())
+    } else {
+        input.parse::<syn::Visibility>()?;
+        None
+    };
     input.parse::<Ident>()?;
     input.parse::<Token![;]>()?;
     let mut variants = vec![];
@@ -218,7 +239,7 @@ fn vocabulary(input: ParseStream<'_>) -> syn::Result<Vocabulary> {
             input.parse::<Token![,]>()?;
         }
     }
-    Ok((name.to_string(), tag.value(), variants))
+    Ok((name.to_string(), tag, variants))
 }
 
 fn snake(s: &str) -> String {
@@ -232,6 +253,14 @@ fn snake(s: &str) -> String {
     name
 }
 
+/// Read a generated discriminator with one or several accepted names.
+pub fn labels(tag: &Value) -> &[Value] {
+    match tag.get("enum") {
+        Some(names) => names.as_array().unwrap(),
+        None => std::slice::from_ref(tag.get("const").unwrap()),
+    }
+}
+
 fn variants(
     file: &str,
     defs: &Value,
@@ -240,8 +269,12 @@ fn variants(
     untagged: bool,
 ) -> Value {
     let mut cases = vec![];
+    let mut tagged: Vec<(Value, Vec<String>)> = vec![];
     for (name, variant) in variants {
         let mut attrs = options(&variant.attrs);
+        if attrs.contains_key("skip") {
+            continue;
+        }
         let name = attrs.remove("rename").unwrap_or(name);
         assert!(attrs.is_empty());
         let mut body = match &variant.fields {
@@ -264,10 +297,16 @@ fn variants(
                 body = defs[path.strip_prefix("#/$defs/").unwrap()].clone();
                 assert!(!body.is_null(), "missing inner object {path}");
             }
+            // Share only identical payloads. Different field constraints, including
+            // the inner discriminator of a nested union, keep separate branches.
             let mut add = |item: &mut Value| {
-                item["properties"][key] = json!({"const":name});
-                item["required"].as_array_mut().unwrap().push(json!(key));
-                cases.push(item.take());
+                assert!(item["properties"].get(key).is_none());
+                if let Some((_, names)) = tagged.iter_mut().find(|(body, _)| body == item) {
+                    assert!(!names.contains(&name));
+                    names.push(name.clone());
+                } else {
+                    tagged.push((item.take(), vec![name.clone()]));
+                }
             };
             if let Some(inner) = body.get_mut("oneOf").and_then(Value::as_array_mut) {
                 inner.iter_mut().for_each(add);
@@ -283,7 +322,79 @@ fn variants(
                 "required":[name],"additionalProperties":false}));
         }
     }
-    json!({"oneOf":cases})
+    if let Some(key) = tag {
+        for (mut item, names) in tagged {
+            item["properties"][key] = match names.as_slice() {
+                [name] => json!({"const":name}),
+                _ => json!({"enum":names}),
+            };
+            item["required"].as_array_mut().unwrap().push(json!(key));
+            cases.push(item);
+        }
+    }
+    // Unit variants form an enumeration. Keep mixed alternatives explicit.
+    if cases.iter().all(|case| case["const"].is_string()) {
+        let names = cases.iter().map(|case| &case["const"]).collect::<Vec<_>>();
+        assert!(
+            names
+                .iter()
+                .enumerate()
+                .all(|(i, name)| !names[..i].contains(name))
+        );
+        json!({"enum":names})
+    } else {
+        json!({"oneOf":cases})
+    }
+}
+
+/// Share wire shapes only after applying field-specific limits and defaults.
+fn share_shapes(defs: &mut Value, owners: &mut BTreeMap<&'static str, &'static str>) {
+    let common = [
+        ("encoding", "IdList", syn::parse_quote!(Vec<Id>)),
+        ("encoding", "IdSet", syn::parse_quote!(IdSet)),
+        ("encoding", "StringList", syn::parse_quote!(Vec<String>)),
+        ("encoding", "StringSet", syn::parse_quote!(BTreeSet<String>)),
+        ("encoding", "IndexList", syn::parse_quote!(Vec<usize>)),
+        ("encoding", "NullableId", syn::parse_quote!(Option<Id>)),
+        (
+            "encoding",
+            "NullableString",
+            syn::parse_quote!(Option<String>),
+        ),
+        ("encoding", "NullableSize", syn::parse_quote!(Option<usize>)),
+        (
+            "evidence",
+            "NullableStanding",
+            syn::parse_quote!(Option<Standing>),
+        ),
+        (
+            "science",
+            "NullableComparison",
+            syn::parse_quote!(Option<Comparison>),
+        ),
+    ]
+    .map(|(owner, name, ty)| {
+        assert!(owners.insert(name, owner).is_none());
+        (name, shape("", &ty))
+    });
+    fn replace(node: &mut Value, common: &[(&str, Value)]) {
+        if let Some((name, _)) = common.iter().find(|(_, rule)| node == rule) {
+            *node = reference(name);
+        } else if let Some(map) = node.as_object_mut() {
+            for (key, child) in map {
+                if !matches!(key.as_str(), "default" | "const" | "enum") {
+                    replace(child, common);
+                }
+            }
+        } else if let Some(items) = node.as_array_mut() {
+            items.iter_mut().for_each(|item| replace(item, common));
+        }
+    }
+    replace(defs, &common);
+    for (name, rule) in common {
+        assert!(defs.get(name).is_none());
+        defs[name] = rule;
+    }
 }
 
 fn policies(defs: &mut Value) {
@@ -356,7 +467,7 @@ pub fn generate(
         "Entry":{"type":"array","prefixItems":[{"type":"string"},reference("Id")],"minItems":2,"items":false},
         "OpenTasks":{"type":"array","items":reference("TaskEntry")},
         "Costs":{"type":"object","additionalProperties":reference("u64")},
-        "RecordCursor":{"type":"string","pattern":"^1:1:[0-9a-f]{64}/1:0:[0-9a-f]{64}$"},
+        "RecordCursor":{"type":"string","pattern":"^r[A-Za-z0-9_-]{88}$"},
         "Diagnostic":{"type":"object","propertyNames":{"not":{"enum":evaluation::ReceiptBranch::RESERVED_FIELDS}}},
     });
     macro_rules! integers {
@@ -366,10 +477,74 @@ pub fn generate(
     let mut order = json!({});
     // Each exported declaration has one source file and one public module.
     for (owner, file, selected) in [
-        ("encoding", "profile", "Link Document Access"),
-        ("archive", "store", "Closure ArchiveError"),
+        ("encoding", "profile", "Link Document Access FieldPart"),
+        (
+            "archive",
+            "store",
+            "Closure DependencyGap ArchiveError InvalidScanBudget BlobDeposit ObjectAvailability ArchiveStatus WorkingSnapshot",
+        ),
+        ("cli", "store", "Page"),
+        ("archive", "store/references", "HistoryEntry HistoryPage"),
+        (
+            "search",
+            "store/search/query",
+            "SearchQuery Filter LinkFilter Direction TextTest FieldFilter FieldTest JsonType NumberRange",
+        ),
+        ("search", "store/search/index", "SearchIndexReport"),
+        (
+            "search",
+            "store/search",
+            "SearchError SearchIndex SearchStop SearchHit SearchPage LinkWitness",
+        ),
+        (
+            "cli",
+            "evaluation/query",
+            "AssessmentLimitExceeded DuplicateQueryReference",
+        ),
+        ("cli", "cli", "Bootstrap WorkingArchive"),
+        ("cli", "projection", "Projection"),
+        (
+            "cli",
+            "cli/contract",
+            "ArchiveAccess Effect Retry Operation FileRole ArchiveSelection CommandTree CommandInfo ConditionalOperation Argument ArgumentInfo ArgumentType",
+        ),
+        ("cli", "cli/session", "SessionRequest Progress"),
+        ("cli", "cli/science", "ScienceAdmission"),
+        ("cli", "science/policy", "Permissions"),
+        (
+            "cli",
+            "cli/custody",
+            "Input Locator StreamCapture StreamProgress",
+        ),
+        ("cli", "cli/report", "Completion"),
+        ("cli", "kit", "VectorResult Kit"),
+        ("encoding", "wire", "DecodeLimit"),
+        ("cli", "payload", "LinkedCapture CaptureFailure"),
+        ("cli", "evaluation/inventory", "ArgumentGraph"),
+        (
+            "cli",
+            "store/custody/review",
+            "ReviewOpenReason ReviewOutcome Review",
+        ),
+        ("cli", "store/custody", "Admission"),
+        ("cli", "store/custody/tree", "PageIo"),
         ("evidence", "store", "UnscannedRecords"),
         ("assessment", "cli/projection", "ProjectionError"),
+        (
+            "assessment",
+            "projection",
+            "DisclosureSelection DisclosureField DisclosureSource Preservation",
+        ),
+        (
+            "cli",
+            "cli/error",
+            "CommandFailure NextAction ArgumentIssue JsonIssue RecoveryRequest RequestFailure",
+        ),
+        (
+            "conformance",
+            "conformance",
+            "SuiteLimit SuiteDocument SuiteFailure",
+        ),
         ("archive", "store/custody/tree", "Page"),
         ("archive", "store/custody", "Member Head Position"),
         ("archive", "store/inventory", "Manifest"),
@@ -433,21 +608,26 @@ pub fn generate(
         (
             "science",
             "science/relation",
-            "Relation Operand RelationMatch",
+            "Relation Operand RelationEndpoint RelationPath RelationMatch",
         ),
         (
             "science",
             "science/evidence",
             "EmbeddingTest Identities Comparison Boundary Position Projection Test RecordInput Ranges",
         ),
-        ("science", "science/program", "Body Binary Op"),
-        ("science", "science/definition", "Definition"),
+        ("science", "science/program", "Body Binary FoldArgs Op"),
+        ("science", "science/definition", "Checker Definition"),
         (
             "science",
             "execution",
             "ExecutionEvidence ReadbackAttestation Failure",
         ),
         ("science", "investigation", "ProposalRequest GeneratedPlans"),
+        (
+            "science",
+            "investigation/workflow",
+            "Adoption Allocation ResearchEvent ResearchResult ResearchState ResearchStep ResearchTrace",
+        ),
         (
             "science",
             "comparison",
@@ -461,19 +641,19 @@ pub fn generate(
         (
             "conformance",
             "conformance",
-            "Case RequiredCheck ExpectedArgument ExpectedEvidence CaseReceipt FamilyScore Grade Verdict",
+            "Case RequiredCheck ExpectedArgument ExpectedEvidence CaseReceipt FamilyScore Grade Verdict EvidenceFailure",
         ),
         (
             "science",
             "review",
-            "ReviewRequest Case ReviewStanding Review ReviewRow Rejection RejectionCode",
+            "ReviewRequest Commitment Case OriginExpectation ReviewStanding Review ReviewRow Rejection RejectionCode",
         ),
     ] {
         let src = std::fs::read_to_string(format!("src/{file}.rs")).unwrap();
         let mut items = syn::parse_file(&src).unwrap().items;
         for item in &mut items {
             if let Item::Macro(m) = item
-                && ["exact_enum", "json_object"]
+                && ["exact_enum", "json_object", "failures"]
                     .iter()
                     .any(|name| m.mac.path.segments.last().unwrap().ident == *name)
             {
@@ -482,6 +662,12 @@ pub fn generate(
         }
         for ident in selected.split_whitespace() {
             let name = match (file, ident) {
+                ("store", "Page") => "RecordPage",
+                ("projection", "Projection") => "DisclosureReport",
+                ("cli/custody", "Input") => "CustodyInput",
+                ("cli/custody", "Locator") => "CustodySource",
+                ("cli/session", "Progress") => "SessionProgress",
+                ("store/custody/review", "Review") => "CustodyReview",
                 ("store/custody", "Position") => "StreamPosition",
                 ("conformance", "Case") => "SuiteCase",
                 ("comparison", "Comparison") => "ComparisonRequest",
@@ -493,6 +679,7 @@ pub fn generate(
             let mut body = items
                 .iter()
                 .find_map(|item| match item {
+                    Item::Type(t) if t.ident == ident => Some(shape(file, &t.ty)),
                     Item::Struct(s) if s.ident == ident => {
                         let attrs = options(&s.attrs);
                         if let Fields::Unnamed(f) = &s.fields {
@@ -542,7 +729,7 @@ pub fn generate(
                     }
                     Item::Macro(m) if m.mac.path.is_ident("vocabulary") => {
                         let (key, tag, cases) = m.mac.parse_body_with(vocabulary).unwrap();
-                        (key == ident).then(|| variants(file, &defs, cases, Some(&tag), false))
+                        (key == ident).then(|| variants(file, &defs, cases, tag.as_deref(), false))
                     }
                     _ => None,
                 })
@@ -564,6 +751,13 @@ pub fn generate(
             defs[name] = body;
         }
     }
+    // RecoveryRequest is inlined in each tagged failure, never sent on its own.
+    defs.as_object_mut()
+        .unwrap()
+        .remove("RecoveryRequest")
+        .unwrap();
+    owners.remove("RecoveryRequest").unwrap();
+    cli::messages(&mut defs, &mut owners, caps);
     // Grading validates verdict labels after checking the suite inventory.
     defs["ExpectedEvidence"]["properties"]["verdict"] = reference("Verdict");
     for (name, entry) in [
@@ -577,12 +771,39 @@ pub fn generate(
     // The CLI adds the checked suite identity to the public library grade.
     let mut report = defs["Grade"].clone();
     report["properties"]["suite_id"] = reference("Id");
-    report["properties"]["mode"] = json!({"const":"receipts"});
     report["required"]
         .as_array_mut()
         .unwrap()
-        .extend([json!("suite_id"), json!("mode")]);
+        .push(json!("suite_id"));
     defs["GradeReport"] = report;
+    owners.insert("SearchCursor", "search");
+    defs["SearchCursor"] = json!({"type":"string","pattern":"^s[A-Za-z0-9_-]{88}$"});
+    let limits = &caps["search"];
+    for (name, maximum) in [
+        ("budget", "max_steps"),
+        ("byte_limit", "max_read_bytes"),
+        ("limit", "max_hits"),
+    ] {
+        defs["SearchQuery"]["properties"][name] = json!({
+            "type":"integer","minimum":1,"maximum":limits[maximum],
+            "default":limits[format!("default_{name}")]
+        });
+    }
+    for kind in ["FieldFilter", "DisclosureField"] {
+        let path = &mut defs[kind]["properties"]["path"];
+        path["prefixItems"] = json!([{"type":"string"}]);
+        path["minItems"] = json!(1);
+        path["maxItems"] = caps["wire_limits"]["research_json_depth"].clone();
+    }
+    let fields = &mut defs["DisclosureSelection"]["properties"]["fields"];
+    fields["minProperties"] = json!(1);
+    fields["maxProperties"] = json!(science::MAX_ITEMS);
+    defs["LinkFilter"]["properties"]["role"]["minLength"] = json!(1);
+    defs["NumberRange"]["anyOf"] = json!([
+        {"required":["min"],"properties":{"min":{"type":"number"}}},
+        {"required":["max"],"properties":{"max":{"type":"number"}}}
+    ]);
+    defs["SearchPage"]["properties"]["hits"]["maxItems"] = limits["max_hits"].clone();
     let archive = &caps["archive"];
     for (name, key) in [("Manifest", "parents"), ("Head", "origins")] {
         defs[name]["properties"][key]["maxItems"] = archive["parents"].clone();
@@ -590,9 +811,17 @@ pub fn generate(
     for key in ["delta", "unresolved"] {
         defs["Head"]["properties"][key]["maxItems"] = archive["custody"]["members"].clone();
     }
+    let runs = &caps["science"]["execution_evidence"];
+    let statuses = [&runs["with_output"], &runs["without_execution"]]
+        .into_iter()
+        .chain(runs["trace_only"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    defs["ExecutionEvidence"]["properties"]["execution"] = json!({"enum":statuses});
+    defs["ArchiveReport"]["properties"]["next_action"] = json!({"enum":archive["next_actions"]});
+    defs["ArchiveReport"]["properties"]["gaps"]["additionalProperties"] =
+        json!({"enum":archive["gap_reasons"]});
     defs["ArchiveReport"]["properties"]["gaps"]["maxProperties"] =
         archive["custody"]["members"].clone();
-    defs["Access"]["properties"]["version"] = json!({"const":1});
     for (object, key) in [
         ("Document", "subject"),
         ("Document", "scope"),
@@ -616,6 +845,8 @@ pub fn generate(
             caps["science"]["wasm"]["max_grant"][key].clone();
     }
     defs["WasmGrant"]["properties"]["pages"]["minimum"] = json!(1);
+    share_shapes(&mut defs, &mut owners);
+    modules.get_mut("cli").unwrap()["generated"]["navigation"] = navigation::generate(&defs);
     for (name, value) in defs.as_object().unwrap() {
         let owner = match name.as_str() {
             "Id" | "Hex" | "Kind" | "PublicKey" | "u8" | "u32" | "u64" | "usize" | "i8" | "i64"
@@ -629,7 +860,7 @@ pub fn generate(
             | "SignedTestClaim"
             | "SignedTestArgument"
             | "SignedTestAssessment" => "assessment",
-            "Costs" | "Fraction" => "science",
+            "Costs" | "Fraction" | "ProblemCode" => "science",
             "Cases" | "SuiteKey" | "Submissions" | "GradeReport" => "conformance",
             name => owners[name],
         };

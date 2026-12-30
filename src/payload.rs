@@ -1,17 +1,28 @@
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, PUBLIC, allows, link},
-    store::{AccessUse, Archive, InventoryReader, ObjectAvailability, Snapshot},
-    wire::{Id, MAX_BYTES},
+    profile::{PUBLIC_ID, link, qualified_link},
+    store::{AccessUse, Archive, ArchiveError, Inventory, ObjectAvailability},
+    wire::MAX_BYTES,
 };
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     io::{Read, Write},
 };
+
+/// Maximum number of ordered chunks in a newly captured descriptor.
+pub const MAX_CAPTURE_CHUNKS: usize = 16_384;
+
+failures! {
+    #[derive(thiserror::Error, Debug, Serialize)]
+    #[serde(tag = "code", rename_all = "snake_case")]
+    pub enum CaptureFailure {
+        #[failure(IncreaseChunkSize, "chunk manifest limit, use larger chunks")]
+        ChunkLimit { maximum_chunks: usize },
+        #[failure(ObtainIndependentAccess, "payload contains a locally withdrawn chunk {input}")]
+        WithdrawnChunk { input: Id },
+    }
+}
 
 pub(crate) const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
 pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
@@ -46,7 +57,11 @@ pub enum PayloadCheckOutcome {
 }
 
 pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
-    let outcome = if error.is::<crate::wire::IdentityMismatch>() {
+    // At this point the caller's budget covers the whole declared length.
+    // A block exceeding the remaining extent contradicts the descriptor.
+    let outcome = if error.is::<crate::wire::IdentityMismatch>()
+        || error.is::<crate::store::InventoryBudgetExceeded>()
+    {
         PayloadCheckOutcome::IntegrityMismatch
     } else {
         PayloadCheckOutcome::InputUnavailable
@@ -55,7 +70,6 @@ pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// Retry information for file recovery, kept out of signed execution reports.
-#[cfg(feature = "cli")]
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum RecoveryDetail {
     #[error("reading payload input {0}")]
@@ -76,18 +90,39 @@ pub struct LinkedCapture {
     pub occurrence: Id,
 }
 
-/// Fill a fixed-size logical block across interrupted or short underlying reads.
-pub(crate) fn read_block(source: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut count = 0;
-    while count < buffer.len() {
-        match source.read(&mut buffer[count..]) {
-            Ok(0) => break,
-            Ok(n) => count += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+/// Deliver each complete block and the final short one. The range and digest
+/// cover only new bytes. A prefix completes a previous stream's last block.
+/// The sink may take the buffer for a pending batch or allow it to be reused.
+pub(crate) fn capture_blocks(
+    mut source: impl Read,
+    width: usize,
+    mut block: Vec<u8>,
+    mut store: impl FnMut(&mut Vec<u8>, std::ops::Range<u64>) -> Result<()>,
+) -> Result<(u64, String)> {
+    let mut digest = Sha256::new();
+    let mut length = 0u64;
+    loop {
+        let prior = block.len();
+        let count = source
+            .by_ref()
+            .take((width - prior) as u64)
+            .read_to_end(&mut block)?;
+        if count == 0 {
+            break;
         }
+        digest.update(&block[prior..]);
+        let short = block.len() < width;
+        let end = length
+            .checked_add(count as u64)
+            .context("payload length overflow")?;
+        store(&mut block, length..end)?;
+        length = end;
+        if short {
+            break;
+        }
+        block.clear();
     }
-    Ok(count)
+    Ok((length, hex::encode(digest.finalize())))
 }
 
 impl Archive {
@@ -99,10 +134,7 @@ impl Archive {
         chunk_size: usize,
         access: Id,
     ) -> Result<Id> {
-        let tx = self.db.unchecked_transaction()?;
-        let id = self.capture_payload(source, media, chunk_size, access)?;
-        tx.commit()?;
-        Ok(id)
+        self.deferred_batch(|| self.capture_payload(source, media, chunk_size, access))
     }
 
     /// Capture bytes and record their use in local research in the same transaction.
@@ -113,35 +145,41 @@ impl Archive {
         chunk_size: usize,
         context: CaptureContext<'_>,
     ) -> Result<LinkedCapture> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let mut target_access = Id::blob(PUBLIC);
-        let document = self.read_with(context.target, |id| {
-            let (bytes, acl) = self.raw(id)?.context("research context unavailable")?;
-            self.check_access(acl, |policy| allows(policy, "read"))?;
-            if id == context.target {
-                target_access = acl;
-            }
-            Ok(bytes)
+        self.write_batch(|| self.capture_for_in(source, media, chunk_size, context))
+    }
+
+    pub(crate) fn capture_for_in(
+        &self,
+        source: impl Read,
+        media: &str,
+        chunk_size: usize,
+        context: CaptureContext<'_>,
+    ) -> Result<LinkedCapture> {
+        debug_assert!(!self.db.is_autocommit());
+        let (document, target_access) = Archive::read_checked(context.target, &mut false, |id| {
+            let member = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
+            self.check_access(member.1, "read")?;
+            Ok(member)
         })?;
         ensure!(
             matches!(
                 document.kind,
                 Kind::Question | Kind::Plan | Kind::Occurrence | Kind::Derivation
             ),
-            "capture context must be a question, plan, occurrence or derivation"
+            ArchiveError::InvalidCaptureContext
         );
         let access = context.access.unwrap_or(target_access);
-        let public = Id::blob(PUBLIC);
+        let public = *PUBLIC_ID;
         let occurrence_access = if target_access == public {
             access
         } else {
             ensure!(
                 access == public || access == target_access,
-                "incompatible research context and payload access policies"
+                ArchiveError::CaptureAccessConflict
             );
             target_access
         };
-        self.check_access(access, |policy| allows(policy, "read"))?;
+        self.check_access(access, "read")?;
         let descriptor = self.capture_payload(source, media, chunk_size, access)?;
         let fields = match context.note {
             Some(note) => json!({"note":note}),
@@ -157,121 +195,87 @@ impl Archive {
             )?,
             occurrence_access,
         )?;
-        tx.commit()?;
         Ok(LinkedCapture {
             descriptor,
             occurrence,
         })
     }
 
-    fn capture_payload(
+    pub(crate) fn capture_payload(
         &self,
-        mut source: impl Read,
+        source: impl Read,
         media: &str,
         chunk_size: usize,
         access: Id,
     ) -> Result<Id> {
         ensure!(
             !media.is_empty() && (1..=MAX_BYTES).contains(&chunk_size),
-            "invalid representation or chunk size"
+            ArchiveError::InvalidCapture
         );
-        let mut buf = vec![0; chunk_size];
-        let mut digest = Sha256::new();
-        let mut offset = 0u64;
         let mut chunks = Vec::new();
-        loop {
-            let count = read_block(&mut source, &mut buf)?;
-            if count == 0 {
-                break;
-            }
-            ensure!(
-                chunks.len() < 16_384,
-                "chunk manifest limit; use larger chunks"
-            );
-            let chunk = &buf[..count];
-            let crate::store::BlobDeposit { id, availability } = self.blob(chunk, access)?;
-            ensure!(
-                availability == ObjectAvailability::Available,
-                "payload contains a locally withdrawn chunk {id}"
-            );
-            digest.update(chunk);
-            let mut e = link("chunk", id);
-            e.qualifier = offset.to_string();
-            chunks.push(e);
-            offset = offset
-                .checked_add(count as u64)
-                .context("payload length overflow")?;
-            if count < chunk_size {
-                break;
-            }
-        }
+        let (length, sha256) = capture_blocks(
+            source,
+            chunk_size,
+            Vec::with_capacity(chunk_size),
+            |chunk, range| {
+                ensure!(
+                    chunks.len() < MAX_CAPTURE_CHUNKS,
+                    CaptureFailure::ChunkLimit {
+                        maximum_chunks: MAX_CAPTURE_CHUNKS
+                    }
+                );
+                let crate::store::BlobDeposit { id, availability } = self.blob(chunk, access)?;
+                ensure!(
+                    availability == ObjectAvailability::Available,
+                    CaptureFailure::WithdrawnChunk { input: id }
+                );
+                chunks.push(qualified_link("chunk", range.start.to_string(), id));
+                Ok(())
+            },
+        )?;
         let d = Document::new(
             Kind::Descriptor,
             media,
             ORDERED_CHUNKS_SCOPE,
-            json!({"algorithm":"SHA-256","sha256":hex::encode(digest.finalize()),"length":offset,"media":media}),
+            json!({"algorithm":"SHA-256","sha256":sha256,"length":length,"media":media}),
             chunks,
         )?;
         self.document(&d, access)
     }
-    fn payload_descriptor(
-        &self,
+    /// Write verified chunks into an unpublished staging destination. Success
+    /// certifies the complete sequence. Recheck access after every output write.
+    pub fn materialize<'a>(
+        &'a self,
+        pin: impl Into<Inventory<'a>>,
         id: Id,
-        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Result<Document> {
-        self.read_with(id, |input| resolve(input).map_err(input_error))
+        purpose: &str,
+        budget: u64,
+        output: impl Write,
+    ) -> Result<u64> {
+        let usage = AccessUse::Purpose(purpose);
+        let (inventory, descriptor) = self.with_read_view(|| {
+            let inventory = self.inventory(pin)?;
+            let descriptor = Self::read_with(id, |input| {
+                inventory
+                    .resolve_with(input, usage, None)
+                    .map(|p| p.0)
+                    .map_err(input_error)
+                    .context(RecoveryDetail::Input(input))
+            })
             .map_err(|error| {
                 if error.is::<PayloadCheckOutcome>() {
                     error
                 } else {
                     error.context(PayloadCheckOutcome::InvalidDescriptor)
                 }
-            })
-    }
-
-    /// Write into an unpublished staging destination. Success certifies the complete sequence.
-    pub fn materialize(
-        &self,
-        s: &Snapshot,
-        id: Id,
-        purpose: &str,
-        budget: u64,
-        output: impl Write,
-    ) -> Result<u64> {
-        let inventory = InventoryReader::materialized(self, s);
-        self.payload_descriptor(id, |input| self.resolve(s, input, purpose))?
-            .materialize(budget, output, |chunk, remaining| {
-                Ok(inventory
-                    .resolve_chunk(chunk, remaining, AccessUse::Purpose(purpose))?
-                    .0)
-            })
-    }
-
-    #[cfg(feature = "cli")]
-    pub(crate) fn materialize_at(
-        &self,
-        head: Id,
-        id: Id,
-        budget: u64,
-        output: impl Write,
-    ) -> Result<u64> {
-        let (inventory, descriptor) = self.with_read_view(|| {
-            let inventory = self.inventory_reader(head)?;
-            let descriptor = self.payload_descriptor(id, |input| {
-                inventory
-                    .resolve(input)
-                    .map(|p| p.0)
-                    .context(RecoveryDetail::Input(input))
             })?;
             Ok((inventory, descriptor))
         })?;
         // Output I/O can take arbitrarily long. Release each read view before writing.
+        let read = inventory.chunk_reader(usage);
         descriptor
             .materialize(budget, output, |chunk, remaining| {
-                inventory
-                    .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
-                    .map(|p| p.0)
-                    .context(RecoveryDetail::Input(chunk))
+                read(chunk, remaining).context(RecoveryDetail::Input(chunk))
             })
             .map_err(|error| {
                 if error.downcast_ref() == Some(&PayloadCheckOutcome::BudgetExhausted)
@@ -382,35 +386,42 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("archive.nao");
-        let writer = Archive::open(&path)?;
-        let descriptor = writer.capture(
-            &b"firstlast"[..],
-            "application/octet-stream",
-            5,
-            Id::blob(PUBLIC),
-        )?;
-        let head = writer.snapshot_id("slow destination", Default::default())?;
-        writer.db.busy_timeout(Duration::from_millis(5))?;
-        let reader = Archive::open_for_read(&path)?;
-        let mut sink = WithdrawDuringWrite {
-            archive: &writer,
-            chunk: Id::blob(b"last"),
-            wrote: false,
-        };
+        for paged in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("archive.nao");
+            let writer = Archive::open(&path)?;
+            let descriptor = writer.capture(
+                &b"firstlast"[..],
+                "application/octet-stream",
+                5,
+                Id::blob(crate::profile::PUBLIC),
+            )?;
+            let head = writer.snapshot_id("slow destination", Default::default())?;
+            writer.db.busy_timeout(Duration::from_millis(5))?;
+            let reader = Archive::open_for_read(&path)?;
+            let mut sink = WithdrawDuringWrite {
+                archive: &writer,
+                chunk: Id::blob(b"last"),
+                wrote: false,
+            };
 
-        let error = reader
-            .materialize_at(head, descriptor, 9, &mut sink)
+            let error = if paged {
+                reader.materialize(head, descriptor, "read", 9, &mut sink)
+            } else {
+                reader.materialize(&reader.head(head)?, descriptor, "read", 9, &mut sink)
+            }
             .unwrap_err();
-        assert!(sink.wrote, "{error:#}");
-        assert_eq!(
-            error.downcast_ref(),
-            Some(&PayloadCheckOutcome::InputUnavailable)
-        );
-        assert!(
-            matches!(error.downcast_ref(), Some(RecoveryDetail::Input(id)) if *id == sink.chunk)
-        );
+            assert!(sink.wrote, "{error:#}");
+            assert_eq!(
+                error.downcast_ref(),
+                Some(&PayloadCheckOutcome::InputUnavailable)
+            );
+            if paged {
+                assert!(
+                    matches!(error.downcast_ref(), Some(RecoveryDetail::Input(id)) if *id == sink.chunk)
+                );
+            }
+        }
         Ok(())
     }
 }

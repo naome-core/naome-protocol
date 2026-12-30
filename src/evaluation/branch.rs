@@ -1,8 +1,8 @@
 use super::{Standing, Status};
-use crate::{profile::unique_json::sorted_fields, science::Report, wire::Id};
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::prelude::*;
+use crate::{profile::unique_json::sorted_fields, science::Report};
+use serde::Deserializer;
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 /// Exact interval endpoints in the declared reference unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,10 +13,10 @@ pub struct MeasurementInterval(pub [i128; 2]);
 fn endpoints<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
     input: D,
 ) -> Result<T, D::Error> {
-    T::deserialize(crate::profile::unique_json::buffered(input)?).map_err(serde::de::Error::custom)
+    T::deserialize(unique_json::buffered(input)?).map_err(serde::de::Error::custom)
 }
 
-crate::profile::unique_json::exact_enum! {
+exact_enum! {
     /// Scientific branches retain the field names committed in historical receipts.
     #[derive(Debug, PartialEq)]
     #[serde(untagged, deny_unknown_fields, expecting = "a valid scientific receipt branch")]
@@ -92,12 +92,12 @@ crate::profile::unique_json::exact_enum! {
 fn present_reports<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Option<BTreeSet<Report>>>, D::Error> {
-    Option::<crate::profile::unique_json::UniqueSet<Report>>::deserialize(d)
+    Option::<unique_json::UniqueSet<Report>>::deserialize(d)
         .map(|reports| Some(reports.map(|set| set.0)))
 }
 
 fn diagnostic<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
-    let value = crate::profile::unique_json::buffered(d)?;
+    let value = unique_json::buffered(d)?;
     let fields = value
         .as_object()
         .ok_or_else(|| serde::de::Error::custom("expected a branch object"))?;
@@ -128,6 +128,13 @@ impl ReceiptBranch {
         "calculation",
     ];
 
+    pub(crate) fn calculation(&self) -> Option<&crate::science::Calculation> {
+        match self {
+            Self::Calculation { calculation } => Some(calculation),
+            _ => None,
+        }
+    }
+
     pub fn condition(&self) -> Option<Id> {
         match self {
             Self::Measurement { notice, .. } => *notice,
@@ -151,10 +158,8 @@ impl ReceiptBranch {
         match self {
             Self::Score { score, .. }
             | Self::Measurement { score, .. }
-            | Self::CertifiedHull { score, .. }
-                if *score != Status::NotApplicable =>
-            {
-                Some(*score)
+            | Self::CertifiedHull { score, .. } => {
+                (*score != Status::NotApplicable).then_some(*score)
             }
             _ => None,
         }

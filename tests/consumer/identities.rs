@@ -201,6 +201,43 @@ fn public_grant_and_receipt_replay_match_the_reference() -> Result<()> {
 }
 
 #[test]
+fn checker_grants_and_typed_selections_match_the_independent_policy_identity() -> Result<()> {
+    use naome_protocol::science::Permissions;
+
+    // Test the carrier. Evaluation separately checks what the four linked records mean.
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let item = |kind, subject: &str| {
+        db.document(
+            &Document::new(kind, subject, "identity", json!({}), vec![])?,
+            public,
+        )
+    };
+    let checker = item(Kind::Profile, "checker")?;
+    let method = item(Kind::Profile, "method")?;
+    let primary = item(Kind::Derivation, "primary")?;
+    let second = item(Kind::Derivation, "second")?;
+    let mut policy: Permissions = serde_json::from_value(json!({
+        "limits":{"depth":21,"arity":9,"source_bytes":8192,"program_steps":401},
+        "interpretations":[["surplus",primary],["deficit",second]],
+        "judgment":primary, "checkers":[checker]
+    }))?;
+    // Canonical record ID from the independent Python writer in tools/ci/independent/wire.py.
+    for declarations in [[method, checker], [checker, method]] {
+        let record = policy.document("receiver", &declarations)?;
+        assert_eq!(
+            db.document(&record, public)?.to_string(),
+            "1:0:8bd73b488e26ae189a3dc1dcd8e33257081c01a3224d7a90641ddba38ddb970c"
+        );
+        policy.interpretations.reverse();
+    }
+    assert!(policy.document("receiver", &[method]).is_err());
+    policy.interpretations.push(("surplus".into(), second));
+    assert!(policy.document("receiver", &[checker, method]).is_err());
+    Ok(())
+}
+
+#[test]
 fn custody_review_matches_the_reference() -> Result<()> {
     let a = Archive::memory()?;
     let item = Item::blob(b"report".to_vec(), Id::blob(PUBLIC));
@@ -247,10 +284,84 @@ fn exact_numbers_keep_distinct_records_in_archives_and_values() -> Result<()> {
     let peer = Archive::memory()?;
     let received = peer.merge_head(&a, head.id()?)?;
     for id in ids {
-        assert_eq!(
-            peer.document(&peer.read_head(received, id, "read")?, p)?,
-            id
+        assert_eq!(peer.document(&peer.read(received, id, "read")?, p)?, id);
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_search_uses_the_same_exact_numbers_with_consumer_features() -> Result<()> {
+    use naome_protocol::store::search::SearchQuery;
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let doc: Document = serde_json::from_str(&raw(
+        r#"{"meta":{"a":[18446744073709551617],"z":"naïve trial"}}"#,
+    ))?;
+    let id = db.document(&doc, public)?;
+    let pin = db.snapshot_id("consumer", Default::default())?;
+    let q: SearchQuery = serde_json::from_str(
+        r#"{"filter":{"all":[
+        {"field":{"path":["meta","a",0],"test":{"range":{"min":18446744073709551616,"min_exclusive":true}}}},
+        {"field":{"path":["meta"],"test":{"eq":{"z":"naïve trial","a":[18446744073709551617]}}}},
+        {"text":{"phrase":"NAÏVE TRIAL"}}
+    ]}}"#,
+    )?;
+    let first = db.search(pin, &q, None)?;
+    assert_eq!(first.hits[0].id, id);
+    db.index_search(pin, false)?;
+    let mut decoded: SearchQuery = serde_json::from_slice(&serde_json::to_vec(&q)?)?;
+    let again = db.search(pin, &decoded, None)?;
+    let snapshot = db.head(pin)?;
+    let records = db.search_records(&snapshot, &decoded.filter, "read", 1, None)?;
+    assert_eq!(
+        (records.ids, records.excluded, records.after),
+        (vec![id], 0, None)
+    );
+    decoded.scan = true;
+    let direct = db.search(pin, &decoded, None)?;
+    assert_eq!(direct.query, again.query);
+    assert_eq!(direct.hits, again.hits);
+    assert_eq!(first.query, again.query);
+    assert_eq!(first.hits, again.hits);
+    Ok(())
+}
+
+#[test]
+fn decision_operands_are_named_and_never_resolved_by_map_order() -> Result<()> {
+    use naome_protocol::investigation::ResearchStep;
+    let id = Id::blob(b"pinned");
+    let step = json!({"step":"choose","question":id,"rule":id,"inputs":{"sample":id},
+        "alternatives":{"repeat":id},"reason":"replicate"});
+    let parsed: ResearchStep = serde_json::from_value(step.clone())?;
+    assert_eq!(json!(parsed), step);
+    let repeated = step
+        .to_string()
+        .replace("\"sample\":", &format!("\"sample\":\"{id}\",\"sample\":"));
+    assert!(serde_json::from_str::<ResearchStep>(&repeated).is_err());
+    Ok(())
+}
+
+#[test]
+fn revision_membership_round_trips_as_a_set_of_full_identifiers() -> Result<()> {
+    use naome_protocol::investigation::ResearchResult;
+    let [a, b] = [Id::blob(b"existing"), Id::blob(b"additional")];
+    let evidence = [a, b]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut revision = json!({"result":"revised","original":Id::record(b"before"),
+        "question":Id::record(b"after"),"reason":"New reading of the same inscription",
+        "evidence":evidence});
+    for basis in [vec![], vec![a]] {
+        if !basis.is_empty() {
+            revision["at_basis"] = json!(basis);
+        }
+        let value: ResearchResult = serde_json::from_slice(&serde_json::to_vec(&revision)?)?;
+        assert_eq!(json!(value), revision);
+        assert!(
+            matches!(value, ResearchResult::Revised{at_basis,..} if at_basis.iter().eq(&basis))
         );
     }
+    revision["at_basis"] = json!([a, a]);
+    assert!(serde_json::from_value::<ResearchResult>(revision).is_err());
     Ok(())
 }

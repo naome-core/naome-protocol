@@ -7,11 +7,7 @@ impl Study {
             .db
             .blob(&serde_json::to_vec(&term)?, Id::blob(PUBLIC))?
             .id;
-        self.put(
-            Kind::Occurrence,
-            json!({"value":term}),
-            vec![link("type", schema), link("source-input", source)],
-        )
+        self.typed_reading(schema, source, json!({"value":term}))
     }
 
     fn prove(&self, checker: Id, proof: Id, goal: Value, policy: Id) -> Result<Query> {
@@ -31,16 +27,17 @@ fn positional_cases_and_policy_limits_are_not_named_fields() -> Result<()> {
     let ty = study.datatype(json!({"A":[]}))?;
     let value = study.term(ty, json!(["A"]))?;
     let mut checker = |case| {
-        study.define(
-            json!({"type":"evaluator","parameters":["x"],"cases":[case]}),
-            vec![named("parameter", "x", ty)],
+        study.program(
+            &[("x", ty)],
+            json!({"type":"evaluator","cases":[case]}),
+            vec![],
         )
     };
     let rule = checker(json!({"when":["x"],"then":true}))?;
     let malformed = checker(json!([["x"], true, true]))?;
     let policy = study.policy(None)?;
     let head = study.db.snapshot_id("declared", Default::default())?;
-    let mut doc = study.db.read_head(head, policy, "read")?;
+    let mut doc = study.db.read(head, policy, "read")?;
     let mut limits = |v| {
         doc.fields.insert("science_limits".into(), v);
         study.db.document(&doc, study.access)
@@ -82,18 +79,16 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
     let pq = axiom(json!(["implies", ["P"], ["Q"]]))?;
     let qr = axiom(json!(["implies", ["Q"], ["R"]]))?;
     // The repeated variable requires the exact antecedent, including its type.
-    let detach = s.define(
-        json!({"type":"evaluator","parameters":["major","minor"],"cases":[
+    let detach = s.program(
+        &[("major", formula), ("minor", formula)],
+        json!({"type":"evaluator","cases":[
             {"when":[["implies","a","b"],"a"],"then":"b"}
         ]}),
-        vec![
-            named("parameter", "major", formula),
-            named("parameter", "minor", formula),
-            link("result-type", formula),
-        ],
+        vec![link("result-type", formula)],
     )?;
-    let check = s.define(
-        json!({"type":"evaluator","parameters":["proof"],"cases":[
+    let check = s.program(
+        &[("proof", proof)],
+        json!({"type":"evaluator","cases":[
             {"when":[["p"]],"then":{"assume":"p"}},
             {"when":[["pq"]],"then":{"assume":"pq"}},
             {"when":[["qr"]],"then":{"assume":"qr"}},
@@ -102,7 +97,6 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
             ]}}
         ]}),
         vec![
-            named("parameter", "proof", proof),
             link("result-type", formula),
             named("function", "detach", detach),
             named("assumption", "p", p),
@@ -167,11 +161,7 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
         (swapped, "conclusion_mismatch"),
     ] {
         let open = checked(&peer, head, &query, Standing::Unresolved)?;
-        assert!(
-            open.open_tasks.keys().any(|k| k.code == reason),
-            "{:?}",
-            open.open_tasks
-        );
+        support::assert_task(&open, |k| k.code == reason);
     }
     Ok(())
 }
@@ -189,37 +179,31 @@ fn an_integer_square_root_uses_guarded_iteration_and_exact_arithmetic_in_both_di
     let unit = s.unit(number, [1, 1])?;
     let increment = s.binary("add", number, number, number)?;
     let subtract = s.binary("subtract", number, number, number)?;
-    let at_least = s.define(
-        json!({"type":"rule","parameters":["n","odd"],"steps":[
+    let at_least = s.program(
+        &[("n", number), ("odd", number)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"n"},{"op":"input","name":"odd"},
             {"op":"greater","left":1,"right":0},{"op":"not","input":2}
         ]}),
-        vec![
-            named("parameter", "n", number),
-            named("parameter", "odd", number),
-        ],
+        vec![],
     )?;
     // Consecutive squares differ by consecutive positive odd numbers.
-    let reduce = s.define(json!({"type":"evaluator",
-        "parameters":["n","odd","root","one","two"],"cases":[
+    let reduce = s.program(&[("n", number), ("odd", number), ("root", number), ("one", number), ("two", number)], json!({"type":"evaluator",
+        "cases":[
             {"when":["n","odd","r","one","two"],"guard":{"call":"enough","args":["n","odd"]},
              "then":{"call":"self","args":[{"call":"sub","args":["n","odd"]},
                     {"call":"add","args":["odd","two"]},{"call":"add","args":["r","one"]},"one","two"]}},
             {"when":["_","_","r","_","_"],"then":"r"}
-        ]}), vec![
-            named("parameter","n",number),named("parameter","odd",number),
-            named("parameter","root",number),named("parameter","one",number),named("parameter","two",number),
-            link("result-type",number), named("function","enough",at_least),
-            named("function","sub",subtract),named("function","add",increment),
-        ])?;
-    let root = s.define(
-        json!({"type":"method","parameters":["x"],"steps":[
+        ]}), vec![link("result-type",number), named("function","enough",at_least),
+            named("function","sub",subtract),named("function","add",increment)])?;
+    let root = s.program(
+        &[("x", number)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"x"},{"op":"constant","value":[0,1]},
         {"op":"constant","value":[1,1]},{"op":"constant","value":[2,1]},
         {"op":"call","args":[0,1]},{"op":"call","args":[0,2,1,2,3]}
     ],"requires":[4]}),
         vec![
-            named("parameter", "x", number),
             link("result-type", number),
             named("unit", "1", unit),
             named("unit", "2", unit),
@@ -267,12 +251,13 @@ fn an_interpretation_checks_the_exact_source_and_can_abstain() -> Result<()> {
         }),
         vec![],
     )?;
-    let rule = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let rule = s.program(
+        &[("x", marks)],
+        json!({"type":"evaluator","cases":[
             {"when":[["pair",["north"],["east"]]],"then":true},
             {"when":[["pair",["east"],["north"]]],"then":false}
         ]}),
-        vec![named("parameter", "x", marks)],
+        vec![],
     )?;
     let read = |source: &[u8], left: &str, right: &str| {
         let source = s.db.blob(source, Id::blob(PUBLIC))?.id;
@@ -301,7 +286,7 @@ fn an_interpretation_checks_the_exact_source_and_can_abstain() -> Result<()> {
         let head = s.db.snapshot_id("reading", Default::default())?;
         let result = checked(&s.db, head, &query, expected)?;
         if let Some(code) = code {
-            assert!(result.open_tasks.keys().any(|key| key.code == code));
+            support::assert_task(&result, |key| key.code == code);
         }
         let calc = s.db.compute(head, policy, input, None, 1000);
         if input == incorrect {
@@ -327,10 +312,11 @@ fn recursive_evaluators_share_the_callers_limits_even_when_terms_share_storage()
     }))?;
     let input = s.term(tree, json!(["z"]))?;
     let mut eval = |body: Value| {
-        s.define(
-            json!({"type":"evaluator","parameters":["x"],
+        s.program(
+            &[("x", tree)],
+            json!({"type":"evaluator",
         "cases":[{"when":["x"],"then":body}]}),
-            vec![named("parameter", "x", tree), link("result-type", tree)],
+            vec![link("result-type", tree)],
         )
     };
     let looping = eval(json!({"call":"self","args":["x"]}))?;
@@ -347,9 +333,10 @@ fn recursive_evaluators_share_the_callers_limits_even_when_terms_share_storage()
     }
     let inside = s.term(tree, term.clone())?;
     let outside = s.term(tree, json!(["s", term]))?;
-    let identity = s.define(
-        json!({"type":"evaluator","parameters":["proof"],"cases":[{"when":["x"],"then":"x"}]}),
-        vec![named("parameter", "proof", tree), link("result-type", tree)],
+    let identity = s.program(
+        &[("proof", tree)],
+        json!({"type":"evaluator","cases":[{"when":["x"],"then":"x"}]}),
+        vec![link("result-type", tree)],
     )?;
 
     // Nine compact calls can return more expanded nodes than a receipt can retain.
@@ -358,7 +345,7 @@ fn recursive_evaluators_share_the_callers_limits_even_when_terms_share_storage()
         full = json!(["pair", full, full]);
     }
     let full = s.term(tree, json!(["s", full]))?;
-    let sequence = s.define(json!({"type":"sequence"}), vec![link("item-type", tree)])?;
+    let sequence = s.sequence(tree)?;
     let mut edges = vec![link("type", sequence)];
     for i in 0..=MAX_RESULT_NODES / MAX_ITEMS {
         let n = i.to_string();
@@ -390,6 +377,35 @@ fn recursive_evaluators_share_the_callers_limits_even_when_terms_share_storage()
 }
 
 #[test]
+fn observed_and_reported_constructors_keep_distinct_charges_and_depths() -> Result<()> {
+    let mut study = Study::new()?;
+    let tree = study.datatype(json!({"z":[],"s":["self"],"pair":["self","self"]}))?;
+    let list = study.sequence(tree)?;
+    let term = json!(["s", ["s", ["pair", ["z"], ["z"]]]]);
+    let observed = study.term(tree, term.clone())?;
+    let reported = study.term(list, json!([term]))?;
+    let mut deep = json!(["z"]);
+    for _ in 1..naome_protocol::science::MAX_DEPTH {
+        deep = json!(["s", deep]);
+    }
+    let fits = study.term(list, json!([deep]))?;
+    let too_deep = study.term(list, json!([["s", deep]]))?;
+    let policy = study.policy(None)?;
+    let head = study
+        .db
+        .snapshot_id("constructor costs", Default::default())?;
+    let run = |input, budget| study.db.compute(head, policy, input, None, budget);
+    // Five nodes cost 1 + 1 + 3 + 4 + 5 to construct. Both paths charge
+    // the occurrence and datatype. A list adds its type and five decodes.
+    for (input, cost) in [(observed, 16), (reported, 22)] {
+        assert_eq!(run(input, cost)?.operations, cost);
+        rejects(run(input, cost - 1), Problem::Budget)?;
+    }
+    run(fits, 1000)?;
+    rejects(run(too_deep, 1000), Problem::Depth)
+}
+
+#[test]
 fn symbolic_expressions_keep_the_units_and_sources_of_their_leaves() -> Result<()> {
     use naome_protocol::science::{Fraction, Value as Computed};
     let (mut s, amount, whole) = Study::with_unit([1, 1])?;
@@ -409,24 +425,21 @@ fn symbolic_expressions_keep_the_units_and_sources_of_their_leaves() -> Result<(
         vec![named("component-type", "amount", amount)],
     )?;
     let add = s.binary("add", amount, amount, amount)?;
-    let reduce = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let reduce = s.program(
+        &[("x", formula)],
+        json!({"type":"evaluator","cases":[
             {"when":[["lit","n"]],"then":"n"},
             {"when":[["sum","l","r"]],"then":{"call":"add","args":[
                 {"call":"self","args":["l"]},{"call":"self","args":["r"]}
             ]}}
         ]}),
-        vec![
-            named("parameter", "x", formula),
-            link("result-type", amount),
-            named("function", "add", add),
-        ],
+        vec![link("result-type", amount), named("function", "add", add)],
     )?;
     let compare = s.above(amount, whole, 2)?;
-    let verdict = s.define(json!({"type":"evaluator","parameters":["x"],"cases":[
+    let verdict = s.program(&[("x", formula)], json!({"type":"evaluator","cases":[
         {"when":["e"],"guard":{"call":"enough","args":[{"call":"eval","args":["e"]}]},"then":true},
         {"when":["_"],"then":false}
-    ]}), vec![named("parameter","x",formula),named("function","enough",compare),
+    ]}), vec![named("function","enough",compare),
               named("function","eval",reduce)])?;
     let policy = s.policy(None)?;
     let a = s.number(whole, 1)?;
@@ -502,7 +515,10 @@ fn symbolic_expressions_keep_the_units_and_sources_of_their_leaves() -> Result<(
     #[cfg(feature = "cli")]
     assert_eq!(
         naome_protocol::cli::error_report(&missing_input),
-        json!({"code":"invalid_science_record","input":null,"error":"invalid_science_record"})
+        json!({
+            "code":"invalid_science_record","input":null,"error":"invalid_science_record",
+            "domain":"science","status":"failed","next_action":"check_input","effect":"none"
+        })
     );
     assert_eq!(missing_input.downcast::<Problem>()?, Problem::Invalid);
     rejects(run(malformed), Problem::Invalid)?;
@@ -525,11 +541,7 @@ fn a_bound_name_takes_precedence_over_a_valid_string_literal() -> Result<()> {
             named("component-type", "label", text),
         ],
     )?;
-    let y = s.put(
-        Kind::Occurrence,
-        json!({"value":"y"}),
-        vec![link("type", vocabulary), link("source-input", s.source)],
-    )?;
+    let y = s.typed_reading(vocabulary, s.source, json!({"value":"y"}))?;
     let tag = |input| {
         s.put(
             Kind::Occurrence,
@@ -587,11 +599,12 @@ fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() 
             Some(Problem::Incompatible),
         ),
     ] {
-        let rule = s.define(
-            json!({"type":"evaluator","parameters":["x"],"cases":[
+        let rule = s.program(
+            &[("x", t)],
+            json!({"type":"evaluator","cases":[
                 {"when":[["A"]],"then":true},second
             ]}),
-            vec![named("parameter", "x", t)],
+            vec![],
         )?;
         cases.push((
             rule,
@@ -599,11 +612,12 @@ fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() 
             problem.unwrap_or(Problem::InvalidDefinition(rule)),
         ));
     }
-    let valid = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let valid = s.program(
+        &[("x", t)],
+        json!({"type":"evaluator","cases":[
             {"when":[["A"]],"then":true},{"when":["_"],"then":false}
         ]}),
-        vec![named("parameter", "x", t)],
+        vec![],
     )?;
     cases.push((valid, newer, Problem::Incompatible));
     // An assessment predicate needs the argument evidence. It is not a
@@ -613,13 +627,13 @@ fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() 
             "steps":[{"op":"observe","test":"present","role":"sample"}]}),
         vec![],
     )?;
-    let checker = s.define(
-        json!({"type":"evaluator","parameters":["proof"],"cases":[
+    let checker = s.program(
+        &[("proof", t)],
+        json!({"type":"evaluator","cases":[
             {"when":[["A"]],"then":["A"]},
             {"when":[["B"]],"guard":{"call":"lookup","args":[]},"then":["B"]}
         ]}),
         vec![
-            named("parameter", "proof", t),
             link("result-type", t),
             named("function", "lookup", predicate),
         ],
@@ -658,12 +672,12 @@ fn a_withdrawn_axiom_reopens_its_proof_but_not_its_historical_receipt() -> Resul
         vec![link("type", formula)],
     )?;
     let mut checker = |id| {
-        s.define(
-            json!({"type":"evaluator","parameters":["proof"],"cases":[
+        s.program(
+            &[("proof", formula)],
+            json!({"type":"evaluator","cases":[
                 {"when":["_"],"then":{"assume":"premise"}}
             ]}),
             vec![
-                named("parameter", "proof", formula),
                 link("result-type", formula),
                 named("assumption", "premise", id),
             ],
@@ -678,11 +692,7 @@ fn a_withdrawn_axiom_reopens_its_proof_but_not_its_historical_receipt() -> Resul
     let before = s.db.snapshot_id("accepted", Default::default())?;
     let (id, report) = s.db.assess_and_deposit(before, &affected)?;
     assert_eq!(report.result, Some(Standing::Supported));
-    let notice = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"A was a provisional premise."}),
-        vec![link("target", first)],
-    )?;
+    let notice = s.withdraw(first, "A was a provisional premise.")?;
     sign(&s.db, notice, SCOPE, "notice", 10)?;
     let after = s.db.snapshot_id("withdrawn", [before].into())?;
     let revision = s.db.reassess(after, id, &[], None)?;
@@ -763,18 +773,17 @@ fn a_boolean_cannot_establish_a_goal_and_a_gloss_cannot_change_it() -> Result<()
     let mut s = Study::new()?;
     let formula = s.datatype(json!({"P":[]}))?;
     let proof = s.term(formula, json!(["P"]))?;
-    let boolean = s.define(
-        json!({"type":"evaluator","parameters":["proof"],
+    let boolean = s.program(
+        &[("proof", formula)],
+        json!({"type":"evaluator",
         "cases":[{"when":[["P"]],"then":true}]}),
-        vec![named("parameter", "proof", formula)],
+        vec![],
     )?;
-    let checker = s.define(
-        json!({"type":"evaluator","parameters":["proof"],
+    let checker = s.program(
+        &[("proof", formula)],
+        json!({"type":"evaluator",
         "cases":[{"when":["x"],"then":"x"}]}),
-        vec![
-            named("parameter", "proof", formula),
-            link("result-type", formula),
-        ],
+        vec![link("result-type", formula)],
     )?;
     let policy = s.policy(None)?;
     let annotated = s.submission(
@@ -791,7 +800,23 @@ fn a_boolean_cannot_establish_a_goal_and_a_gloss_cannot_change_it() -> Result<()
         proof,
         policy,
     )?;
+    let research_goal = s.submission(
+        boolean,
+        json!({"predicate":"is-P","goal":"Read the manuscript"}),
+        "proof",
+        proof,
+        policy,
+    )?;
+    let undeclared = s.submission(
+        checker,
+        json!({"predicate":"causal","goal":["P"]}),
+        "proof",
+        proof,
+        policy,
+    )?;
     let head = s.db.snapshot_id("ordinary claims", Default::default())?;
+    checked(&s.db, head, &research_goal, Standing::Supported)?;
+    unresolved(&s.db, head, &undeclared, Problem::Invalid)?;
     checked(&s.db, head, &annotated, Standing::Supported)?;
     unresolved(&s.db, head, &unbound, Problem::Invalid)?;
     for (program, fields, expected) in [
@@ -821,16 +846,20 @@ fn a_boolean_cannot_establish_a_goal_and_a_gloss_cannot_change_it() -> Result<()
             "invalid_science_record",
         ),
     ] {
-        let q = s.submission(program, fields, "proof", proof, policy)?;
+        let goal_type = (fields["predicate"] == "causal").then_some(formula);
+        let q = s.typed_query(
+            program,
+            fields,
+            goal_type,
+            vec![named("input", "proof", proof)],
+            policy,
+        )?;
         let h = s.db.snapshot_id("binding", Default::default())?;
         if expected == "supported" {
             checked(&s.db, h, &q, Standing::Supported)?;
         } else {
             let result = checked(&s.db, h, &q, Standing::Unresolved)?;
-            assert!(
-                result.open_tasks.keys().any(|k| k.code == expected),
-                "{result:?}"
-            );
+            support::assert_task(&result, |k| k.code == expected);
         }
     }
     Ok(())
@@ -897,11 +926,12 @@ fn exact_decimal_and_wide_fraction_calculations_survive_exchange_and_replay() ->
         vec![link("quantity", quantity)],
     )?;
     let rule = s.above(quantity, unit, i64::MAX)?;
-    let big_rule = s.define(
-        json!({"type":"rule","parameters":["x"],"steps":[
+    let big_rule = s.program(
+        &[("x", quantity)],
+        json!({"type":"rule","steps":[
         {"op":"input","name":"x"},{"op":"constant","value":[18446744073709551617_u128,1]},
         {"op":"greater","left":0,"right":1}]}),
-        vec![named("parameter", "x", quantity), named("unit", "1", unit)],
+        vec![named("unit", "1", unit)],
     )?;
     let p = s.policy(None)?;
     let query = s.query(rule, larger, p)?;
@@ -1005,13 +1035,13 @@ fn a_point_estimate_and_its_error_bound_do_not_substitute_for_an_exact_number() 
         ]}),
         vec![named("unit", "0", unit), named("parameter", "r", q)],
     )?;
-    let conservative = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let conservative = s.program(
+        &[("x", estimate)],
+        json!({"type":"evaluator","cases":[
             {"when":[["estimate","p","r"]],"guard":{"call":"allowed","args":["r"]},
              "then":{"call":"above","args":[{"call":"lower","args":["p","r"]}]}}
         ]}),
         vec![
-            named("parameter", "x", estimate),
             named("function", "allowed", nonnegative),
             named("function", "above", nominal),
             named("function", "lower", lower),
@@ -1023,8 +1053,9 @@ fn a_point_estimate_and_its_error_bound_do_not_substitute_for_an_exact_number() 
         json!({"type":"unit","symbol":"mm","factor":[1,1000]}),
         vec![link("quantity", q)],
     )?;
-    let decide = s.define(
-        json!({"type":"rule","parameters":["p","r"],"steps":[
+    let decide = s.program(
+        &[("p", q), ("r", q)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"p"},{"op":"input","name":"r"},
             {"op":"subtract","left":0,"right":1},{"op":"add","left":0,"right":1},
             {"op":"constant","value":100},
@@ -1032,20 +1063,14 @@ fn a_point_estimate_and_its_error_bound_do_not_substitute_for_an_exact_number() 
             {"op":"not","input":6},{"op":"greater","left":2,"right":3},{"op":"not","input":8},
             {"op":"decide","when":9,"support":5,"refute":7}
         ]}),
-        vec![
-            named("parameter", "p", q),
-            named("parameter", "r", q),
-            named("unit", "4", unit),
-        ],
+        vec![named("unit", "4", unit)],
     )?;
-    let bounded_rule = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let bounded_rule = s.program(
+        &[("x", estimate)],
+        json!({"type":"evaluator","cases":[
             {"when":[["estimate","p","r"]],"then":{"call":"decide","args":["p","r"]}}
         ]}),
-        vec![
-            named("parameter", "x", estimate),
-            named("function", "decide", decide),
-        ],
+        vec![named("function", "decide", decide)],
     )?;
     let policy = s.policy(None)?;
     let point = s.number(unit, 101)?;
@@ -1109,18 +1134,12 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
         .db
         .blob(&serde_json::to_vec(&proof)?, study.access)?
         .id;
-    let input = study.put(
-        Kind::Occurrence,
-        json!({"value":proof}),
-        vec![link("type", schema), link("source-input", body)],
-    )?;
-    let rule = study.define(
-        json!({"type":"method","parameters":["certificate"],
+    let input = study.typed_reading(schema, body, json!({"value":proof}))?;
+    let rule = study.program(
+        &[("certificate", schema)],
+        json!({"type":"method",
         "steps":[{"op":"input","name":"certificate"}]}),
-        vec![
-            named("parameter", "certificate", schema),
-            link("result-type", schema),
-        ],
+        vec![link("result-type", schema)],
     )?;
     let question = study.put(
         Kind::Question,
@@ -1129,9 +1148,9 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
     )?;
     let application = |key: &str, goal: Value, kind: Id, second: bool| -> Result<_> {
         let mut fields = json!({"predicate":"graph equality","statement":"External interpretation","notes":{"confidence":null}});
-        fields[key] = goal.clone();
+        fields[key] = goal;
         if second {
-            fields["goal"] = goal;
+            fields["goal"] = json!("Collect all accounts");
         }
         let claim = study.put(
             Kind::Claim,
@@ -1158,7 +1177,7 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
     let reserved = application("statement", proof.clone(), schema, false)?;
     let wrong = application("conclusion", json!({"graph":[]}), schema, false)?;
     let swapped = application("conclusion", proof.clone(), other, false)?;
-    let ambiguous = application("conclusion", proof.clone(), schema, true)?;
+    let annotated = application("conclusion", proof.clone(), schema, true)?;
     let withheld = Query {
         policy: study.policy(None)?,
         ..correct.clone()
@@ -1167,7 +1186,7 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
     let peer = Archive::memory()?;
     peer.merge_head(&study.db, head)?;
     for db in [&study.db, &peer] {
-        let view = db.question_at(Some(head), question, 1000)?;
+        let view = db.question(head, question, 1000, None)?;
         let row = view
             .records
             .iter()
@@ -1184,13 +1203,11 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
         unresolved(db, head, &reserved, Problem::Invalid)?;
         unresolved(db, head, &wrong, Problem::ConclusionMismatch)?;
         unresolved(db, head, &swapped, Problem::Incompatible)?;
-        unresolved(db, head, &ambiguous, Problem::Invalid)?;
+        checked(db, head, &annotated, Standing::Supported)?;
         let open = checked(db, head, &withheld, Standing::Unresolved)?;
-        assert!(
-            open.open_tasks.keys().any(
-                |k| k.code == "unadmitted_argument" && k.argument == Some(correct.arguments[0])
-            )
-        );
+        support::assert_task(&open, |k| {
+            k.code == "unadmitted_argument" && k.argument == Some(correct.arguments[0])
+        });
     }
     Ok(())
 }
@@ -1212,15 +1229,12 @@ fn unused_proof_imports_still_require_the_declared_wasm_interface() -> Result<()
         ),
     ] {
         let import = study.wasm_module(&[("x", t)], Some(t), &format!("(module {exports})"))?;
-        let checker = study.define(
-            json!({"type":"evaluator","parameters":["proof"],"cases":[
+        let checker = study.program(
+            &[("proof", t)],
+            json!({"type":"evaluator","cases":[
                 {"when":["x"],"then":"x"}
             ]}),
-            vec![
-                named("parameter", "proof", t),
-                link("result-type", t),
-                named("function", "other", import),
-            ],
+            vec![link("result-type", t), named("function", "other", import)],
         )?;
         let policy = study.policy(Some(import))?;
         let query = study.prove(checker, witness, json!(["ok"]), policy)?;
@@ -1234,7 +1248,7 @@ fn unused_proof_imports_still_require_the_declared_wasm_interface() -> Result<()
 fn inactive_imports_still_bind_declared_roles_and_result_types() -> Result<()> {
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let value = s.number(unit, 3)?;
-    let items = s.define(json!({"type":"sequence"}), vec![link("item-type", qty)])?;
+    let items = s.sequence(qty)?;
     let row = s.define(
         json!({"type":"structure"}),
         vec![named("field-type", "x", qty)],
@@ -1255,9 +1269,10 @@ fn inactive_imports_still_bind_declared_roles_and_result_types() -> Result<()> {
         (sequence_result, Some(Problem::Incompatible)),
         (structure_result, Some(Problem::Incompatible)),
     ] {
-        let checker = s.define(
-            json!({"type":"evaluator","parameters":["x"],"cases":[{"when":["x"],"then":true}]}),
-            vec![named("parameter", "x", qty), named("function", "other", id)],
+        let checker = s.program(
+            &[("x", qty)],
+            json!({"type":"evaluator","cases":[{"when":["x"],"then":true}]}),
+            vec![named("function", "other", id)],
         )?;
         let q = s.query(checker, value, s.policy(Some(id))?)?;
         let head = s.db.snapshot_id("declared interface", Default::default())?;
@@ -1285,13 +1300,13 @@ fn an_import_can_be_inspected_without_being_admitted_or_executed() -> Result<()>
     )?;
     let trap = s.wasm(&[("in", t)], Some(t), "unreachable")?;
     let mut checker = |unreferenced| {
-        s.define(
-            json!({"type":"evaluator","parameters":["proof"],"cases":[
+        s.program(
+            &[("proof", t)],
+            json!({"type":"evaluator","cases":[
                 {"when":[["active"]],"then":{"assume":"a"}},
                 {"when":["x"],"then":{"call":"other","args":["x"]}}
             ]}),
             vec![
-                named("parameter", "proof", t),
                 link("result-type", t),
                 named("assumption", "a", premise),
                 named("assumption", "b", unreferenced),
@@ -1331,6 +1346,56 @@ fn an_import_can_be_inspected_without_being_admitted_or_executed() -> Result<()>
     rejects(run(call, no_execution), Problem::UnapprovedModule(trap))?;
     rejects(run(malformed, local), Problem::Incompatible)?;
     checked(&s.db, head, &query, Standing::Supported)?;
+
+    // An independent laboratory may have approved more of the inspected
+    // definitions. Preserve the issuer's omissions and reject false grants.
+    use naome_protocol::investigation::ResearchStep;
+    let available = policy(&s.definitions, false)?;
+    let strict_modules = policy(&s.definitions, true)?;
+    let denied_premise = policy(&s.selected(Some(premise)), false)?;
+    let plan = s.put(
+        Kind::Plan,
+        json!({"operations":1000,"read_bytes":0}),
+        vec![link("calculation", actual)],
+    )?;
+    let pin = s.db.snapshot_id("different approvals", [head].into())?;
+    let step = ResearchStep::Compute {
+        plan,
+        part: actual,
+        contributions: Default::default(),
+    };
+    let (sealed, trace) = rounds::transfer(&s.db, pin, local, &step, 10000)?;
+    let id = trace.events[0].id;
+    assert_eq!(s.db.revisit(sealed, available, id, 10000)?, trace);
+    assert!(s.db.revisit(sealed, strict_modules, id, 10000).is_err());
+    let mut invalid = Vec::new();
+    for (policy, omissions) in [(strict_modules, vec![]), (denied_premise, vec![premise])] {
+        let mut changed = s.db.read(sealed, id, "read")?;
+        changed
+            .inputs
+            .iter_mut()
+            .find(|e| e.role == "policy")
+            .unwrap()
+            .target = policy;
+        let finding = changed.fields.get_mut("finding").unwrap()["calculation"]
+            .as_object_mut()
+            .unwrap();
+        if omissions.is_empty() {
+            finding.remove("unadmitted_imports");
+        } else {
+            finding.insert("unadmitted_imports".into(), json!(omissions));
+        }
+        invalid.push(s.db.document(&changed, s.access)?);
+    }
+    let later = s.db.snapshot_id("invalid issuers", [sealed].into())?;
+    for id in invalid {
+        assert_eq!(
+            s.db.revisit(later, available, id, 10000)
+                .unwrap_err()
+                .downcast::<Problem>()?,
+            Problem::Invalid
+        );
+    }
     Ok(())
 }
 
@@ -1346,13 +1411,13 @@ fn premises_consulted_by_a_false_guard_are_still_used() -> Result<()> {
         vec![link("type", count)],
     )?;
     let above = s.above(count, unit, 0)?;
-    let rule = s.define(
-        json!({"type":"evaluator","parameters":["proof"],"cases":[
+    let rule = s.program(
+        &[("proof", count)],
+        json!({"type":"evaluator","cases":[
             {"when":["x"],"guard":{"call":"positive","args":[{"assume":"low"}]},"then":"x"},
             {"when":["_"],"then":{"assume":"other"}}
         ]}),
         vec![
-            named("parameter", "proof", count),
             link("result-type", count),
             named("function", "positive", above),
             named("assumption", "low", low),
@@ -1362,20 +1427,17 @@ fn premises_consulted_by_a_false_guard_are_still_used() -> Result<()> {
     let witness = s.number(unit, 100)?;
     let policy = s.policy(None)?;
     let withheld = s.policy(Some(low))?;
-    let q = s.submission(
-        rule,
-        json!({"predicate":"bound","goal":1.5}),
-        "proof",
-        witness,
-        policy,
-    )?;
-    let wrong = s.submission(
-        rule,
-        json!({"predicate":"bound","goal":100}),
-        "proof",
-        witness,
-        policy,
-    )?;
+    let submit = |goal: Value| {
+        s.typed_query(
+            rule,
+            json!({"predicate":"bound","goal":goal}),
+            Some(count),
+            vec![named("input", "proof", witness)],
+            policy,
+        )
+    };
+    let q = submit(json!(1.5))?;
+    let wrong = submit(json!(100))?;
     let head = s.db.snapshot_id("guard", Default::default())?;
     let report = checked(&s.db, head, &q, Standing::Supported)?;
     let [naome_protocol::evaluation::ReceiptBranch::Calculation { calculation }] =
@@ -1402,25 +1464,18 @@ fn only_the_formal_fields_reach_the_proof_checker() -> Result<()> {
     let mut study = Study::new()?;
     let fields = study.define(json!({"type":"json"}), vec![])?;
     let proposition = study.datatype(json!({"true":[], "false":[]}))?;
-    let rule = study.define(
-        json!({"type":"evaluator","parameters":["claim","sample"],
+    let rule = study.program(
+        &[("claim", fields), ("sample", fields)],
+        json!({"type":"evaluator",
                "cases":[{"when":["x","x"],"then":["true"]}]}),
-        vec![
-            named("parameter", "claim", fields),
-            named("parameter", "sample", fields),
-            link("result-type", proposition),
-        ],
+        vec![link("result-type", proposition)],
     )?;
     let formal = json!({"predicate":"matches","target":["true"]});
     let source = study
         .db
         .blob(&serde_json::to_vec(&formal)?, study.access)?
         .id;
-    let sample = study.put(
-        Kind::Occurrence,
-        json!({"value":formal}),
-        vec![link("type", fields), link("source-input", source)],
-    )?;
+    let sample = study.typed_reading(fields, source, json!({"value":formal}))?;
     let policy = study.policy(None)?;
     let submit = |gloss, target| {
         let claim = study.put(
@@ -1465,16 +1520,17 @@ fn forwarded_calculations_bind_unused_imports_to_the_issuing_policy() -> Result<
         json!({"type":"assumption","value":["b"]}),
         vec![link("type", t)],
     )?;
-    let helper = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[{"when":[["a"]],"then":true}]}),
-        vec![named("parameter", "x", t)],
+    let helper = s.program(
+        &[("x", t)],
+        json!({"type":"evaluator","cases":[{"when":[["a"]],"then":true}]}),
+        vec![],
     )?;
-    let rule = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let rule = s.program(
+        &[("x", t)],
+        json!({"type":"evaluator","cases":[
             {"when":["x"],"then":{"call":"check","args":["x"]}}
         ]}),
         vec![
-            named("parameter", "x", t),
             named("function", "check", helper),
             named("assumption", "dormant", dormant),
         ],
@@ -1633,7 +1689,7 @@ fn assumptions_preserve_real_json_keys_instead_of_decoding_numeric_markers() -> 
             object.clone(),
             Standing::Supported,
         ),
-        (json_type, object.clone(), json!(42), Standing::Unresolved),
+        (json_type, object, json!(42), Standing::Unresolved),
     ] {
         study.definitions.truncate(schemas);
         let axiom = study.define(
@@ -1644,15 +1700,16 @@ fn assumptions_preserve_real_json_keys_instead_of_decoding_numeric_markers() -> 
             json!({"type":"evaluator","parameters":[],"cases":[{"when":[],"then":{"assume":"a"}}]}),
             vec![named("assumption", "a", axiom), link("result-type", schema)],
         )?;
-        let q = study.bound_query(
+        let q = study.typed_query(
             rule,
             json!({"predicate":"consequence","goal":goal}),
+            Some(schema),
             vec![],
             study.policy(None)?,
         )?;
         let head = study.db.snapshot_id("exact premises", Default::default())?;
         assert_eq!(
-            study.db.read_head(head, axiom, "read")?.fields["definition"]["value"],
+            study.db.read(head, axiom, "read")?.fields["definition"]["value"],
             input
         );
         checked(&study.db, head, &q, expected)?;
@@ -1665,9 +1722,10 @@ fn a_report_claim_comparison_charges_its_complete_left_term() -> Result<()> {
     use crate::support::fixture::{public_key, sign};
     let mut study = Study::new()?;
     let t = study.datatype(json!({"a":[],"b":[]}))?;
-    let rule = study.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[{"when":["x"],"then":true}]}),
-        vec![named("parameter", "x", t)],
+    let rule = study.program(
+        &[("x", t)],
+        json!({"type":"evaluator","cases":[{"when":["x"],"then":true}]}),
+        vec![],
     )?;
     let mut policy =
         naome_protocol::science::Permissions::default().document("reader", &study.definitions)?;
@@ -1684,15 +1742,11 @@ fn a_report_claim_comparison_charges_its_complete_left_term() -> Result<()> {
     sign(&study.db, observed, SCOPE, "outcome", 6)?;
     let cost = |fields| -> Result<_> {
         let claim = study.put(Kind::Claim, fields, vec![link("report-rule", rule)])?;
-        let argument = study.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", claim),
-                link("science-rule", rule),
-                link("outcome", observed),
-            ],
-        )?;
+        let argument = study.rule_argument(vec![
+            link("claim", claim),
+            link("science-rule", rule),
+            link("outcome", observed),
+        ])?;
         let head = study.db.snapshot_id("report", Default::default())?;
         let receipt = checked(
             &study.db,
@@ -1736,17 +1790,13 @@ fn a_closed_proof_can_start_at_an_admitted_premise_without_a_dummy_observation()
         vec![named("function","base",root),link("result-type",t)])?;
     let policy = study.policy(None)?;
     let c = |goal, policy| {
-        let claim = study.put(
-            Kind::Claim,
+        study.typed_query(
+            rule,
             json!({"predicate":"consequence","goal":[goal]}),
-            vec![link("science-rule", rule)],
-        )?;
-        let argument = study.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![link("claim", claim), link("science-rule", rule)],
-        )?;
-        assessment(claim, policy, &[argument])
+            Some(t),
+            vec![],
+            policy,
+        )
     };
     let correct = c("A", policy)?;
     let wrong = c("B", policy)?;

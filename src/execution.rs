@@ -1,14 +1,11 @@
 //! Check signed descriptions of procedures and observations, including after exchange.
 //! The signatures attest claims about a run. They cannot establish physical execution.
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, PublicKey, RESEARCH_POLICY},
+    profile::PublicKey,
     science::{self, Problem},
     store::{Archive, ReadBudget},
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize)]
 pub struct ReadbackAttestation {
@@ -37,24 +34,63 @@ impl ReadbackAttestation {
     }
 }
 
-#[derive(thiserror::Error, Debug, Serialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum Failure {
-    #[error("invalid execution report")]
-    InvalidExecutionProof,
-    #[error("unverified procedure")]
-    UnverifiedProcedure,
-    #[error("untrusted observation signer")]
-    UntrustedWorker,
-    #[error("reported costs outside the study design")]
-    ExecutionCostMismatch,
-    #[error("report refers to a different plan")]
-    ExecutionPlanMismatch,
+failures! {
+    #[derive(thiserror::Error, Debug, Serialize)]
+    #[serde(tag = "code", rename_all = "snake_case")]
+    pub enum Failure {
+        #[failure(CheckInput, "invalid execution report")]
+        InvalidExecutionProof,
+        #[failure(CheckPolicy, "unverified procedure")]
+        UnverifiedProcedure,
+        #[failure(CheckPolicy, "untrusted observation signer")]
+        UntrustedWorker,
+        #[failure(CheckInput, "reported costs outside the study design")]
+        ExecutionCostMismatch,
+        #[failure(CheckInput, "report refers to a different plan")]
+        ExecutionPlanMismatch,
+    }
 }
 use Failure::*;
 
-type Costs = BTreeMap<String, u64>;
-type Documents = BTreeMap<Id, Document>;
+pub(crate) type Costs = BTreeMap<String, u64>;
+
+/// Every reported cost must name the same unit as its ceiling. A failed
+/// charge invalidates the run, so no remaining allowance can be reused.
+pub(crate) fn charge(remaining: &mut Costs, spent: &Costs) -> Option<()> {
+    if !remaining.keys().eq(spent.keys()) {
+        return None;
+    }
+    for (left, cost) in remaining.values_mut().zip(spent.values()) {
+        *left = left.checked_sub(*cost)?;
+    }
+    Some(())
+}
+
+pub const OBSERVED: &str = "observed";
+pub const NOT_EXECUTED: &str = "not-executed";
+pub const INCOMPLETE: &[&str] = &["failed", "aborted", "interrupted", "partial"];
+
+impl Document {
+    /// Binding a procedure signature selects the protocol report independently
+    /// of the investigator's field names and the validity of the proof.
+    pub(crate) fn execution_report(&self) -> bool {
+        self.kind == Kind::Occurrence && self.has_role("procedure-signature")
+    }
+
+    pub(crate) fn execution_status(&self) -> Option<String> {
+        if self.execution_report()
+            || (self.kind == Kind::Occurrence
+                && self
+                    .inputs
+                    .iter()
+                    .any(|e| e.role == "decision" && e.qualifier == "execution"))
+        {
+            self.field("execution").ok()
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ExecutionEvidence {
@@ -67,6 +103,7 @@ pub struct ExecutionEvidence {
     pub worker: PublicKey,
     pub occurrence: Id,
     pub signature: Id,
+    /// Only [OBSERVED] supplies an output. [INCOMPLETE] attempts retain a trace.
     pub execution: String,
     pub time: u64,
     pub spent: Costs,
@@ -84,30 +121,18 @@ impl ExecutionEvidence {
 
 #[derive(Default)]
 pub(crate) struct ExecutionTrust {
-    plans: BTreeSet<Id>,
+    plans: IdSet,
     investigators: BTreeSet<PublicKey>,
     workers: BTreeSet<PublicKey>,
 }
 
 impl ExecutionTrust {
     pub fn read(policy: &Document) -> Result<Self> {
-        ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            Problem::Invalid
-        );
-        let mut trust = Self::default();
-        for edge in policy
-            .inputs
-            .iter()
-            .filter(|e| e.role == science::EXECUTION_ROLE)
-        {
-            ensure!(
-                edge.target.is_record()
-                    && edge.qualifier.is_empty()
-                    && trust.plans.insert(edge.target),
-                Problem::Invalid
-            );
-        }
+        ensure!(policy.is_research_policy(), Problem::Invalid);
+        let mut trust = Self {
+            plans: policy.admissions(science::EXECUTION_ROLE)?,
+            ..Self::default()
+        };
         if !trust.plans.is_empty() {
             let mut keys = policy.role_keys()?;
             trust.investigators = keys.remove("procedure").unwrap_or_default();
@@ -195,24 +220,21 @@ impl ExecutionTrust {
                     .chain(output)
                     .chain(trace)
                     .all(|id| !id.is_record())
-                && if output.is_some() {
-                    execution == "observed"
-                } else {
-                    trace.is_none() && execution == "not-executed"
+                && match execution.as_str() {
+                    OBSERVED => output.is_some(),
+                    NOT_EXECUTED => output.is_none() && trace.is_none(),
+                    status => INCOMPLETE.contains(&status) && trace.is_some() && output.is_none(),
                 },
             InvalidExecutionProof
         );
         let spent: Costs = report.field("spent")?;
-        let limits: Costs = procedure.field("limits")?;
+        let mut limits: Costs = procedure.field("limits")?;
         ensure!(
-            spent.keys().eq(limits.keys())
-                && spent.iter().all(|(unit, cost)| {
-                    !unit.trim().is_empty()
-                        && *cost <= limits[unit]
-                        && (output.is_some() || *cost == 0)
-                }),
+            spent.keys().all(|unit| !unit.trim().is_empty())
+                && (execution != NOT_EXECUTED || spent.values().all(|&cost| cost == 0)),
             ExecutionCostMismatch
         );
+        charge(&mut limits, &spent).context(ExecutionCostMismatch)?;
         Ok(ExecutionEvidence {
             plan,
             procedure_signature,
@@ -241,12 +263,11 @@ impl Archive {
         plan: Id,
         signature: Id,
     ) -> Result<ExecutionEvidence> {
-        self.with_read_view(|| {
-            let horizon = self.inventory_reader(head)?;
-            let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
+        self.with_inventory(head, |horizon| {
+            let mut bytes = ReadBudget::standard();
             let trust = ExecutionTrust::read(&horizon.read_bounded(policy, &mut bytes)?)?;
             let docs = science::load_inputs(
-                &horizon,
+                horizon,
                 &[signature],
                 crate::evaluation::MAX_EVALUATION_STEPS,
                 &mut bytes,

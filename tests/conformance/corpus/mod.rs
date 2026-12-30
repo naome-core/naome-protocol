@@ -149,7 +149,7 @@ pub fn generate(directory: &Path) -> Result<Value> {
             }
         }
     }
-    let impact = a.impact(&s2, n, 10000)?;
+    let impact = a.impact(&s2, n, 10000, None)?;
     for id in &i.receipts {
         ensure!(
             impact.by_kind.values().any(|ids| ids.contains(id)),
@@ -167,7 +167,13 @@ pub fn generate(directory: &Path) -> Result<Value> {
         Standing::Supported,
         &[([220, 290], "pass")],
     )?;
-    let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3))?;
+    let disclosure = b.project(
+        &s2,
+        new_receipts[0],
+        &fixture_key(3),
+        Id::blob(naome_protocol::profile::PUBLIC),
+        None,
+    )?;
     p.merge_head(&disclosure.archive, disclosure.head)?;
     let restricted = p.head(disclosure.head)?;
     let qs = disclosure.queries;
@@ -205,7 +211,7 @@ pub fn generate(directory: &Path) -> Result<Value> {
             &full0,
             native_queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
-            vec![original_branch.clone()],
+            vec![original_branch],
             vec![],
         ),
         (

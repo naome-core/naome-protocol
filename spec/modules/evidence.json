@@ -38,13 +38,6 @@
           ]
         }
       },
-      "argument_methods": [
-        "defined-rule",
-        "certified-hull",
-        "signed-tests",
-        "reviewed-warrant",
-        "delegated"
-      ],
       "assessment_limits": {
         "default_bytes": 67108864,
         "dependency_depth": 48,
@@ -59,7 +52,7 @@
   },
   "rules": {
     "attestation": {
-      "notice": "For a Notice with a target edge into the argument's dependency closure, require matching scope, a surviving \"notice\" attestation and a nonempty reason. Actions \"withdraw\", \"challenge\" and \"replace\" open the affected warrant. A withdrawal may specify mode and a closed interval of signed integer events. A known mismatch on either excludes it. For an Argument and its data-origin attestation, determine the common mode and common event independently across its observation inputs. Use the observation inputs required by the method, independent of the names chosen for its operands. For signed reports use the bound outcomes. Use the Projection for a certified hull. In delegation start with the Claim's coordinates. Retain each only if every argument in the signed assessment binds and confirms it. Follow nested delegations for the same Claim, once per receipt and argument. Missing or unbound evidence confirms no coordinates. A calibrated argument must already agree with the Claim. Without a binding keep the coordinates unknown. Use the same selection for assessment, impact, origin verification and review, checking each input separately for a controlled forecast release. A missing, out-of-context or conflicting coordinate remains unknown. For a reporting claim use the coordinates of the bound outcome for that outcome and its attestation. Follow the selected Argument's outcome edges or, for delegation, the signed Assessment's arguments for that same Claim. An argument elsewhere in the archive grants no such binding. If a cited source is also a reported outcome, check both uses, including active dependencies of the citation. A repeated dependency on the native receipt does not introduce another measurement. In assessment, impact and review check only targets reached by the selected uses. Any applicable target makes the notice applicable. Otherwise require exclusion on every matched target to exclude the notice. Unknown applicability leaves the warrant open. Another surviving admitted signature on the same original can sustain a warrant. Apply this test also to signatures on notices, following signed challenges to each witness separately at each measured use. A withdrawal against another event cannot neutralize this witness here. A definite surviving challenge blocks a signature. In the absence of one, an unresolved challenge leaves that signature open. Disregard a challenge with no surviving or unresolved admitted signer. A scoped withdrawal against a report or signature follows the measured use.",
+      "notice": "For a Notice with a target edge into the argument's dependency closure, require matching scope, a surviving \"notice\" attestation and a nonempty reason. Actions \"withdraw\", \"challenge\" and \"replace\" open the affected warrant. A withdrawal may specify mode and a closed interval of signed integer events. A known mismatch on either excludes it. A Claim or Occurrence declares measurement semantics by a single unqualified measurement-profile edge to generated.capabilities.profile. Ordinary field names alone never supply coordinates. On a declared measurement read mode as text and event as a signed 64-bit integer independently. Missing and ill-typed values do not exclude a restriction. The calibrated and certified methods explicitly select coordinates on the inputs they check. For an Argument and its data-origin attestation, determine the common mode and common event independently across its observation inputs. Use the observation inputs required by the method, independent of the names chosen for its operands. For signed reports use the bound outcomes. Use the Projection for a certified hull. In delegation start with the Claim's coordinates. Require its measurement-profile edge when any forwarded defined rule is uncalibrated. Retain each only if every argument in the signed assessment binds and confirms it. Follow nested delegations for the same Claim, once per receipt and argument. Missing or unbound evidence confirms no coordinates. A calibrated argument must already agree with the Claim. Without a binding keep the coordinates unknown. Use the same selection for assessment, impact, origin verification and review, checking each input separately for a controlled forecast release. A missing, out-of-context or conflicting coordinate remains unknown. For a reporting claim use the coordinates of the bound outcome for that outcome and its attestation. Follow the selected Argument's outcome edges or, for delegation, the signed Assessment's arguments for that same Claim. An argument elsewhere in the archive grants no such binding. If a cited source is also a reported outcome, check both uses, including active dependencies of the citation. A repeated dependency on the native receipt does not introduce another measurement. In assessment, impact and review check only targets reached by the selected uses. Any applicable target makes the notice applicable. Otherwise require exclusion on every matched target to exclude the notice. Unknown applicability leaves the warrant open. Another surviving admitted signature on the same original can sustain a warrant. Apply this test also to signatures on notices, following signed challenges to each witness separately at each measured use. A withdrawal against another event cannot neutralize this witness here. A definite surviving challenge blocks a signature. In the absence of one, an unresolved challenge leaves that signature open. Disregard a challenge with no surviving or unresolved admitted signer. A scoped withdrawal against a report or signature follows the measured use.",
       "signed_array": [
         "REP-attestation",
         "$target",
@@ -128,46 +121,22 @@
         "additionalProperties": false,
         "properties": {
           "byte_budget": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "depth_limit": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "step_budget": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "unavailable_input": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "unavailable_record": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "unresolved_notice": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [],
@@ -177,11 +146,7 @@
         "additionalProperties": false,
         "properties": {
           "arguments": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "budget": {
             "$ref": "#/$defs/usize",
@@ -206,18 +171,10 @@
             "$ref": "#/$defs/Id"
           },
           "previous_receipts": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "required_notices": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "target": {
             "$ref": "#/$defs/Id"
@@ -238,10 +195,7 @@
             "type": "string"
           },
           "inputs": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           },
           "status": {
             "$ref": "#/$defs/Status"
@@ -305,11 +259,7 @@
             "type": "boolean"
           },
           "unresolved_records": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -318,58 +268,36 @@
         ],
         "type": "object"
       },
+      "NullableStanding": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Standing"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "OpenTaskKey": {
         "additionalProperties": false,
         "properties": {
           "argument": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "authority": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "code": {
             "type": "string"
           },
           "condition": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "criterion": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "inputs": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -384,7 +312,7 @@
         "type": "array"
       },
       "RecordCursor": {
-        "pattern": "^1:1:[0-9a-f]{64}/1:0:[0-9a-f]{64}$",
+        "pattern": "^r[A-Za-z0-9_-]{88}$",
         "type": "string"
       },
       "SavedQuery": {
@@ -417,35 +345,19 @@
         "type": "object"
       },
       "Standing": {
-        "oneOf": [
-          {
-            "const": "supported"
-          },
-          {
-            "const": "refuted"
-          },
-          {
-            "const": "unresolved"
-          },
-          {
-            "const": "contested"
-          }
+        "enum": [
+          "supported",
+          "refuted",
+          "unresolved",
+          "contested"
         ]
       },
       "Status": {
-        "oneOf": [
-          {
-            "const": "pass"
-          },
-          {
-            "const": "fail"
-          },
-          {
-            "const": "unknown"
-          },
-          {
-            "const": "not_applicable"
-          }
+        "enum": [
+          "pass",
+          "fail",
+          "unknown",
+          "not_applicable"
         ]
       },
       "TaskEntry": {
@@ -487,19 +399,11 @@
         "type": "object"
       },
       "WarrantBasis": {
-        "oneOf": [
-          {
-            "const": "computed"
-          },
-          {
-            "const": "reviewed"
-          },
-          {
-            "const": "attested"
-          },
-          {
-            "const": "delegated"
-          }
+        "enum": [
+          "computed",
+          "reviewed",
+          "attested",
+          "delegated"
         ]
       },
       "WarrantReview": {
@@ -509,14 +413,7 @@
             "$ref": "#/$defs/Id"
           },
           "condition": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "criterion": {
             "type": "string"
@@ -534,10 +431,7 @@
             "$ref": "#/$defs/Id"
           },
           "sources": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           },
           "status": {
             "$ref": "#/$defs/Status"

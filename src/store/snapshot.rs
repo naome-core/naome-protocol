@@ -1,29 +1,29 @@
 //! Snapshot identity, local catalog storage, and scoped manifest reads.
 use super::{
-    AccessUse, Archive, ArchiveError, ArchiveLimits, ObjectAvailability, Page, RecordCursor,
-    UnscannedRecords,
+    AccessUse, Archive, ArchiveError, ArchiveLimits, Manifest, NotVisible, ObjectAvailability,
+    RecordCursor, UnscannedRecords,
+    custody::{BATCH_BYTES, Item, MEMBERS, tree::Tree},
+    inventory, scalar,
 };
-use crate::store::scalar;
+use crate::prelude::*;
 use crate::{
-    profile::{PROFILE, PROFILE_ID, PUBLIC},
-    wire::{Id, Record},
+    profile::{PROFILE_ID, PUBLIC_ID},
+    wire::Record,
 };
-use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
     rc::Rc,
 };
 
-use super::{
-    Manifest,
-    custody::{BATCH_BYTES, Item, MEMBERS, tree::Tree},
-    inventory,
-};
-use crate::profile::{Document, allows};
+// A withdrawal can require a new physical tree. A declared local successor
+// still supersedes its seal parent for navigation and continuation.
+pub(super) const LIVE_TIPS: &str = "
+    SELECT head, source FROM custody_tips t
+    WHERE (?1 IS NULL OR source=?1) AND NOT EXISTS (
+        SELECT 1 FROM archive_seal_parents p WHERE p.source=t.source AND p.parent=t.head
+    )";
 
 /// The manifest and its verified members are exposed together, read-only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -31,7 +31,7 @@ use crate::profile::{Document, allows};
 pub struct SnapshotView {
     pub(crate) manifest: Manifest,
     #[serde(skip)]
-    pub objects: BTreeSet<Id>,
+    pub objects: IdSet,
 }
 
 impl std::ops::Deref for SnapshotView {
@@ -45,8 +45,12 @@ impl std::ops::Deref for SnapshotView {
 pub struct Snapshot {
     #[serde(rename = "manifest")]
     view: SnapshotView,
+    // Snapshot owns an immutable manifest. A free-standing Manifest is mutable
+    // and must still derive its commitment from its current bytes on every call.
     #[serde(skip)]
-    pub(crate) inherited_access: Vec<Id>,
+    commitment: Id,
+    #[serde(skip)]
+    inherited_access: Vec<Id>,
 }
 impl std::ops::Deref for Snapshot {
     type Target = SnapshotView;
@@ -64,15 +68,12 @@ impl Manifest {
     }
     pub(super) fn load(self, db: &Connection) -> Result<Snapshot> {
         let mut objects = BTreeSet::new();
-        self.pages(
-            db,
-            |_, _| Ok(()),
-            |id| {
-                objects.insert(id);
-                Ok(())
-            },
-        )?;
+        self.members(db, |id| {
+            objects.insert(id);
+            Ok(())
+        })?;
         Ok(Snapshot {
+            commitment: self.id()?,
             view: SnapshotView {
                 manifest: self,
                 objects,
@@ -88,7 +89,7 @@ impl Snapshot {
         &self.manifest
     }
     pub fn id(&self) -> Result<Id> {
-        self.manifest.id()
+        Ok(self.commitment)
     }
 
     pub(crate) fn records(&self) -> impl Iterator<Item = Id> + '_ {
@@ -109,6 +110,25 @@ impl Snapshot {
     }
 }
 
+/// Select a paged head or use a verified snapshot with its enclosing access constraints.
+#[derive(Clone, Copy)]
+pub enum Inventory<'a> {
+    Head(Id),
+    Snapshot(&'a Snapshot),
+}
+
+impl From<Id> for Inventory<'_> {
+    fn from(head: Id) -> Self {
+        Self::Head(head)
+    }
+}
+
+impl<'a> From<&'a Snapshot> for Inventory<'a> {
+    fn from(view: &'a Snapshot) -> Self {
+        Self::Snapshot(view)
+    }
+}
+
 enum InventoryView<'a> {
     Materialized(&'a Snapshot),
     Paged(Manifest),
@@ -118,6 +138,7 @@ enum InventoryView<'a> {
 pub(crate) struct InventoryReader<'a> {
     pub(crate) archive: &'a Archive,
     view: InventoryView<'a>,
+    head: Id,
     pub(super) tree: RefCell<Tree<'a>>,
     // The pinned roots are immutable. Never cache a permission or a withdrawal decision.
     pub(super) proofs: RefCell<BTreeMap<Id, Option<super::custody::Head>>>,
@@ -129,6 +150,7 @@ pub struct InventoryBudgetExceeded;
 
 /// Logical byte allowance and the policies and profiles already charged in this view.
 /// Only the remaining byte count may cross a horizon boundary.
+#[derive(Default)]
 pub(crate) struct ReadBudget {
     remaining: Rc<Cell<usize>>,
     read_policies: BTreeMap<Id, bool>,
@@ -136,12 +158,14 @@ pub(crate) struct ReadBudget {
 }
 
 impl ReadBudget {
+    pub(crate) fn standard() -> Self {
+        Self::new(crate::evaluation::default_byte_limit())
+    }
+
     pub(crate) fn new(remaining: usize) -> Self {
-        Self {
-            remaining: Rc::new(Cell::new(remaining)),
-            read_policies: BTreeMap::new(),
-            profile_read: false,
-        }
+        let quota = Self::default();
+        quota.remaining.set(remaining);
+        quota
     }
 
     /// Independent verifications share the allowance, never cached authority.
@@ -157,7 +181,7 @@ impl ReadBudget {
         self.remaining.get()
     }
 
-    pub(crate) fn charge(&mut self, size: usize) -> Result<()> {
+    pub(crate) fn charge(&self, size: usize) -> Result<()> {
         self.remaining.set(
             self.remaining()
                 .checked_sub(size)
@@ -169,17 +193,26 @@ impl ReadBudget {
 
 impl<'a> InventoryReader<'a> {
     pub(crate) fn materialized(archive: &'a Archive, snapshot: &'a Snapshot) -> Self {
-        Self::new(archive, InventoryView::Materialized(snapshot))
+        Self::new(
+            archive,
+            snapshot.commitment,
+            InventoryView::Materialized(snapshot),
+        )
     }
 
-    pub(crate) fn paged(archive: &'a Archive, manifest: Manifest) -> Self {
-        Self::new(archive, InventoryView::Paged(manifest))
+    pub(super) fn paged(archive: &'a Archive, manifest: Manifest) -> Result<Self> {
+        Ok(Self::new(
+            archive,
+            manifest.id()?,
+            InventoryView::Paged(manifest),
+        ))
     }
 
-    fn new(archive: &'a Archive, view: InventoryView<'a>) -> Self {
+    fn new(archive: &'a Archive, head: Id, view: InventoryView<'a>) -> Self {
         Self {
             archive,
             view,
+            head,
             tree: RefCell::new(Tree::new(&archive.db)),
             proofs: RefCell::default(),
         }
@@ -192,8 +225,8 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn id(&self) -> Result<Id> {
-        self.manifest().id()
+    pub(crate) fn id(&self) -> Id {
+        self.head
     }
 
     pub(crate) fn member_count(&self) -> usize {
@@ -216,16 +249,8 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn evidence_walk(
-        &self,
-        roots: &[Id],
-        budget: usize,
-        value_only: impl FnMut(Id, &Record) -> bool,
-    ) -> super::DependencyWalk {
-        self.archive
-            .dependency_walk(roots, budget, super::EVIDENCE_DEPTH, value_only, |key| {
-                Ok(self.resolve(key)?.0)
-            })
+    pub(crate) fn evidence_walk(&self, roots: &[Id], budget: usize) -> super::Closure {
+        self.explain(roots, "read", budget, super::EVIDENCE_DEPTH)
     }
 
     pub(crate) fn source(&self) -> &str {
@@ -235,52 +260,75 @@ impl<'a> InventoryReader<'a> {
     pub(crate) fn contains(&self, id: Id) -> Result<bool> {
         match &self.view {
             InventoryView::Materialized(snapshot) => Ok(snapshot.objects.contains(&id)),
-            InventoryView::Paged(manifest) => Ok(self
+            InventoryView::Paged(manifest) => self
                 .tree
                 .borrow_mut()
-                .get(manifest.inventory, &id.to_string())?
-                == Some(id)),
+                .contains_member(manifest.inventory, id),
+        }
+    }
+
+    pub(super) fn enclosing_heads(&self) -> &[Id] {
+        match self.view {
+            InventoryView::Materialized(snapshot) => &snapshot.inherited_access,
+            InventoryView::Paged(_) => &[],
         }
     }
 
     /// Carry this enclosing view's read constraints into a separately committed inner cut.
-    pub(crate) fn inherit_access_into(&self, inner: &mut Snapshot) -> Result<()> {
-        if let InventoryView::Materialized(parent) = &self.view {
-            inner.inherited_access.clone_from(&parent.inherited_access);
+    fn nested(&self, mut inner: Snapshot) -> Snapshot {
+        inner.inherited_access = self.enclosing_heads().to_vec();
+        if !inner.inherited_access.contains(&self.head) {
+            inner.inherited_access.push(self.head);
         }
-        let scope = self.id()?;
-        if !inner.inherited_access.contains(&scope) {
-            inner.inherited_access.push(scope);
-        }
-        Ok(())
+        inner
     }
 
     pub(crate) fn linked_snapshot(&self, id: Id) -> Result<Snapshot> {
-        let mut snapshot = Manifest::decode(id, &self.resolve(id)?.0)?.load(&self.archive.db)?;
-        self.inherit_access_into(&mut snapshot)?;
-        Ok(snapshot)
+        let manifest = Manifest::decode(id, &self.resolve(id)?.0)?;
+        Ok(self.nested(manifest.load(&self.archive.db)?))
     }
 
     /// A study may refer to a separately admitted cutoff or to a manifest
-    /// inside this view. Neither route may expand this view's permissions.
-    pub(crate) fn study_cut(&self, id: Id) -> Result<Snapshot> {
-        match self.archive.head(id) {
-            Ok(mut snapshot) => {
-                self.inherit_access_into(&mut snapshot)?;
-                Ok(snapshot)
-            }
+    /// inside this view. Both routes require complete membership and inherit
+    /// the current permissions before returning the cutoff to any caller.
+    pub(crate) fn committed_cut(&self, id: Id) -> Result<Snapshot> {
+        let snapshot = match self.archive.head(id) {
+            Ok(snapshot) => self.nested(snapshot),
             Err(error) if error.downcast_ref() == Some(&ArchiveError::UnknownSnapshot) => {
-                self.linked_snapshot(id)
+                self.linked_snapshot(id)?
             }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(crate) fn receipt_horizon(&self, id: Id) -> Result<Snapshot> {
-        let snapshot = self.linked_snapshot(id)?;
+            Err(error) => return Err(error),
+        };
         ensure!(
             self.covers(&snapshot)?,
-            super::ArchiveError::ReceiptInventoryOutsideView
+            "study cutoff outside outcome history"
+        );
+        Ok(snapshot)
+    }
+
+    /// Resolve a linked receipt inventory using only evidence in the caller's view.
+    pub(crate) fn receipt_horizon(&self, id: Id) -> Result<Snapshot> {
+        self.covered_snapshot(self.linked_snapshot(id)?)
+    }
+
+    /// Reserve the whole linked inventory before traversing its pages.
+    pub(crate) fn bounded_horizon(
+        &self,
+        id: Id,
+        remaining: &mut usize,
+        bytes: &mut ReadBudget,
+    ) -> Result<Snapshot> {
+        let manifest = Manifest::decode(id, &self.resolve_bounded(id, bytes)?)?;
+        *remaining = remaining
+            .checked_sub(usize::try_from(manifest.count)?)
+            .context(crate::science::Problem::Budget)?;
+        self.covered_snapshot(self.nested(manifest.load(&self.archive.db)?))
+    }
+
+    fn covered_snapshot(&self, snapshot: Snapshot) -> Result<Snapshot> {
+        ensure!(
+            self.covers(&snapshot)?,
+            ArchiveError::ReceiptInventoryOutsideView
         );
         Ok(snapshot)
     }
@@ -313,24 +361,16 @@ impl<'a> InventoryReader<'a> {
             }
             return Ok(true);
         }
-        let mut wanted = required.objects.iter().copied();
-        let mut next = wanted.next();
+        let mut wanted = required.objects.iter().copied().peekable();
         manifest.scan_with(
             None,
             |id| self.tree.borrow_mut().read(id),
             |id| {
-                if let Some(target) = next {
-                    if id > target {
-                        return Ok(false);
-                    }
-                    if id == target {
-                        next = wanted.next();
-                    }
-                }
-                Ok(next.is_some())
+                wanted.next_if_eq(&id);
+                Ok(wanted.peek().is_some_and(|target| *target > id))
             },
         )?;
-        Ok(next.is_none())
+        Ok(wanted.peek().is_none())
     }
 
     pub(crate) fn resolve(&self, id: Id) -> Result<(Vec<u8>, Id)> {
@@ -338,123 +378,94 @@ impl<'a> InventoryReader<'a> {
     }
 
     /// Check the grant and stored length before fetching any bytes of an ordered chunk.
-    pub(crate) fn resolve_chunk(
-        &self,
-        id: Id,
-        remaining: u64,
-        usage: super::AccessUse<'_>,
-    ) -> Result<(Vec<u8>, Id)> {
-        use crate::payload::PayloadCheckOutcome::{
-            InputUnavailable, IntegrityMismatch, InvalidDescriptor,
-        };
-        ensure!(!id.is_record(), InvalidDescriptor);
-        self.archive.with_read_view(|| {
-            let access = self
-                .read_access(id, matches!(usage, super::AccessUse::Purpose("read")))
-                .context(InputUnavailable)?;
-            self.archive
-                .check_scoped_access(access, |policy| usage.permits(policy))
-                .context(InputUnavailable)?;
-            ensure!(
-                self.archive.size(id).context(InputUnavailable)? as u64 <= remaining,
-                IntegrityMismatch
-            );
-            self.archive
-                .raw_catalog_bytes(id)
-                .map_err(crate::payload::input_error)?
-                .context(InputUnavailable)
-        })
+    pub(crate) fn chunk_reader(&self, usage: AccessUse<'_>) -> impl Fn(Id, u64) -> Result<Vec<u8>> {
+        use crate::payload::PayloadCheckOutcome::{InputUnavailable, InvalidDescriptor};
+        move |id, remaining| {
+            ensure!(!id.is_record(), InvalidDescriptor);
+            self.archive.with_read_view(|| {
+                self.authorize(id, usage, None).context(InputUnavailable)?;
+                let bytes = ReadBudget::new(remaining.try_into().unwrap_or(usize::MAX));
+                self.read_payload(id, &bytes)
+                    .map_err(crate::payload::input_error)
+            })
+        }
     }
 
     pub(super) fn resolve_for(&self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
-        self.resolve_with(id, AccessUse::Purpose(purpose))
+        self.resolve_with(id, AccessUse::Purpose(purpose), None)
     }
 
-    pub(crate) fn resolve_with(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
-        ensure!(self.contains(id)?, "outside snapshot");
+    /// Check the exact usage and all enclosing scopes. Budgeted readers
+    /// authorize before loading; whole-inventory scans can use a single lookup.
+    pub(crate) fn resolve_with(
+        &self,
+        id: Id,
+        usage: AccessUse<'_>,
+        budget: Option<&mut ReadBudget>,
+    ) -> Result<(Vec<u8>, Id)> {
+        if let Some(bytes) = budget {
+            let access = self.authorize(id, usage, Some(bytes))?;
+            let payload = self.read_payload(id, bytes)?;
+            usage.check_derivative(id, &payload)?;
+            return Ok((payload, access));
+        }
+        ensure!(self.contains(id)?, NotVisible("outside snapshot"));
         self.resolve_visited(id, usage)
     }
 
-    /// The caller has just visited this member in a verified inventory walk.
-    pub(super) fn resolve_visited(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
-        let (bytes, access) = self.archive.raw_catalog_bytes(id)?.context("unavailable")?;
-        self.check_scope(id, access, matches!(usage, AccessUse::Purpose("read")))?;
-        self.archive
-            .check_scoped_access(access, |policy| usage.permits(policy))?;
-        usage.check_derivative(id, &bytes)?;
-        Ok((bytes, access))
+    fn resolve_visited(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
+        self.archive.scoped_member(id, usage, |access| {
+            self.check_scope(id, access, usage.accepts_point())
+        })
     }
 
     fn check_scope(&self, id: Id, access: Id, point_read: bool) -> Result<()> {
         for grant in super::grant_chain(access) {
             ensure!(
                 self.contains(grant)?,
-                super::NotVisible("missing access descriptor")
+                NotVisible("missing access descriptor")
             );
         }
-        let head = self.id()?;
-        self.require_scope(head, id, access, point_read, false)?;
-        if let InventoryView::Materialized(snapshot) = &self.view {
-            for &scope in &snapshot.inherited_access {
-                // A point grant at an enclosing horizon cannot authorize a different one.
-                self.require_scope(scope, id, access, false, true)?;
-            }
+        self.require_scope(self.head, id, access, point_read, false)?;
+        for &scope in self.enclosing_heads() {
+            // A point grant at an enclosing horizon cannot authorize a different one.
+            self.require_scope(scope, id, access, false, true)?;
         }
         Ok(())
     }
 
     pub(crate) fn read(&self, id: Id) -> Result<Document> {
-        self.read_for(id, "read")
-    }
-
-    pub(crate) fn read_with_binding(&self, id: Id) -> Result<(Document, Id)> {
-        let (bytes, access) = self.resolve(id)?;
-        let document = Archive::decode_document(&bytes, |key| Ok(self.resolve(key)?.0))?;
-        Ok((document, access))
-    }
-
-    pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
-        self.archive
-            .read_document_for(id, purpose, |key, usage| self.resolve_for(key, usage))
+        Archive::read_with(id, |key| Ok(self.resolve(key)?.0))
     }
 
     pub(crate) fn read_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Document> {
-        self.archive.read_with(id, |key| {
-            if key == *PROFILE_ID && budget.profile_read {
-                return Ok(PROFILE.to_vec());
-            }
-            let bytes = self.resolve_bounded(key, budget)?;
-            budget.profile_read |= key == *PROFILE_ID && bytes == PROFILE;
-            Ok(bytes)
-        })
+        let mut checked = budget.profile_read;
+        let result = Archive::read_checked(id, &mut checked, |key| {
+            self.resolve_with(key, AccessUse::Purpose("read"), Some(budget))
+        });
+        budget.profile_read = checked;
+        result.map(|(doc, _)| doc)
     }
 
     /// Check membership and permission, then charge before reading and verifying the bytes.
     pub(crate) fn resolve_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Vec<u8>> {
-        self.readable_bounded(id, budget)?;
-        budget.charge(self.archive.size(id)?)?;
         Ok(self
-            .archive
-            .raw_catalog_bytes(id)?
-            .context("unavailable")?
+            .resolve_with(id, AccessUse::Purpose("read"), Some(budget))?
             .0)
     }
 
-    pub(crate) fn readable_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<()> {
-        let access = self.read_access(id, true)?;
-        let permitted = if let Some(&permitted) = budget.read_policies.get(&access) {
-            permitted
-        } else {
-            budget.charge(self.archive.size(access)?)?;
-            let permitted = self
-                .archive
-                .check_scoped_access(access, |policy| allows(policy, "read"))
-                .is_ok();
-            budget.read_policies.insert(access, permitted);
-            permitted
-        };
-        ensure!(permitted, "use withheld");
-        Ok(())
+    /// The caller has just verified the grant in this read view.
+    pub(super) fn read_payload(&self, id: Id, budget: &ReadBudget) -> Result<Vec<u8>> {
+        Ok(self
+            .archive
+            .catalog_read(id, Some(budget))?
+            .context(NotVisible("unavailable"))?
+            .0)
+    }
+
+    /// Return the grant verified in this view so a proof can cite it without a second lookup.
+    pub(crate) fn readable_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Id> {
+        self.authorize(id, AccessUse::Purpose("read"), Some(budget))
     }
 
     pub(crate) fn explain(
@@ -464,41 +475,63 @@ impl<'a> InventoryReader<'a> {
         budget: usize,
         depth: usize,
     ) -> super::Closure {
-        self.archive
-            .dependency_walk(
-                roots,
-                budget,
-                depth,
-                |_, _| false,
-                |key| Ok(self.resolve_for(key, purpose)?.0),
-            )
-            .closure
+        self.archive.dependency_walk(roots, budget, depth, |key| {
+            Ok(self.resolve_for(key, purpose)?.0)
+        })
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
-        let access = self.read_access(id, true)?;
-        self.archive
-            .check_scoped_access(access, |policy| allows(policy, "read"))?;
+        self.authorize(id, AccessUse::Purpose("read"), None)
+    }
+
+    /// Only the read purpose can reuse a policy decision. Custom purposes
+    /// must pay for their own check and can never inherit a point grant.
+    pub(crate) fn authorize(
+        &self,
+        id: Id,
+        usage: AccessUse<'_>,
+        budget: Option<&mut ReadBudget>,
+    ) -> Result<Id> {
+        let access = self.read_access(id, usage.accepts_point())?;
+        let purpose = usage.purpose();
+        let check = |bytes| self.archive.check_scoped_access(access, purpose, bytes);
+        if purpose == "read"
+            && let Some(bytes) = budget
+        {
+            let quota = bytes.shared_allowance();
+            let allowed = check_once(bytes.read_policies.entry(access), || {
+                match check(Some(&quota)) {
+                    Ok(()) => Ok(true),
+                    Err(e) if usage.accepts_point() && e.is::<NotVisible>() => Ok(false),
+                    Err(e) => Err(e),
+                }
+            })?;
+            ensure!(*allowed, NotVisible("use withheld"));
+        } else {
+            check(budget.as_deref())?;
+        }
         Ok(access)
     }
 
+    /// Verify the member and its access descriptor together, including point
+    /// restrictions in this and every enclosing view, before checking the policy.
     pub(crate) fn read_access(&self, id: Id, point_read: bool) -> Result<Id> {
-        use super::NotVisible;
         ensure!(self.contains(id)?, NotVisible("outside snapshot"));
-        let access = scalar(
-            &self.archive.db,
-            "SELECT access FROM objects WHERE id=? AND data IS NOT NULL",
-            [id],
-        )
-        .optional()?
-        .context(NotVisible("unavailable"))?;
+        let access = self
+            .archive
+            .lookup(
+                "SELECT access FROM objects WHERE id=? AND data IS NOT NULL",
+                [id],
+            )?
+            .context(NotVisible("unavailable"))?;
         self.check_scope(id, access, point_read)?;
         Ok(access)
     }
 
     /// One ordered traversal for both snapshot representations. Keep the traversal
     /// tree separate because the visitor can resolve records in this same inventory.
-    fn visit_records(
+    /// A nonempty position must already be authorized at this horizon.
+    pub(super) fn visit_records(
         &self,
         after: Option<Id>,
         mut visit: impl FnMut(Id) -> Result<bool>,
@@ -533,7 +566,7 @@ impl<'a> InventoryReader<'a> {
         mut budget: usize,
         mut visit: impl FnMut(Id) -> Result<bool>,
     ) -> Result<Option<UnscannedRecords>> {
-        let head = self.id()?;
+        let head = self.head;
         let mut last = after
             .map(|cursor| cursor.resume(head, |id| self.contains(id)))
             .transpose()?;
@@ -553,59 +586,48 @@ impl<'a> InventoryReader<'a> {
         Ok(unscanned)
     }
 
-    pub(super) fn discover(
+    /// Visit each authenticated position once, including unreadable records.
+    /// The profile is a separate member and must prove its own access.
+    pub(crate) fn scan_documents(
         &self,
-        kind: Option<crate::profile::Kind>,
-        subject: Option<&str>,
-        scope: Option<&str>,
-        purpose: &str,
-        budget: usize,
         after: Option<RecordCursor>,
-    ) -> Result<Page> {
-        ensure!(budget > 0, "positive page budget required");
-        let mut page = Page {
-            head: self.id()?,
-            ids: Vec::new(),
-            after: None,
-            examined: 0,
-            excluded: 0,
-            ranking: "ascending content identifier",
-            source: self.source().to_owned(),
-        };
-        let unscanned = self.scan_records(after, budget, |id| {
-            page.examined += 1;
-            match self.read_discovered(id, purpose) {
-                Ok(d)
-                    if kind.is_none_or(|k| k == d.kind)
-                        && subject.is_none_or(|t| t == d.subject)
-                        && scope.is_none_or(|t| t == d.scope) =>
-                {
-                    page.ids.push(id)
+        budget: usize,
+        purpose: &str,
+        mut visit: impl FnMut(Id, Result<Document>) -> Result<()>,
+    ) -> Result<Option<UnscannedRecords>> {
+        let mut checked = false;
+        self.scan_records(after, budget, |id| {
+            let read = Archive::read_document_for(id, purpose, &mut checked, |key, usage| {
+                if key == id {
+                    self.resolve_visited(key, AccessUse::Purpose(usage))
+                } else {
+                    self.resolve_for(key, usage)
                 }
-                Err(_) => page.excluded += 1,
-                _ => {}
-            }
+            });
+            visit(id, read)?;
             Ok(true)
-        })?;
-        page.after = unscanned.and_then(|suffix| suffix.after);
-        Ok(page)
-    }
-
-    // The scan has already verified the record's membership, not the profile's.
-    fn read_discovered(&self, id: Id, purpose: &str) -> Result<Document> {
-        self.archive.read_document_for(id, purpose, |key, usage| {
-            if key == id {
-                self.resolve_visited(key, AccessUse::Purpose(usage))
-            } else {
-                self.resolve_for(key, usage)
-            }
         })
     }
 }
 
 impl Archive {
-    pub(crate) fn inventory_reader(&self, head: Id) -> Result<InventoryReader<'_>> {
-        Ok(InventoryReader::paged(self, self.active_manifest(head)?))
+    pub(crate) fn inventory<'a>(
+        &'a self,
+        pin: impl Into<Inventory<'a>>,
+    ) -> Result<InventoryReader<'a>> {
+        match pin.into() {
+            Inventory::Head(head) => InventoryReader::paged(self, self.active_manifest(head)?),
+            Inventory::Snapshot(snapshot) => Ok(InventoryReader::materialized(self, snapshot)),
+        }
+    }
+
+    /// Keep pin resolution, candidate selection and evidence reads in one transaction.
+    pub(crate) fn with_inventory<'a, T>(
+        &'a self,
+        pin: impl Into<Inventory<'a>>,
+        inspect: impl FnOnce(&InventoryReader<'a>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_read_view(|| inspect(&self.inventory(pin)?))
     }
 
     /// Store the manifest for later replay. A prior withdrawal returns
@@ -615,7 +637,7 @@ impl Archive {
     }
 
     fn deposit_manifest_blob(&self, manifest: &Manifest) -> Result<Id> {
-        let deposit = self.blob(&manifest.bytes()?, Id::blob(PUBLIC))?;
+        let deposit = self.blob(&manifest.bytes()?, *PUBLIC_ID)?;
         ensure!(
             deposit.availability == ObjectAvailability::Available,
             ArchiveError::SnapshotManifestWithdrawn
@@ -623,25 +645,23 @@ impl Archive {
         Ok(deposit.id)
     }
 
-    pub fn snapshot(&self, source: &str, parents: BTreeSet<Id>) -> Result<Snapshot> {
+    pub fn snapshot(&self, source: &str, parents: IdSet) -> Result<Snapshot> {
         self.head(self.snapshot_id(source, parents)?)
     }
 
     /// Seal all locally available members without materializing the inventory. A compatible
     /// full parent reuses its trees and reads only catalog rows deposited since that parent.
-    pub fn snapshot_id(&self, source: &str, parents: BTreeSet<Id>) -> Result<Id> {
+    pub fn snapshot_id(&self, source: &str, parents: IdSet) -> Result<Id> {
         inventory::validate_parents(&parents)?;
         self.with_writer(|| {
             let (water, withdrawal_serial) = self.archive_revision()?;
-            let encoded = serde_json::to_string(&parents)?;
-            let existing: Option<Id> = scalar(
-                &self.db,
+            let encoded: Vec<_> = parents.iter().flat_map(Id::packed).copied().collect();
+            if let Some(id) = self.lookup(
                 "SELECT id FROM archive_seals
-             WHERE source=? AND parents=? AND high_water=? AND withdrawal_serial=? ORDER BY rowid DESC LIMIT 1",
+                 WHERE source=? AND parents=? AND high_water=? AND withdrawal_serial=?
+                 ORDER BY rowid DESC LIMIT 1",
                 params![source, encoded, water, withdrawal_serial],
-            )
-            .optional()?;
-            if let Some(id) = existing {
+            )? {
                 return Ok(id);
             }
             let mut base = None;
@@ -676,6 +696,10 @@ impl Archive {
              ON CONFLICT(id) DO UPDATE SET high_water=excluded.high_water,withdrawal_serial=excluded.withdrawal_serial",
                 params![head, source, encoded, water, withdrawal_serial],
             )?;
+            for parent in &parents {
+                self.db.prepare_cached("INSERT OR IGNORE INTO archive_seal_parents VALUES(?,?)")?
+                    .execute(params![source, parent])?;
+            }
             Ok(head)
         })
     }
@@ -693,8 +717,7 @@ impl Archive {
         let mut tree = Tree::new(&self.db);
         let mut row = Some(first);
         while let Some(withdrawn) = row {
-            let id: String = withdrawn.get(0)?;
-            if tree.get(inventory, &id)?.is_some() {
+            if tree.contains_member(inventory, withdrawn.get(0)?)? {
                 return Ok(false);
             }
             row = rows.next()?;
@@ -708,31 +731,24 @@ impl Archive {
 
     /// Continue a full local tip, inferring the source when only one is eligible.
     pub fn continue_local_tip(&self, source: Option<&str>) -> Result<Id> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        // A withdrawal may rebuild the custody tree. Full seal parents still identify
-        // the tips it continued even when the physical ancestry had to be rebuilt.
-        let mut query = self.db.prepare(
-            "WITH live_tips AS (
-                 SELECT t.head,s.high_water,s.withdrawal_serial,t.source FROM custody_tips t
-                 LEFT JOIN archive_seals s ON s.id=t.head
-                 WHERE (?1 IS NULL OR t.source=?1) AND NOT EXISTS (
-                     SELECT 1 FROM archive_seal_parents p
-                     WHERE p.source=t.source AND p.parent=t.head
+        self.write_batch(|| self.continue_local_tip_in(source))
+    }
+
+    pub(crate) fn continue_local_tip_in(&self, source: Option<&str>) -> Result<Id> {
+        debug_assert!(!self.db.is_autocommit());
+        let mut query = self.db.prepare_cached(&format!(
+            "WITH tips AS (
+                    SELECT t.head, s.high_water, s.withdrawal_serial, t.source
+                    FROM ({LIVE_TIPS}) t LEFT JOIN archive_seals s ON s.id=t.head
                  )
-             )
-             SELECT head,high_water,withdrawal_serial,source FROM live_tips
-             WHERE ?1 IS NOT NULL OR source IN (
-                 SELECT source FROM live_tips WHERE high_water IS NOT NULL
-             )",
-        )?;
+                 SELECT * FROM tips WHERE ?1 IS NOT NULL OR source IN
+                    (SELECT source FROM tips WHERE high_water IS NOT NULL)"
+        ))?;
         let mut rows = query.query([source])?;
         let mut full = None;
         let mut competing_append = false;
         while let Some(row) = rows.next()? {
-            let id: Id = row.get::<_, Id>(0)?;
+            let id: Id = row.get(0)?;
             if let Some(water) = row.get::<_, Option<i64>>(1)? {
                 ensure!(full.is_none(), ArchiveError::AmbiguousTip);
                 full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
@@ -740,24 +756,21 @@ impl Archive {
                 let tip = self.custody_head(id)?;
                 // Selected cuts build a new tree. Explicit custody appends bootstrap a
                 // lineage or name their physical parent as their sole origin.
-                let append = tip.bootstrap
-                    || tip.parent.is_some_and(|parent| {
-                        tip.origins.len() == 1 && tip.origins.contains(&parent)
-                    });
-                competing_append |= append;
+                competing_append |= tip.bootstrap
+                    || tip
+                        .parent
+                        .is_some_and(|parent| tip.origins.iter().copied().eq([parent]));
             }
         }
         drop(rows);
         let (parent, water, withdrawal_serial, source) = full.ok_or(ArchiveError::NoFullTip)?;
         ensure!(!competing_append, ArchiveError::AmbiguousTip);
         self.active_manifest(parent)?;
-        let head = if (water, withdrawal_serial) == self.archive_revision()? {
-            parent
+        if (water, withdrawal_serial) == self.archive_revision()? {
+            Ok(parent)
         } else {
-            self.snapshot_id(&source, [parent].into())?
-        };
-        tx.commit()?;
-        Ok(head)
+            self.snapshot_id(&source, [parent].into())
+        }
     }
 
     pub(crate) fn archive_revision(&self) -> Result<(i64, i64)> {
@@ -778,24 +791,6 @@ impl Archive {
                 |row| row.try_into(),
             )
             .optional()?)
-    }
-
-    /// Prefer a full local seal. A new archive may only have a partial or imported cut.
-    pub(crate) fn question_head(&self, head: Option<Id>) -> Result<Id> {
-        if let Some(head) = head {
-            return Ok(head);
-        }
-        if let Some((head, ..)) = self.latest_full_seal()? {
-            return Ok(head);
-        }
-        scalar::<Option<Id>>(
-            &self.db,
-            "SELECT coalesce(
-                (SELECT id FROM heads WHERE local ORDER BY rowid DESC LIMIT 1),
-                (SELECT id FROM heads ORDER BY rowid LIMIT 1))",
-            [],
-        )?
-        .context("no archive snapshot")
     }
 
     /// Describe the current local work without sealing a new snapshot.
@@ -826,26 +821,23 @@ impl Archive {
         Ok(self.db.execute(
             "INSERT INTO heads VALUES(?,?,?)
              ON CONFLICT(id) DO UPDATE SET local=1 WHERE excluded.local AND NOT local",
-            params![m.id()?, m.bytes()?, !imported],
+            params![m.id()?, super::packing::json(m.bytes()?), !imported],
         )? != 0)
     }
 
-    pub(super) fn register_local(
-        &self,
-        m: &Manifest,
-        base: Option<Id>,
-        supplied: bool,
-    ) -> Result<()> {
-        if self.register_snapshot(m, false)? {
+    pub(super) fn register_local(&self, head: Id, base: Option<Id>, supplied: bool) -> Result<()> {
+        // Verify the stored commitment, including when a prior delivery already installed it.
+        let m = self.custody_head(head)?.manifest()?;
+        if self.register_snapshot(&m, false)? {
             // Only independent supply of this exact cut can close a previous
             // partial admission. Rebuilding an ancestor index grants no access.
             if supplied {
                 self.db
-                    .execute("DELETE FROM archive_omissions WHERE head=?", [m.id()?])?;
+                    .execute("DELETE FROM archive_omissions WHERE head=?", [head])?;
             }
             self.db.execute(
                 "INSERT INTO custody_tips VALUES(?,?)",
-                params![m.source, m.id()?],
+                params![m.source, head],
             )?;
             if let Some(parent) = base {
                 self.db.execute(
@@ -857,12 +849,7 @@ impl Archive {
         Ok(())
     }
 
-    pub fn seal_members(
-        &self,
-        source: &str,
-        parents: BTreeSet<Id>,
-        objects: BTreeSet<Id>,
-    ) -> Result<Snapshot> {
+    pub fn seal_members(&self, source: &str, parents: IdSet, objects: IdSet) -> Result<Snapshot> {
         self.with_writer(|| {
             let head = self.seal_ids(
                 source,
@@ -879,10 +866,10 @@ impl Archive {
     pub(super) fn seal_ids(
         &self,
         source: &str,
-        parents: &BTreeSet<Id>,
+        parents: &IdSet,
         base: Option<Id>,
         ids: impl Iterator<Item = Result<Id>>,
-        withheld: &BTreeSet<Id>,
+        withheld: &IdSet,
     ) -> Result<Id> {
         let mut cursor = base;
         let mut items = Vec::new();
@@ -896,38 +883,31 @@ impl Archive {
             } else if let Some((bytes, access)) = self.raw(id)? {
                 Item::new(id, access, Some(bytes))
             } else {
-                let access = scalar(&self.db, "SELECT access FROM objects WHERE id=?", [id])
-                    .optional()?
-                    .unwrap_or_else(|| Id::blob(PUBLIC));
+                let access = self.catalog_access(id)?.unwrap_or(*PUBLIC_ID);
                 Item::new(id, access, None)
             };
             supplied &= !item.member.absent;
             if !items.is_empty()
                 && (items.len() == MEMBERS || total + item.bytes.len() > BATCH_BYTES)
             {
-                cursor = Some(
-                    self.admit_batch(source, cursor, &items, parents, false, None)?
-                        .head,
-                );
+                let batch = self.admit_batch(source, cursor, &items, parents, false, None)?;
+                cursor = Some(batch.head);
                 items.clear();
                 total = 0;
             }
             total += item.bytes.len();
             items.push(item);
         }
-        let head = self
-            .admit_batch(source, cursor, &items, parents, false, None)?
-            .head;
-        let manifest = self.custody_head(head)?.manifest()?;
-        self.register_local(&manifest, base, supplied)?;
-        Ok(head)
+        let batch = self.admit_batch(source, cursor, &items, parents, false, None)?;
+        self.register_local(batch.head, base, supplied)?;
+        Ok(batch.head)
     }
     /// Seal the readable forward dependency closure of explicitly selected objects.
     pub fn selected_snapshot(
         &self,
         source: &str,
-        parents: BTreeSet<Id>,
-        roots: BTreeSet<Id>,
+        parents: IdSet,
+        roots: IdSet,
     ) -> Result<Snapshot> {
         self.selected_snapshot_with_limits(source, parents, roots, ArchiveLimits::default())
     }
@@ -936,24 +916,29 @@ impl Archive {
     pub fn selected_snapshot_with_limits(
         &self,
         source: &str,
-        parents: BTreeSet<Id>,
-        roots: BTreeSet<Id>,
+        parents: IdSet,
+        roots: IdSet,
+        limits: ArchiveLimits,
+    ) -> Result<Snapshot> {
+        self.write_batch(|| self.selected_snapshot_with_limits_in(source, parents, roots, limits))
+    }
+
+    pub(crate) fn selected_snapshot_with_limits_in(
+        &self,
+        source: &str,
+        parents: IdSet,
+        roots: IdSet,
         mut limits: ArchiveLimits,
     ) -> Result<Snapshot> {
+        debug_assert!(!self.db.is_autocommit());
         ensure!(!roots.is_empty(), super::ArchiveFailure::InvalidSelection);
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
         let mut pending: Vec<_> = roots.iter().copied().collect();
         let mut objects = roots;
         while let Some(id) = pending.pop() {
             limits.charge(self.size(id)?)?;
-            let (bytes, access) = self
-                .raw(id)?
-                .context("selected object or dependency is unavailable")?;
+            let (bytes, access) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
             limits.charge(self.size(access)?)?;
-            self.check_access(access, |policy| allows(policy, "read"))?;
+            self.check_access(access, "read")?;
             let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
             // Records carry their own grant. A blob's grant is custody metadata.
             let blob_grant = record.is_none().then_some(access);
@@ -967,9 +952,7 @@ impl Archive {
                 }
             }
         }
-        let snapshot = self.seal_members(source, parents, objects)?;
-        tx.commit()?;
-        Ok(snapshot)
+        self.seal_members(source, parents, objects)
     }
 
     /// Check a payload and its access descriptor through their authenticated inventory paths.
@@ -977,51 +960,32 @@ impl Archive {
         self.active_manifest(head)?.id()
     }
 
-    /// Resolve and decode both the record and its profile against the same inventory and custody cut.
-    pub fn read_head(&self, head: Id, id: Id, purpose: &str) -> Result<crate::profile::Document> {
-        self.with_read_view(|| {
-            self.read_document_for(id, purpose, |input, usage| {
-                self.point_member(head, input, usage)
-            })
-        })
-    }
-
-    pub fn resolve_head(&self, head: Id, id: Id, purpose: &str) -> Result<Vec<u8>> {
-        self.with_read_view(|| Ok(self.point_member(head, id, purpose)?.0))
-    }
     pub fn head(&self, id: Id) -> Result<Snapshot> {
         self.active_manifest(id)?.load(&self.db)
     }
 
-    pub(super) fn active_manifest(&self, id: Id) -> Result<Manifest> {
-        let b: Option<Vec<u8>> = scalar(
-            &self.db,
-            "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END FROM heads WHERE id=?1",
-            params![id, Manifest::MAX_BYTES as i64],
-        )
-        .optional()?;
-        if b.is_none()
-            && let Some(h) = self.custody_head_if_present(id)?
-        {
-            // Complete predecessor batches can be read after reconstruction.
-            // Direct replay still requires explicit admission of the receipt cut.
-            return h.manifest();
-        }
-        let b = b.context(ArchiveError::UnknownSnapshot)?;
-        Manifest::decode(id, &b)
+    /// Both ordinary and grouping headers must match their canonical commitment.
+    pub(super) fn stored_manifest(&self, id: Id, sql: &str) -> Result<Option<Manifest>> {
+        self.lookup::<Vec<u8>>(sql, params![id, Manifest::MAX_BYTES as i64])?
+            .map(|b| Manifest::decode(id, &super::packing::read_json(b, Manifest::MAX_BYTES)?))
+            .transpose()
     }
 
-    /// Resolve a linked receipt inventory using only evidence in the caller's view.
-    pub(crate) fn receipt_horizon(&self, view: &Snapshot, id: Id) -> Result<Snapshot> {
-        InventoryReader::materialized(self, view).receipt_horizon(id)
+    pub(super) fn active_manifest(&self, id: Id) -> Result<Manifest> {
+        if let Some(header) = self.stored_manifest(
+            id,
+            "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END FROM heads WHERE id=?1",
+        )? {
+            return Ok(header);
+        }
+        // Reconstructed predecessors support reads. Replay requires explicit admission.
+        self.custody_head_if_present(id)?
+            .context(ArchiveError::UnknownSnapshot)?
+            .manifest()
     }
 
     pub(super) fn registered_head(&self, id: Id) -> Result<bool> {
-        Ok(scalar(
-            &self.db,
-            "SELECT EXISTS(SELECT 1 FROM heads WHERE id=?)",
-            [id],
-        )?)
+        self.exists("SELECT 1 FROM heads WHERE id=?", [id])
     }
 
     pub(crate) fn local_receipt_horizon(&self, id: Id) -> Result<Snapshot> {
@@ -1029,7 +993,7 @@ impl Archive {
         // Direct replay uses only a horizon the archive already recognizes on its own.
         ensure!(
             self.registered_head(id)?,
-            super::ArchiveError::ReceiptHorizonNotAdmitted
+            ArchiveError::ReceiptHorizonNotAdmitted
         );
         Manifest::decode(id, &self.resolve_local(id)?)?.load(&self.db)
     }
@@ -1045,38 +1009,72 @@ mod tests {
         let path = dir.path().join("archive.nao");
         let writer = Archive::open(&path)?;
         writer.db.busy_timeout(std::time::Duration::ZERO)?;
-        let public = Id::blob(PUBLIC);
+        let public = Id::blob(crate::profile::PUBLIC);
         let a = writer.blob(b"first", public)?.id;
         let b = writer.blob(b"second", public)?.id;
         let cut = writer.snapshot("both", Default::default())?;
         let reader = Archive::open_for_read(&path)?;
         let roots = [a, a, b];
-        let walk = reader.dependency_walk(
-            &roots,
-            2,
-            0,
-            |_, _| false,
-            |id| {
-                let bytes = reader.resolve(&cut, id, "read")?;
-                if id == a {
-                    let error = writer.withdraw(b).unwrap_err();
-                    assert_eq!(
-                        error
-                            .downcast_ref::<rusqlite::Error>()
-                            .unwrap()
-                            .sqlite_error_code(),
-                        Some(rusqlite::ErrorCode::DatabaseBusy)
-                    );
-                }
-                Ok(bytes)
-            },
-        );
-        assert_eq!(walk.closure.visited, [a, b].into());
-        assert!(walk.closure.frontier.is_empty());
+        let walk = reader.dependency_walk(&roots, 2, 0, |id| {
+            let bytes = reader.resolve(&cut, id, "read")?;
+            if id == a {
+                let error = writer.withdraw(b).unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .unwrap()
+                        .sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+            }
+            Ok(bytes)
+        });
+        assert_eq!(walk.visited, [a, b].into());
+        assert!(walk.frontier.is_empty());
         writer.withdraw(b)?;
         let later = reader.explain(&cut, &roots, "read", 2, 0);
         assert_eq!(later.visited, [a].into());
         assert!(later.frontier.contains_key(&b));
+        Ok(())
+    }
+
+    #[test]
+    fn names_and_authorized_reads_share_one_view_and_expire_on_withdrawal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("evidence.nao");
+        let writer = Archive::open(&path)?;
+        writer.db.busy_timeout(std::time::Duration::ZERO)?;
+        let id = writer
+            .blob(b"original", Id::blob(crate::profile::PUBLIC))?
+            .id;
+        let head = writer.snapshot_id("sample", Default::default())?;
+        let reader = Archive::open_for_read(&path)?;
+        let scope = reader.references(Some(head), "read");
+        let name = format!("b:{}", &id.to_string()[4..16]);
+        reader.at_head(&"@sample".parse()?, |selected| {
+            assert_eq!(selected, head);
+            assert_eq!(scope.compact("member", &id)?, name);
+            // The second connection cannot invalidate the first connection's
+            // view between presenting a name, resolving it and reading the bytes.
+            let failed = writer.withdraw(id).unwrap_err();
+            assert_eq!(
+                failed
+                    .downcast_ref::<rusqlite::Error>()
+                    .unwrap()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            let actual = scope.resolve(&name.parse()?)?;
+            assert_eq!(reader.resolve(head, actual, "read")?, b"original");
+            Ok(())
+        })?;
+        writer.withdraw(id)?;
+        assert_eq!(
+            scope.resolve(&name.parse()?).unwrap_err().downcast_ref(),
+            Some(&ArchiveError::UnavailableInput)
+        );
+        assert_eq!(scope.compact("member", &id)?, serde_json::json!(id));
+        assert!(reader.resolve(head, id, "read").is_err());
         Ok(())
     }
 
@@ -1088,20 +1086,33 @@ mod tests {
         let peer = Archive::open_for_read(&path)?;
         let payload = vec![42; crate::store::custody::BLOCK + 1];
         let deposit = || -> Result<_> {
-            let id = archive.blob(&payload, Id::blob(PUBLIC))?.id;
+            let id = archive.blob(&payload, Id::blob(crate::profile::PUBLIC))?.id;
             let head = archive.snapshot_id("batch", BTreeSet::new())?;
-            assert_eq!(archive.resolve_head(head, id, "read")?, payload);
+            assert_eq!(archive.resolve(head, id, "read")?, payload);
             assert!(peer.head(head).is_err());
             Ok((head, id))
         };
         let batch = archive.db.unchecked_transaction()?;
         let (head, id) = deposit()?;
+        // A standalone operation may not join the batch, even when its input is available.
+        assert!(archive.withdraw(id).is_err());
+        assert!(
+            archive
+                .capture(
+                    &payload[..],
+                    "text/plain",
+                    32,
+                    Id::blob(crate::profile::PUBLIC)
+                )
+                .is_err()
+        );
+        assert_eq!(archive.resolve(head, id, "read")?, payload);
         batch.rollback()?;
         assert!(archive.raw(id)?.is_none() && archive.head(head).is_err());
         let retry = archive.db.unchecked_transaction()?;
         assert_eq!(deposit()?, (head, id));
         retry.commit()?;
-        assert_eq!(peer.resolve_head(head, id, "read")?, payload);
+        assert_eq!(peer.resolve(head, id, "read")?, payload);
         Ok(())
     }
 
@@ -1111,7 +1122,7 @@ mod tests {
         let mut manifest = archive.snapshot("valid", BTreeSet::new())?.view.manifest;
         manifest.source = "cached".into();
         manifest.parents = [Id::record(b"question")].into();
-        let id = manifest.id()?.to_string();
+        let id = manifest.id()?;
         archive.register_snapshot(&manifest, false)?;
         archive
             .db
@@ -1122,7 +1133,7 @@ mod tests {
              VALUES(?,'cached',?,?,?)",
             params![
                 id,
-                serde_json::to_string(&manifest.parents)?,
+                manifest.parents.first().unwrap().packed(),
                 water,
                 withdrawal_serial
             ],
@@ -1138,10 +1149,10 @@ mod tests {
     #[test]
     fn an_earlier_cut_inherits_withheld_evidence_from_the_review_view() -> Result<()> {
         let archive = Archive::memory()?;
-        let public = Id::blob(PUBLIC);
+        let public = Id::blob(crate::profile::PUBLIC);
         let sample = archive.blob(b"protected sample", public)?.id;
         let method = archive.blob(b"shared method", public)?.id;
-        let mut sealed = archive.snapshot("precommitment", Default::default())?;
+        let sealed = archive.snapshot("precommitment", Default::default())?;
         let pin = archive.with_writer(|| {
             archive.seal_ids(
                 "review",
@@ -1153,7 +1164,7 @@ mod tests {
         })?;
         let review = archive.head(pin)?;
         assert_eq!(review.objects, sealed.objects);
-        InventoryReader::materialized(&archive, &review).inherit_access_into(&mut sealed)?;
+        let sealed = InventoryReader::materialized(&archive, &review).nested(sealed);
         assert!(archive.resolve(&sealed, sample, "read").is_err());
         assert_eq!(archive.resolve(&sealed, method, "read")?, b"shared method");
         Ok(())

@@ -1,0 +1,4 @@
+kind: change
+body: The assessment error catalogue now includes the reasons a recipient cannot use a typed judgment as a standing or accept a forecast without a complete native computation.
+custom:
+  area: Assessment specification

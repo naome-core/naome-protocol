@@ -1,0 +1,5 @@
+kind: upgrade
+body: For a non-UTF-8 archive path, status now returns invalid_archive_path_encoding in place of command_failed. It still rejects the path before opening the file.
+custom:
+  area: Working archive status
+  action: Handle invalid_archive_path_encoding on stderr and select a UTF-8 path to the same archive.

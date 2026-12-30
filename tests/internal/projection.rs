@@ -38,6 +38,8 @@ fn publication_reports_contention_and_preserves_a_competing_file() -> Result<()>
         error_report(&failed)["code"],
         "projection_publication_pending"
     );
+    assert_eq!(error_report(&failed)["effect"], "mapping_committed");
+    assert_eq!(error_report(&failed)["next_action"], "retry_publication");
     assert_eq!(fs::read(&output)?, b"other");
     Ok(())
 }
@@ -54,7 +56,7 @@ fn interrupted_projection_resumes_with_the_same_mapping() -> Result<()> {
         let receipt = env::var("NAO_TEST_PROJECT_RECEIPT")?.parse()?;
         let output = root.join("projection.nao");
         let transaction = db.db.unchecked_transaction()?;
-        let mut disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, &key, access)?;
+        let mut disclosure = db.prepare_projection(&db.head(head)?, receipt, &key, access, None)?;
         let destination = Destination::lock(&output)?;
         destination.publish(&disclosure.archive.db.serialize(rusqlite::MAIN_DB)?, || {
             if env::var("NAO_TEST_PROJECT_BOUNDARY")? == "before" {
@@ -113,6 +115,7 @@ fn interrupted_projection_resumes_with_the_same_mapping() -> Result<()> {
                 &key,
                 &output,
                 access,
+                None,
             )
         };
         let mut finished = retry()?;

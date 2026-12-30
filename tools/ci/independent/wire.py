@@ -47,6 +47,45 @@ def address(item):
     return f"1:{kind}:" + digest.hex()
 
 
+def catalog(key):
+    _, kind, digest = ref(key)
+    return bytes([kind]) + digest
+
+
+def catalog_id(data):
+    require(type(data) is bytes and len(data) == 33, "catalog ID size")
+    return address([1, data[0], data[1:]])
+
+
+def expanded(data, maximum):
+    """Expand byte escapes before applying canonical decoding and identity checks."""
+    require(type(data) is bytes and len(data) <= maximum, "stored size")
+    result, offset = bytearray(), 0
+    while (mark := data.find(b"\xff", offset)) >= 0:
+        result.extend(data[offset:mark])
+        offset = mark + 1
+        if data[offset:offset+1] == b"\xff":
+            result.append(255)
+            offset += 1
+        else:
+            result.extend(catalog_id(data[offset:offset+33]).encode())
+            offset += 33
+        require(len(result) <= maximum, "expanded size")
+    result.extend(data[offset:])
+    require(len(result) <= maximum, "expanded size")
+    return bytes(result)
+
+
+def member_bytes(raw, unpacked, maximum):
+    require(type(raw) is bytes and len(raw) <= maximum, "stored member size")
+    if unpacked is None:
+        return raw
+    require(type(unpacked) is int and len(raw) < unpacked <= maximum, "unpacked member size")
+    result = expanded(raw, unpacked)
+    require(len(result) == unpacked, "wrong decoded size")
+    return result
+
+
 @dataclass(frozen=True)
 class Number:
     """An unquoted JSON number that must never pass through a float."""

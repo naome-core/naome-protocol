@@ -1,0 +1,5 @@
+kind: upgrade
+body: Search uses one predicate language for indexed hits and inventory pages. Inventory pages count failed reads separately and accept document filters including exact fields, ranges and Boolean combinations. Numeric equality and ranges share one index entry per value and still distinguish exact JSON tokens on equality. Search and index construction report archive_read_failed for damaged original bytes. Explain and impact share the same ordered record reads. Reconstructing an older index from a later snapshot cannot expose omitted links in question views or origin searches.
+custom:
+  area: Record navigation
+  action: Replace discover HEAD --budget N with search --head HEAD --inventory N. Pass a Filter file with --filter for inventory selection. Use a SearchQuery for links. In Rust use search_records with the purpose and filter, set SearchQuery.scan to bypass the index and pass a head ID or snapshot to argument_graph, impact and question. Supply the optional cursor or policy explicitly.

@@ -49,6 +49,142 @@ fn witnesses(db: &Archive, head: &Snapshot, receipt: &Receipt) -> Result<(Id, BT
 }
 
 #[test]
+fn selected_fields_disclose_only_the_signed_reading_at_its_original_horizon() -> Result<()> {
+    use crate::support::{
+        cli::{Cli, data, failure},
+        fixture,
+    };
+    use naome_protocol::projection::DisclosureSelection;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("source.nao");
+    let db = Archive::open(&path)?;
+    let edition = manuscript::seed(&db, Reviews::Both)?;
+    let (receipt, result) = db.assess_and_deposit(edition.original.id()?, &edition.query)?;
+    let (folio, _) = witnesses(&db, &edition.original, &result)?;
+    let (later, updated) = db.assess_and_deposit(edition.corrected.id()?, &edition.query)?;
+    assert_eq!(updated.result, Some(Standing::Supported));
+    let head = db.snapshot_id("both editions", [edition.corrected.id()?].into())?;
+    let request = json!({
+        "subject":"passage A", "scope":"public edition",
+        "fields":{
+            "predicate":{"source":"claim","path":["predicate"]},
+            "state":{"source":"receipt","path":["result"]},
+            "term":{"source":{"dependency":folio},"path":["margin"]},
+            "first":{"source":"receipt","path":["original_transcript","checks",0,"status"]}
+        }
+    });
+    let key = fixture::fixture_key(3);
+    std::fs::write(root.join("key"), key.to_bytes())?;
+    let cli = Cli(&path, root);
+    let out = root.join("excerpt.nao");
+    let publish = |query: &serde_json::Value| -> Result<_> {
+        cli.stdin(
+            &[
+                "project",
+                &head.to_string(),
+                &receipt.to_string(),
+                "key",
+                "excerpt.nao",
+                "--select",
+                "-",
+            ],
+            &serde_json::to_vec(query)?,
+        )
+    };
+    let before = std::fs::read(&path)?;
+    for (pointer, value) in [
+        ("/fields/term/source", json!({"dependency":later})),
+        ("/fields/term/path", json!(["absent"])),
+        (
+            "/fields/first/path",
+            json!(["original_transcript", "checks", "0", "status"]),
+        ),
+        ("/fields", json!({})),
+    ] {
+        let mut bad = request.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            failure(&publish(&bad)?)?["code"],
+            "invalid_disclosure_selection"
+        );
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&path)?, before);
+    }
+    let report = data(&publish(&request)?)?;
+    assert_eq!(report["queries"], json!([]));
+    let published = std::fs::read(&out)?;
+    assert_eq!(data(&publish(&request)?)?, report);
+    assert_eq!(std::fs::read(&out)?, published);
+    let id = |name: &str| serde_json::from_value::<Id>(report[name].clone());
+    let target = id("head")?;
+    let projection = id("projection")?;
+    let attestation = id("attestation")?;
+    let mapping = id("private_mapping")?;
+    let (peer, checked) = Archive::open_verified(&out, target, Default::default())?;
+    assert!(checked.complete);
+    let inventory = peer.head(target)?;
+    assert_eq!(
+        inventory
+            .objects
+            .iter()
+            .copied()
+            .filter(|id| id.is_record())
+            .collect::<BTreeSet<_>>(),
+        [projection, attestation].into()
+    );
+    let excerpt = peer.read(&inventory, projection, "read")?;
+    assert_eq!(excerpt.kind, Kind::Projection);
+    assert_eq!(
+        (&*excerpt.subject, &*excerpt.scope),
+        ("passage A", "public edition")
+    );
+    assert!(excerpt.inputs.is_empty());
+    assert_eq!(
+        serde_json::to_value(excerpt.fields)?,
+        json!({
+            "method":"selected-fields",
+            "values":{"term":"non ^","state":"contested","predicate":"belongs-to-main-text","first":result.checks[0].status}
+        })
+    );
+    let recipient = Cli(&out, root);
+    let verify = |role: &str, signer| {
+        recipient.invoke(&[
+            "verify",
+            &target.to_string(),
+            &attestation.to_string(),
+            &projection.to_string(),
+            role,
+            "public edition",
+            &fixture::public_key(signer),
+        ])
+    };
+    data(&verify("selected-fields", 3)?)?;
+    for (role, signer) in [("projection", 3), ("selected-fields", 4)] {
+        failure(&verify(role, signer)?)?;
+    }
+    let source = db.snapshot("custody", [head].into())?;
+    assert!(db.read(&source, mapping, "read").is_err());
+    let private = db.read(&source, mapping, "custody")?;
+    assert_eq!(private.fields["selection"], request);
+    assert_eq!(private.one("source")?, receipt);
+    assert_eq!(private.one("source-inventory")?, head);
+    assert_eq!(private.one("target-inventory")?, target);
+    assert_eq!(private.one("target")?, projection);
+    let select: DisclosureSelection = private.field("selection")?;
+    let reproduced = db.project(
+        &db.head(head)?,
+        receipt,
+        &key,
+        Id::blob(naome_protocol::profile::PUBLIC),
+        Some(&select),
+    )?;
+    assert_eq!(reproduced.head, target);
+    assert_eq!(reproduced.private_mapping, mapping);
+    Ok(())
+}
+
+#[test]
 fn competing_manuscript_readings_survive_correction_exchange_and_replay() -> Result<()> {
     let author = Archive::memory()?;
     let edition = manuscript::seed(&author, Reviews::Both)?;
@@ -215,11 +351,9 @@ fn the_erratum_alone_cannot_establish_the_positive_reading() -> Result<()> {
         let imported = reader.merge_head(&author, head.id()?)?;
         let receipt = reader.assess_and_deposit(imported, &edition.query)?.1;
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
-        let reviews = reader.discover(
+        let reviews = reader.search_records(
             head,
-            Some(Kind::Assessment),
-            None,
-            None,
+            &naome_protocol::store::search::Filter::Kind(Kind::Assessment),
             "read",
             head.objects.len(),
             None,

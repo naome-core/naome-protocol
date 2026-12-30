@@ -1,7 +1,7 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
 use super::key::{AdjudicatedCase, RequiredCheck, add_adjudicated_archive, task};
 use super::{public_key, put, query, sign};
-use crate::support::fixture::RESEARCH_POLICY;
+use crate::support::fixture::research_policy;
 use anyhow::Result;
 use naome_protocol::{
     conformance::{Cases, SuiteKey},
@@ -30,11 +30,9 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     )?;
     let rule = super::count(&db)?;
     let reviewer_key = public_key(10);
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         subject,
-        RESEARCH_POLICY,
         json!({
             "source_required_for":["household-majority"],"keys":{"survey-reviewer":[reviewer_key]}
         }),

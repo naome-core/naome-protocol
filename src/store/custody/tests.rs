@@ -1,19 +1,100 @@
 use super::*;
-use crate::profile::{Kind, Link};
+use crate::profile::{Kind, link};
+use crate::store::scalar;
 
 use serde_json::json;
 
 fn public() -> Id {
     Id::blob(PUBLIC)
 }
+
+#[test]
+fn ordered_tree_scans_match_a_sorted_map_across_page_boundaries() -> Result<()> {
+    let db = Archive::memory()?;
+    let mut tree = Tree::new(&db.db);
+    let ids = (0u32..2200)
+        .map(|i| Id::blob(&i.to_be_bytes()))
+        .collect::<BTreeSet<_>>();
+    let entries = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (format!("{}/{id}", i / 1100), *id))
+        .collect::<BTreeMap<_, _>>();
+    let root = tree.apply(None, entries.clone())?;
+    let rows: Vec<_> = entries.iter().collect();
+    for pos in [0, 1, 31, 32, 33, 1023, 1024, 1099, 1100, 1101, 2199] {
+        let (key, id) = rows[pos];
+        let prefix = &key[..2];
+        let hi = &rows[(pos + 43).min(rows.len() - 1)].0;
+        for limit in [0, 1, 32, 99, 2201] {
+            let range = entries
+                .iter()
+                .filter(|(k, _)| *k >= key && *k < *hi)
+                .map(|(_, v)| *v);
+            assert!(
+                tree.range(root, key, |k| k < hi.as_str(), limit)?
+                    .into_iter()
+                    .eq(range.take(limit))
+            );
+            for after in [None, Some(*id)] {
+                let expected = entries
+                    .iter()
+                    .filter(|(k, v)| k.starts_with(prefix) && Some(**v) > after)
+                    .map(|(_, v)| *v);
+                assert!(
+                    tree.prefix_after(root, prefix, after, limit)?
+                        .into_iter()
+                        .eq(expected.take(limit))
+                );
+            }
+        }
+    }
+    for probe in entries
+        .keys()
+        .step_by(13)
+        .flat_map(|key| [key.clone(), format!("{key}!")])
+        .chain(["", "!", "z"].map(str::to_owned))
+    {
+        let expected = entries
+            .range(..=probe.clone())
+            .next_back()
+            .map(|(k, v)| (k.clone(), *v));
+        assert_eq!(tree.last_at_or_before(root, &probe)?, expected);
+        assert_eq!(tree.get(root, &probe)?, entries.get(&probe).copied());
+    }
+    let empty = tree.apply(None, BTreeMap::new())?;
+    assert_eq!(tree.get(empty, "a")?, None);
+    assert!(tree.range(empty, "", |_| true, 1)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn tree_reads_reject_an_invalid_leaf_before_returning_its_first_match() -> Result<()> {
+    use tree::Page;
+    let db = Archive::memory()?;
+    let mut tree = Tree::new(&db.db);
+    let save = |page: Page| page.store(&db.db, |_, _| Ok(())).map(|triple| triple.0);
+    let id = public();
+    // The upper bound is inherited from the grandparent. A sibling after
+    // the requested interval is deliberately unavailable.
+    for keys in [vec!["a", "z"], vec!["a", "a"], vec!["b"], vec![]] {
+        let leaf = save(Page::Leaf(
+            keys.into_iter().map(|k| (k.into(), id)).collect(),
+        ))?;
+        let branch = save(Page::Branch(vec![("a".into(), leaf)]))?;
+        let root = save(Page::Branch(vec![("a".into(), branch), ("z".into(), id)]))?;
+        assert!(tree.range(root, "a", |k| k < "b", 1).is_err());
+        assert!(tree.get(root, "a").is_err());
+        assert!(tree.last_at_or_before(root, "a").is_err());
+        assert!(crate::store::point::path(root, "a", |p| tree.cached(p)).is_err());
+    }
+    Ok(())
+}
+
 fn specimen(n: u64, kind: Kind, input: Option<(Id, &str)>) -> Item {
     let links = input
         .into_iter()
-        .map(|(target, role)| Link {
-            target,
-            role: role.into(),
-            qualifier: String::new(),
-        })
+        .map(|(target, role)| link(role, target))
         .collect();
     let record = Document::new(
         kind,
@@ -36,17 +117,19 @@ fn specimen(n: u64, kind: Kind, input: Option<(Id, &str)>) -> Item {
         bytes,
     }
 }
-fn store() -> Result<Archive> {
-    let a = Archive::memory()?;
-    Ok(a)
+
+#[track_caller]
+fn assert_open(review: &Review, reason: ReviewOpenReason) {
+    assert_eq!(review.outcome, ReviewOutcome::Open { reason });
 }
+
 fn view(heads: &[Id]) -> Federation {
     Federation::new(heads.iter().copied().collect()).unwrap()
 }
 
 #[test]
 fn exact_coverage_corrections_and_historical_receipts() -> Result<()> {
-    let a = store()?;
+    let a = Archive::memory()?;
     let raw = Item::blob(b"raw".to_vec(), public());
     let source = raw.member.id;
     let reading = specimen(0, Kind::Occurrence, Some((source, "source-input")));
@@ -58,11 +141,9 @@ fn exact_coverage_corrections_and_historical_receipts() -> Result<()> {
     let base = a
         .custody_append("lab-A", None, &[reading, conclusion, control])?
         .head;
-    assert_eq!(
-        view(&[base]).review(&[(&a, base)], read, 100)?.outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::UnresolvedDependency
-        }
+    assert_open(
+        &view(&[base]).review(&[(&a, base)], read, 100)?,
+        ReviewOpenReason::UnresolvedDependency,
     );
     let closed = a.custody_append("lab-A", Some(base), &[raw])?.head;
     let deps = view(&[closed]).review(&[(&a, closed)], source, 100)?;
@@ -70,12 +151,7 @@ fn exact_coverage_corrections_and_historical_receipts() -> Result<()> {
     assert_eq!(deps.outcome, ReviewOutcome::Review);
     let review = |head, target, budget| view(&[head]).corrections(&[(&a, head)], target, budget);
     let missing = review(closed, Id::blob(b"outside"), 100)?;
-    assert_eq!(
-        missing.outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::TargetOutsideView
-        }
-    );
+    assert_open(&missing, ReviewOpenReason::TargetOutsideView);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&missing.receipt()?)?["reason"],
         "target_outside_view"
@@ -93,30 +169,22 @@ fn exact_coverage_corrections_and_historical_receipts() -> Result<()> {
         review(updated, unrelated, 100)?.outcome,
         ReviewOutcome::Outside
     );
-    assert_eq!(
-        review(updated, claim, 1)?.outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::BudgetExhausted
-        }
+    assert_open(
+        &review(updated, claim, 1)?,
+        ReviewOpenReason::BudgetExhausted,
     );
     assert_eq!(
         review(closed, claim, 100)?.receipt()?,
         a.custody_receipt(saved)?
     );
-    assert_eq!(
-        view(&[closed, updated])
-            .review(&[(&a, updated)], claim, 100)?
-            .outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::MissingPinnedSource
-        }
+    assert_open(
+        &view(&[closed, updated]).review(&[(&a, updated)], claim, 100)?,
+        ReviewOpenReason::MissingPinnedSource,
     );
     a.withdraw(source)?;
-    assert_eq!(
-        review(updated, claim, 100)?.outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::WithdrawnMember
-        }
+    assert_open(
+        &review(updated, claim, 100)?,
+        ReviewOpenReason::WithdrawnMember,
     );
     assert!(a.custody_resolve(closed, source, "read").is_err());
     assert_eq!(a.custody_receipt(saved)?, initial.receipt()?);
@@ -125,8 +193,8 @@ fn exact_coverage_corrections_and_historical_receipts() -> Result<()> {
 
 #[test]
 fn receiver_admits_verified_batches_preserves_forks_and_rechecks_grants() -> Result<()> {
-    let a = store()?;
-    let b = store()?;
+    let a = Archive::memory()?;
+    let b = Archive::memory()?;
     let lab = "origin";
     let seed = Item::blob(vec![0; BLOCK], public());
     let raw = seed.member.id;
@@ -165,7 +233,7 @@ fn receiver_admits_verified_batches_preserves_forks_and_rechecks_grants() -> Res
 
 #[test]
 fn raw_ranges_restrictions_and_failed_admissions() -> Result<()> {
-    let a = store()?;
+    let a = Archive::memory()?;
     let stream = Id::blob(b"scope");
     let mut blocks = Vec::new();
     for (block, data) in [vec![4; BLOCK], vec![9; 17]].into_iter().enumerate() {
@@ -199,29 +267,23 @@ fn raw_ranges_restrictions_and_failed_admissions() -> Result<()> {
     let hidden = Item::blob(br#"{"purposes":[],"version":1}"#.to_vec(), public());
     let denied = Item::blob(b"private".to_vec(), hidden.member.id);
     let restricted = a.custody_append("a", Some(head), &[hidden, denied])?.head;
-    assert!(!store()?.merge(&[(&a, restricted)], Default::default())?[0].complete);
-    assert_eq!(
-        view(&[restricted])
-            .review(&[(&a, restricted)], id, 50)?
-            .outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::IncompleteCoverage
-        }
+    assert!(!Archive::memory()?.merge(&[(&a, restricted)], Default::default())?[0].complete);
+    assert_open(
+        &view(&[restricted]).review(&[(&a, restricted)], id, 50)?,
+        ReviewOpenReason::IncompleteCoverage,
     );
     let root = a.custody_head(head)?.tree;
-    a.db.execute("DELETE FROM custody_pages WHERE id=?", [root.to_string()])?;
-    assert_eq!(
-        view(&[head]).review(&[(&a, head)], id, 50)?.outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::InventoryUnavailable
-        }
+    a.db.execute("DELETE FROM custody_pages WHERE id=?", [root])?;
+    assert_open(
+        &view(&[head]).review(&[(&a, head)], id, 50)?,
+        ReviewOpenReason::InventoryUnavailable,
     );
     Ok(())
 }
 
 #[test]
 fn submitted_byte_budget_is_identical_at_genesis_and_on_a_child() -> Result<()> {
-    let archive = store()?;
+    let archive = Archive::memory()?;
     let half = BATCH_BYTES / 2;
     let inputs = [
         Item::blob(vec![1; half], public()),
@@ -244,10 +306,13 @@ fn submitted_byte_budget_is_identical_at_genesis_and_on_a_child() -> Result<()> 
         Item::blob(vec![2; half + 1], public()),
     ];
     for parent in [None, Some(genesis)] {
-        assert!(
-            archive
-                .custody_append("batch limit", parent, &outside)
-                .is_err()
+        let error = archive
+            .custody_append("batch limit", parent, &outside)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&crate::store::ArchiveError::CustodyBatchByteLimit)
         );
     }
     Ok(())
@@ -366,10 +431,7 @@ fn qualification_sample() -> Result<()> {
                 Default::default(),
             )?;
             let b = Archive::open_for_read(&cut)?;
-            assert_eq!(
-                b.read_head(head, id, "read")?,
-                a.read_head(head, id, "read")?
-            );
+            assert_eq!(b.read(head, id, "read")?, a.read(head, id, "read")?);
             assert!(b.head(head).is_err());
             json!({"head":head,"member":id,"payload_bytes":a.size(id)?,
                 "archive_bytes":fs::metadata(&path)?.len(),"point_bytes":fs::metadata(&cut)?.len()})
@@ -410,8 +472,8 @@ fn qualification_sample() -> Result<()> {
 
 #[test]
 fn federation_charges_withdrawals_and_traversal_to_the_same_review() -> Result<()> {
-    let a = store()?;
-    let b = store()?;
+    let a = Archive::memory()?;
+    let b = Archive::memory()?;
     let target = Item::blob(b"retained observation".to_vec(), public());
     let id = target.member.id;
     let first = a.custody_append("first", None, &[target])?.head;
@@ -434,12 +496,7 @@ fn federation_charges_withdrawals_and_traversal_to_the_same_review() -> Result<(
                 federation.review(&stores, id, budget)
             }
         };
-        assert_eq!(
-            run(required - 1)?.outcome,
-            ReviewOutcome::Open {
-                reason: ReviewOpenReason::BudgetExhausted
-            }
-        );
+        assert_open(&run(required - 1)?, ReviewOpenReason::BudgetExhausted);
         assert_eq!(run(required)?.outcome, ReviewOutcome::Outside);
     }
     Ok(())
@@ -447,21 +504,17 @@ fn federation_charges_withdrawals_and_traversal_to_the_same_review() -> Result<(
 
 #[test]
 fn federation_closes_a_remote_premise_only_when_its_source_is_present() -> Result<()> {
-    let a = store()?;
-    let b = store()?;
+    let a = Archive::memory()?;
+    let b = Archive::memory()?;
     let raw = Item::blob(b"independent calibration".to_vec(), public());
     let target = raw.member.id;
     let claim = specimen(9, Kind::Claim, Some((target, "evidence")));
     let result = claim.member.id;
     let first = a.custody_append("measurements", None, &[raw])?.head;
     let second = b.custody_append("analyses", None, &[claim])?.head;
-    assert_eq!(
-        view(&[second])
-            .review(&[(&b, second)], result, 100)?
-            .outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::UnresolvedDependency
-        }
+    assert_open(
+        &view(&[second]).review(&[(&b, second)], result, 100)?,
+        ReviewOpenReason::UnresolvedDependency,
     );
     let selected = view(&[first, second]);
     let sources = [(&a, first), (&b, second)];
@@ -582,8 +635,8 @@ fn mixed_bursts(directory: &std::path::Path) -> Result<serde_json::Value> {
 
 #[test]
 fn a_pinned_but_incomplete_index_cannot_exclude_a_notice() -> Result<()> {
-    let a = store()?;
-    let b = store()?;
+    let a = Archive::memory()?;
+    let b = Archive::memory()?;
     let original = Item::blob(b"source version".to_vec(), public());
     let target = original.member.id;
     let base = a.custody_append("lab", None, &[original])?.head;
@@ -608,20 +661,16 @@ fn a_pinned_but_incomplete_index_cannot_exclude_a_notice() -> Result<()> {
     let unscoped = a
         .custody_append("lab", Some(base), &[specimen(8, Kind::Notice, None)])?
         .head;
-    assert_eq!(
-        view(&[unscoped])
-            .corrections(&[(&a, unscoped)], target, 100)?
-            .outcome,
-        ReviewOutcome::Open {
-            reason: ReviewOpenReason::IncompleteCoverage
-        }
+    assert_open(
+        &view(&[unscoped]).corrections(&[(&a, unscoped)], target, 100)?,
+        ReviewOpenReason::IncompleteCoverage,
     );
     Ok(())
 }
 
 #[test]
 fn repeated_page_identifiers_fit_once_and_still_commit_the_full_page() -> Result<()> {
-    let archive = store()?;
+    let archive = Archive::memory()?;
     let target = public();
     let entries: BTreeMap<_, _> = (0..32_u8)
         .map(|n| {
@@ -637,16 +686,17 @@ fn repeated_page_identifiers_fit_once_and_still_commit_the_full_page() -> Result
     assert_eq!(tree.io.backing_reads, 1);
     // One digest per distinct ID plus class, row and dictionary references.
     assert!(tree.io.backing_written_bytes <= 1 + 33 * 33 + 3 * 32);
-    let mut stored: Vec<u8> = archive.db.query_row(
-        "SELECT data FROM custody_pages WHERE id=?",
-        [root.to_string()],
-        |row| row.get(0),
-    )?;
+    let mut stored: Vec<u8> =
+        archive
+            .db
+            .query_row("SELECT data FROM custody_pages WHERE id=?", [root], |row| {
+                row.get(0)
+            })?;
     stored[4] ^= 1;
     for data in [&stored[..], &stored[..stored.len() - 1]] {
         archive.db.execute(
             "UPDATE custody_pages SET data=? WHERE id=?",
-            params![data, root.to_string()],
+            params![data, root],
         )?;
         assert!(tree.read(root).is_err());
     }
@@ -655,7 +705,7 @@ fn repeated_page_identifiers_fit_once_and_still_commit_the_full_page() -> Result
 
 #[test]
 fn independent_pages_preserve_roots_and_need_one_backing_read() -> Result<()> {
-    let a = store()?;
+    let a = Archive::memory()?;
     let mut tree = Tree::new(&a.db);
     let keys: Vec<_> = (0_u64..100)
         .map(|i| {
@@ -686,9 +736,9 @@ fn independent_pages_preserve_roots_and_need_one_backing_read() -> Result<()> {
 
 #[test]
 fn private_mapping_links_do_not_enter_published_proofs() -> Result<()> {
-    use crate::{profile::link, store::Selection};
+    use crate::store::Selection;
     let dir = tempfile::tempdir()?;
-    let origin = store()?;
+    let origin = Archive::memory()?;
     let private = origin
         .blob(br#"{"purposes":["custody"],"version":1}"#, public())?
         .id;
@@ -706,7 +756,7 @@ fn private_mapping_links_do_not_enter_published_proofs() -> Result<()> {
     )?;
     let head = origin.snapshot_id("working", Default::default())?;
     assert_eq!(
-        origin.read_head(head, mapping, "custody")?.one("source")?,
+        origin.read(head, mapping, "custody")?.one("source")?,
         internal
     );
     for (n, selection) in [

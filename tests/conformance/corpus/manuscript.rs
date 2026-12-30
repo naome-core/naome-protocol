@@ -1,7 +1,7 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
 use super::key::{AdjudicatedCase, ExpectedArgument, RequiredCheck, add_adjudicated_archive, task};
 use super::{public_key, put, query, sign, withdrawal_tasks};
-use crate::support::fixture::RESEARCH_POLICY;
+use crate::support::fixture::research_policy;
 use anyhow::Result;
 use naome_protocol::{
     conformance::{Cases, SuiteKey},
@@ -34,10 +34,7 @@ pub struct Editions {
 }
 
 fn citation(source: Id, locator: &str) -> Link {
-    Link {
-        qualifier: locator.into(),
-        ..link("source-input", source)
-    }
+    crate::support::named("source-input", locator, source)
 }
 
 struct Reading {
@@ -66,11 +63,9 @@ impl Reading {
 
     fn argument(&self, db: &Archive, claim: Id, profile: Id, mut sources: Vec<Link>) -> Result<Id> {
         sources.extend([link("claim", claim), link("warrant-profile", profile)]);
-        let review = put(
-            db,
+        let passage = crate::support::scoped(db, MANUSCRIPT, PASSAGE);
+        let review = passage(
             Kind::Assessment,
-            MANUSCRIPT,
-            PASSAGE,
             json!({
                 "criterion": "reading", "status": "pass", "reading": self.text,
                 "observation": self.observation, "reason": self.reason,
@@ -79,11 +74,8 @@ impl Reading {
             sources,
         )?;
         sign(db, review, PASSAGE, "editor", self.reviewer)?;
-        put(
-            db,
+        passage(
             Kind::Argument,
-            MANUSCRIPT,
-            PASSAGE,
             json!({"method": METHOD}),
             vec![
                 link("claim", claim),
@@ -96,22 +88,17 @@ impl Reading {
 
 fn independent_transcriptions(db: &Archive, policy: Id, first: Id, second: Id) -> Result<Query> {
     let rule = super::independence(db)?;
-    let claim = put(
-        db,
+    let passage = crate::support::scoped(db, MANUSCRIPT, PASSAGE);
+    let claim = passage(
         Kind::Claim,
-        MANUSCRIPT,
-        PASSAGE,
         json!({
             "predicate": "independent-witnesses",
             "statement": "The two transcriptions provide independent manuscript witnesses."
         }),
         vec![link("science-rule", rule)],
     )?;
-    let argument = put(
-        db,
+    let argument = passage(
         Kind::Argument,
-        MANUSCRIPT,
-        PASSAGE,
         json!({"method": "defined-rule"}),
         vec![
             link("science-rule", rule),
@@ -147,11 +134,9 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
     if reviews == Reviews::SecondTranscription {
         admitted.push(link("admit-definition", super::independence(db)?));
     }
-    let policy = put(
+    let policy = research_policy(
         db,
-        Kind::Policy,
         "Critical edition",
-        RESEARCH_POLICY,
         json!({
             "acquisition_basis": "admitted-custody", "source_required_for": [PREDICATE],
             "statement": "One admitted, unchallenged editorial argument suffices for its reading. Opposing admitted arguments leave the passage contested.",
@@ -159,42 +144,31 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
         }),
         admitted,
     )?;
-    let question = put(
-        db,
+    let passage = crate::support::scoped(db, MANUSCRIPT, PASSAGE);
+    let question = passage(
         Kind::Question,
-        MANUSCRIPT,
-        PASSAGE,
         json!({
             "title": "Does the marginal word non belong to the main text of this passage?"
         }),
         vec![],
     )?;
-    let claim = put(
-        db,
+    let claim = passage(
         Kind::Claim,
-        MANUSCRIPT,
-        PASSAGE,
         json!({
             "predicate": PREDICATE, "statement": "The main text reads iter non patet."
         }),
         vec![link("question", question)],
     )?;
-    let folio = put(
-        db,
+    let folio = passage(
         Kind::Occurrence,
-        MANUSCRIPT,
-        PASSAGE,
         json!({
             "line": "iter ^ patet", "margin": "non ^"
         }),
         vec![],
     )?;
     let transcribe = |text| {
-        put(
-            db,
+        passage(
             Kind::Derivation,
-            MANUSCRIPT,
-            PASSAGE,
             json!({"transcription": text}),
             vec![link("manuscript", folio)],
         )
@@ -222,11 +196,8 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
     arguments.push(objection.argument(db, claim, con, citations)?);
     let query = query(claim, policy, &arguments)?;
     let original = db.snapshot("Original edition", Default::default())?;
-    let erratum = put(
-        db,
+    let erratum = passage(
         Kind::Notice,
-        MANUSCRIPT,
-        PASSAGE,
         json!({
             "action": "withdraw",
             "reason": "The apparatus misplaced the later-hand note under fol. 12r, line 7. It belongs to fol. 13r, line 7."

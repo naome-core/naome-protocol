@@ -1,17 +1,11 @@
-use super::{Rejection, RejectionCode::*, ReviewStanding, ReviewView, Reviewer};
-use crate::evaluation::correction::{MeasurementUse, Notice};
-use crate::{
-    payload::PayloadCheckOutcome,
-    profile::{Document, Kind},
-    store::AccessUse,
-    wire::{Id, MAX_BYTES},
+use super::{
+    Cutoff, RebuiltReceipt, Rejection, RejectionCode::*, ReviewStanding, ReviewView, Reviewer,
 };
-use anyhow::{Context, Result, ensure};
+use crate::evaluation::usage::MeasurementUse;
+use crate::prelude::*;
+use crate::{payload::PayloadCheckOutcome, store::AccessUse, wire::MAX_BYTES};
 use sha2::{Digest, Sha256};
-use std::{
-    cell::OnceCell,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::cell::OnceCell;
 
 /// Index complete payloads by their advertised digest. A matching descriptor must still
 /// materialize successfully before it counts as a verified equivalent at the cutoff.
@@ -27,27 +21,25 @@ pub(super) struct CutoffPayloads {
 /// before withdrawal, so it prevents a negative result but never proves exposure.
 #[derive(Default)]
 struct JsonComparisons {
-    values: BTreeSet<Id>,
+    values: IdSet,
     incomplete: bool,
 }
 
 impl JsonComparisons {
     fn scan(keys: impl Iterator<Item = Result<Option<Id>>>) -> Self {
-        let mut index = Self::default();
-        for key in keys {
-            match key {
-                Ok(Some(id)) => {
-                    index.values.insert(id);
-                }
-                Ok(None) => {}
+        let mut incomplete = false;
+        let values = keys
+            .filter_map(|item| match item {
+                Ok(value) => value,
                 Err(error) => {
                     // A structurally invalid descriptor cannot represent a file.
-                    index.incomplete |= error.downcast_ref::<PayloadCheckOutcome>()
+                    incomplete |= error.downcast_ref::<PayloadCheckOutcome>()
                         != Some(&PayloadCheckOutcome::InvalidDescriptor);
+                    None
                 }
-            }
-        }
-        index
+            })
+            .collect();
+        Self { values, incomplete }
     }
 }
 
@@ -70,26 +62,17 @@ fn json_comparison_id(mut bytes: Vec<u8>) -> Option<Id> {
     Some(Id::blob(&bytes))
 }
 
-// A point disclosure can establish prior exposure. It cannot alone authorize
-// a review. Use the ordinary read here only to disqualify an earlier copy.
-impl ReviewView<'_> {
-    fn visible_at_cutoff(&self, id: Id) -> Result<Vec<u8>> {
-        Ok(self.reader.resolve(id)?.0)
-    }
-}
-
 fn outcome_exposed() -> Rejection {
-    OutcomeExposed.reason("outcome evidence visible at the feature cutoff")
+    OutcomeExposed.reason("outcome evidence visible at the committed cutoff")
 }
 
+// An ordinary read (including a point disclosure) can establish prior
+// exposure. It cannot confer the independent grant needed for ReviewRead.
 impl CutoffPayloads {
-    pub(super) fn load(before: &ReviewView<'_>) -> Self {
+    fn load(before: &ReviewView<'_>) -> Self {
         let mut index = Self::default();
         for id in before.snapshot.records() {
-            if let Ok(doc) = before
-                .reader
-                .archive
-                .read_with(id, |key| before.visible_at_cutoff(key))
+            if let Ok(doc) = before.reader.read(id)
                 && doc.is_chunk_descriptor()
                 && let Ok(digest) = doc.field::<String>("sha256")
             {
@@ -112,50 +95,20 @@ impl CutoffPayloads {
         };
         for &id in candidates {
             let verified = before.read(id).and_then(|doc| {
-                doc.materialize(u64::MAX, std::io::sink(), |id, n| before.chunk(id, n))
+                doc.materialize(
+                    u64::MAX,
+                    std::io::sink(),
+                    before.reader.chunk_reader(AccessUse::ReviewRead),
+                )
             });
             if verified.is_ok() {
-                anyhow::bail!(outcome_exposed());
+                bail!(outcome_exposed());
             }
         }
-        anyhow::bail!(
-            InputUnavailable.reason("equivalent outcome payload unavailable at the feature cutoff")
+        bail!(
+            InputUnavailable
+                .reason("equivalent outcome payload unavailable at the committed cutoff")
         )
-    }
-
-    /// Compact JSON already has its blob ID in the inventory. Only formatted
-    /// representations need an additional lookup key for this cutoff.
-    fn formatted_json_blobs(&self, before: &ReviewView<'_>) -> &JsonComparisons {
-        self.formatted_json_blobs.get_or_init(|| {
-            let blobs = before.snapshot.objects.iter().filter(|id| !id.is_record());
-            JsonComparisons::scan(blobs.map(|&id| {
-                let bytes = before.visible_at_cutoff(id)?;
-                if !bytes.iter().any(u8::is_ascii_whitespace) {
-                    return Ok(None);
-                }
-                Ok(json_comparison_id(bytes).filter(|key| *key != id))
-            }))
-        })
-    }
-
-    fn json_files(&self, before: &ReviewView<'_>) -> &JsonComparisons {
-        self.json_files.get_or_init(|| {
-            JsonComparisons::scan(self.json_descriptors.iter().map(|&id| {
-                let mut bytes = Vec::new();
-                let resolve = |key| before.visible_at_cutoff(key);
-                before.reader.archive.read_with(id, resolve)?.materialize(
-                    MAX_BYTES as u64,
-                    &mut bytes,
-                    |chunk, remaining| {
-                        before
-                            .reader
-                            .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
-                            .map(|p| p.0)
-                    },
-                )?;
-                Ok(json_comparison_id(bytes))
-            }))
-        })
     }
 
     fn check_json(&self, before: &ReviewView<'_>, bytes: Vec<u8>) -> Result<()> {
@@ -164,13 +117,33 @@ impl CutoffPayloads {
         };
         // A known match takes precedence over gaps elsewhere in the inventory.
         ensure!(!before.snapshot.objects.contains(&value), outcome_exposed());
-        let blobs = self.formatted_json_blobs(before);
+        let blobs = self.formatted_json_blobs.get_or_init(|| {
+            // Compact blobs are already indexed by their ordinary identities.
+            let blobs = before.snapshot.objects.iter().filter(|id| !id.is_record());
+            JsonComparisons::scan(blobs.map(|&id| {
+                let (bytes, _) = before.reader.resolve(id)?;
+                if !bytes.iter().any(u8::is_ascii_whitespace) {
+                    return Ok(None);
+                }
+                Ok(json_comparison_id(bytes).filter(|key| *key != id))
+            }))
+        });
         ensure!(!blobs.values.contains(&value), outcome_exposed());
-        let files = self.json_files(before);
+        let files = self.json_files.get_or_init(|| {
+            JsonComparisons::scan(self.json_descriptors.iter().map(|&id| {
+                let mut bytes = Vec::new();
+                before.reader.read(id)?.materialize(
+                    MAX_BYTES as u64,
+                    &mut bytes,
+                    before.reader.chunk_reader(AccessUse::Purpose("read")),
+                )?;
+                Ok(json_comparison_id(bytes))
+            }))
+        });
         ensure!(!files.values.contains(&value), outcome_exposed());
         ensure!(
             !blobs.incomplete && !files.incomplete,
-            InputUnavailable.reason("incomplete JSON comparison at the feature cutoff")
+            InputUnavailable.reason("incomplete JSON comparison at the committed cutoff")
         );
         Ok(())
     }
@@ -182,7 +155,7 @@ impl CutoffPayloads {
         descriptor: &Document,
     ) -> Result<()> {
         let length: u64 = descriptor.field("length")?;
-        let resolve = |chunk, remaining| historical.chunk(chunk, remaining);
+        let resolve = historical.reader.chunk_reader(AccessUse::ReviewRead);
         if length <= MAX_BYTES as u64 {
             // A payload that fits in a single archive object may also have been deposited raw.
             let mut bytes = Vec::new();
@@ -201,24 +174,78 @@ impl CutoffPayloads {
     }
 }
 
+/// A definition can be public before its observation. Match the precise
+/// metadata use on a replayed witness, never a set of exempt target IDs.
+fn shared_context(
+    cutoff: &Cutoff<'_>,
+    plan: &Document,
+    verified: &RebuiltReceipt,
+    inputs: &Documents,
+) -> Result<BTreeSet<(Id, &'static str, Id)>> {
+    use crate::{evaluation::Method, science::CHECKER_ROLE};
+    let mut metadata = BTreeSet::new();
+    let common = plan.role_bindings("shared-context");
+    let pins = &cutoff.pins;
+    if common.is_empty()
+        || !pins.contains_key(&("claim", ""))
+        || !pins.contains_key(&(CHECKER_ROLE, ""))
+    {
+        return Ok(metadata);
+    }
+    let mut bind = |id, role, target| {
+        if common.contains(&(target, role)) {
+            metadata.insert((id, role, target));
+        }
+    };
+    let replay = &verified.receipt;
+    for view in replay.arguments() {
+        let crate::evaluation::ArgumentView {
+            proof, branches, ..
+        } = view?;
+        let Some(arg) = inputs.get(&proof.argument) else {
+            continue;
+        };
+        if arg.argument_method() != Some(Method::Custom) {
+            continue;
+        }
+        let Some(calc) = branches.last().and_then(|b| b.calculation()) else {
+            continue;
+        };
+        for mut id in arg.roles("witness") {
+            if let Some(review) = inputs.get(&id).filter(|d| d.kind == Kind::Assessment) {
+                bind(id, "claim", verified.query.target);
+                bind(id, CHECKER_ROLE, arg.one(CHECKER_ROLE)?);
+                id = review.one("source-input")?;
+            }
+            if let Some(d) = inputs.get(&id).filter(|d| d.kind == Kind::Occurrence) {
+                for role in ["unit", "type"] {
+                    if let Some(target) = d.unqualified(role)?
+                        && calc.definitions.contains(&target)
+                        && !calc.unadmitted_imports.contains(&target)
+                    {
+                        bind(id, role, target);
+                    }
+                }
+            }
+        }
+    }
+    Ok(metadata)
+}
+
 pub(super) fn witnesses(
     review: &Reviewer<'_>,
     receipt: &Document,
-    arguments: &[Id],
-) -> Result<BTreeSet<Id>> {
-    let Reviewer {
-        before,
-        request,
-        trust,
-        historical,
-        cutoff_payloads,
-        ..
-    } = review;
-    let Some(plan) = request.forecast_plan else {
+    verified: &RebuiltReceipt,
+) -> Result<IdSet> {
+    let Some((cutoff, plan)) = review.release() else {
         return Ok(BTreeSet::new());
     };
-    let (_, historical, historical_inventory) =
-        historical.as_ref().context("missing receipt inventory")?;
+    let before = &cutoff.view;
+    let trust = &review.trust;
+    let (historical, historical_inventory) = review
+        .historical
+        .as_ref()
+        .context("missing receipt inventory")?;
     let historical = ReviewView::new(before.reader.archive, historical);
     let mut witnesses = BTreeSet::new();
 
@@ -226,108 +253,75 @@ pub(super) fn witnesses(
         .read(plan)
         .ok()
         .filter(|d| d.kind == Kind::Plan)
-        .context(
-            InputUnavailable.reason("registered forecast plan unavailable at feature cutoff"),
-        )?;
+        .context(InputUnavailable.reason("registered plan unavailable at cutoff"))?;
     // Only the precommitted plan can identify common inputs. An annotation
     // added to an outcome after the cutoff cannot exempt its payload.
-    let baselines = registered
-        .inputs
-        .iter()
-        .filter(|edge| edge.role == "baseline")
-        .map(|edge| (edge.target, edge.qualifier.as_str()))
-        .collect::<BTreeSet<_>>();
-    for &(id, _) in &baselines {
-        before.resolve(id).map_err(|e| InputUnavailable.reason(e))?;
-    }
+    let baselines = registered.role_bindings("baseline");
+    let inputs = &historical_inventory.documents;
+    let metadata = shared_context(cutoff, &registered, verified, inputs)?;
     let mut checked_outcomes = BTreeSet::new();
-    for &id in arguments {
+    for &id in verified.query.arguments.iter() {
         let argument = historical.read(id)?;
         let witness_id = argument.one("release")?;
         let witness = historical.read(witness_id)?;
-        let inputs = &historical_inventory.documents;
-        let lookup = |id| inputs.get(&id);
+        // An incomplete cache cannot prove concealment. Require every record
+        // reached by delegation or by selection of a method's observations.
+        let incomplete = std::cell::Cell::new(false);
+        let lookup = |id: Id| {
+            let item = inputs.get(&id);
+            if item.is_none() && id.is_record() {
+                incomplete.set(true);
+            }
+            item
+        };
         let mut outcomes = Vec::new();
         let mut measurements = Vec::new();
-        MeasurementUse::visit_arguments(&argument, lookup, |arg| {
-            // A delegated claim can omit coordinates, and an open warrant
-            // can leave declared outcomes unused. Neither conceals them.
-            let mut observed =
-                if arg.argument_method() == Some(crate::evaluation::Method::Delegated) {
-                    vec![]
-                } else if arg.calibrated()
-                    && let Some(roles) = arg
-                        .one(crate::science::RULE_ROLE)
-                        .ok()
-                        .and_then(lookup)
-                        .and_then(Document::observation_roles)
-                {
-                    let mut readings = roles.inputs(arg);
-                    for id in roles.auxiliary(arg) {
-                        // A signal without measurement coordinates still has
-                        // to be concealed. It adds no event to the release.
-                        if lookup(id).is_some_and(|doc| {
-                            !doc.fields.contains_key("mode") && !doc.fields.contains_key("event")
-                        }) {
-                            outcomes.push(id);
-                        } else {
-                            readings.push((id, Kind::Occurrence));
-                        }
-                    }
-                    readings
-                } else {
-                    MeasurementUse::coordinate_inputs(arg, lookup)
-                };
-            observed.extend(arg.outcome_inputs().map(|id| (id, Kind::Occurrence)));
-            observed.sort_unstable_by_key(|&(id, _)| id);
-            observed.dedup();
-            outcomes.extend(
-                observed
-                    .iter()
-                    .filter_map(|&(id, kind)| (kind == Kind::Occurrence).then_some(id)),
-            );
-            measurements.extend(MeasurementUse::measurements(arg, observed, lookup));
-        });
+        for arg in MeasurementUse::arguments(&argument, lookup) {
+            let arg = arg.context(InputUnavailable.reason("incomplete delegated evidence"))?;
+            measurements.extend(MeasurementUse::release_inputs(
+                arg,
+                lookup,
+                &trust.policy,
+                &cutoff.terms.concealed_roles,
+                &mut outcomes,
+            ));
+        }
+        ensure!(
+            !incomplete.get(),
+            InputUnavailable.reason("incomplete release evidence at the receipt horizon")
+        );
         if measurements.is_empty() {
             measurements.push(MeasurementUse::default());
         }
         ensure!(
-            witness.kind == Kind::Occurrence
-                && measurements
-                    .iter()
-                    .all(|m| m.matches_declared_coordinates(&witness))
-                && witness.subject == receipt.subject
-                && witness.scope == receipt.scope
+            measurements
+                .iter()
+                .all(|m| m.matches_declared_coordinates(&witness))
+                && witness.same_context(receipt)
                 && argument.roles("plan").all(|declared| declared == plan)
-                && witness.one("plan")? == plan
-                && witness.one("feature-cutoff")? == request.feature_cutoff
-                && witness.field::<bool>("concealed")?
-                && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?,
+                && witness.one("feature-cutoff")? == cutoff.terms.cutoff
+                && witness.released(plan)?,
             ReleaseUnverified.reason("missing controlled pre-outcome cutoff")
         );
         let mut blocked = false;
         let signature = trust
-            .signatures(&trust.inventory, witness_id, &witness.scope, "release")
+            .signatures(witness_id, &witness.scope, "release")
             .filter(|id| historical.resolve(*id).is_ok())
             .find(|&signature| {
                 let inactive = |inventory: &crate::evaluation::ReadInventory| {
                     inventory
                         .matching_notices(&[witness_id, signature])
-                        .any(|(id, _)| {
-                            let notice = Notice(&inventory.documents[&id]);
-                            measurements.iter().any(|&m| {
-                                notice.blocks_use(&witness.scope, m)
-                                    && !matches!(
-                                        inventory.notice_signature(id, trust.keys.get("notice"), m),
-                                        Ok(None)
-                                    )
-                            })
+                        .any(|(id, _, _)| {
+                            measurements
+                                .iter()
+                                .any(|&m| trust.blocks(inventory, id, Some(&witness.scope), m))
                         })
                 };
                 if inactive(historical_inventory) {
                     return false;
                 }
-                if request.standing == ReviewStanding::Current && inactive(&trust.inventory) {
+                if review.request.standing == ReviewStanding::Current && inactive(&trust.inventory)
+                {
                     blocked = true;
                     return false;
                 }
@@ -346,6 +340,7 @@ pub(super) fn witnesses(
             !outcomes.is_empty(),
             "argument has no declared outcome evidence"
         );
+        let cutoff_payloads = cutoff.payloads.get_or_init(|| CutoffPayloads::load(before));
         while let Some(outcome) = outcomes.pop() {
             if !checked_outcomes.insert(outcome) {
                 continue;
@@ -364,11 +359,16 @@ pub(super) fn witnesses(
                 if evidence.is_chunk_descriptor() {
                     cutoff_payloads.check_descriptor(before, &historical, &evidence)?;
                 } else {
+                    let measured = evidence.measures();
                     outcomes.extend(evidence.inputs.iter().filter_map(|edge| {
                         // Exempt only this registered use, never all paths to its ID.
-                        let common = edge.role == "baseline"
+                        let baseline = edge.role == "baseline"
                             && baselines.contains(&(edge.target, edge.qualifier.as_str()));
-                        (!common).then_some(edge.target)
+                        let profile = measured && edge.role == crate::profile::MEASUREMENT_PROFILE;
+                        let role = edge.role.as_str();
+                        let registered = edge.qualifier.is_empty()
+                            && metadata.contains(&(outcome, role, edge.target));
+                        (!baseline && !profile && !registered).then_some(edge.target)
                     }));
                 }
             } else {

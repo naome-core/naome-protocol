@@ -732,40 +732,36 @@ class Calculation:
     def shared(self, step, roots):
         check(len(roots) >= 2)
         role, owner = step["parent"], {key: key for key in roots}
-        shared, direct = None, set()
+        shared, direct, complete = None, set(), True
         for root in roots:
             self.charge()
             doc = self.h.docs[root]
             check(doc["kind"] == "derivation" and doc["subject"] == self.ev.claim["subject"]
                   and doc["scope"] == self.ev.claim["scope"])
             self.sources.add((self.ev.current, root))
-            child = root
-            while True:
-                parents = set(targets(self.h.docs[child], role))
-                if not parents:
+            pending = [root]
+            for child in pending:
+                parents = dict.fromkeys(targets(self.h.docs[child], role))
+                if not parents and child == root:
+                    self.ev.unknown(role, "missing parent", [child])
+                    complete = False
+                for parent in parents:
+                    self.charge()
+                    self.sources.add((child, parent))
+                    doc = self.h.docs.get(parent)
+                    if not doc or doc["kind"] not in ("derivation", "occurrence"):
+                        self.ev.unknown(role, "invalid parent", [child, parent])
+                        complete = False
+                        continue
                     if child == root:
-                        self.ev.unknown(role, "missing parent", [child])
-                    break
-                if len(parents) > 1:
-                    self.ev.unknown(role, "ambiguous parent", [child])
-                    break
-                parent = parents.pop()
-                self.charge()
-                self.sources.add((child, parent))
-                doc = self.h.docs.get(parent)
-                if not doc or doc["kind"] not in ("derivation", "occurrence"):
-                    self.ev.unknown(role, "invalid parent", [child, parent])
-                    break
-                if child == root:
-                    direct.add(parent)
-                if parent in owner:
-                    if owner[parent] != root and shared is None:
+                        direct.add(parent)
+                    if parent not in owner:
+                        owner[parent] = root
+                        pending.append(parent)
+                    elif owner[parent] != root and shared is None:
                         shared = parent
-                    break
-                owner[parent] = root
-                child = parent
         self.ev.receipt["branches"].append(dict(records=len(roots), parents=len(direct), shared=shared))
-        return shared is not None
+        return True if shared is not None else False if complete else None
 
     def compare(self, operation, low, high, closed=True):
         kind, field = next(iter(operation.items()))
@@ -964,6 +960,9 @@ class Calculation:
         if not body["parameters"] and ("result-type", "") not in bound:
             check(body.get("predicate") == self.ev.predicate)
         names = body.get("recorded", [])
+        signals = body.get("unmeasured", [])
+        check(not signals or body.get("predicate") and len(signals) == len(set(signals)) <= self.limits["arity"],
+              "invalid_science_definition", rule)
         check(not names or body.get("predicate") and len(names) == len(set(names)) <= self.limits["arity"],
               "invalid_science_definition", rule)
         if body.get("predicate"):
@@ -988,6 +987,8 @@ class Calculation:
                 elif test == "registration":
                     linked.update(["plan", "release"])
             check(set(names) <= reads - linked, "invalid_science_definition", rule)
+            auxiliary = (reads | occurrences) - ranges - {"reading", "outcome", "outcome-input", "plan", "release"}
+            check(set(signals) <= auxiliary, "invalid_science_definition", rule)
             for role in names:
                 def edges(doc):
                     return {(e["target"], e["qualifier"]) for e in doc["inputs"] if e["role"] == role}
@@ -1006,6 +1007,8 @@ class Calculation:
                 roles = ranges if calibration else ranges | occurrences | reads
                 uses = [self.h.docs.get(key, {}) for role in roles for key in targets(argument, role)]
                 inputs = [doc["fields"] if doc.get("kind") == "occurrence"
+                          and (calibration or [e for e in doc["inputs"] if e["role"] == "measurement-profile"]
+                               == [self.cfg["measurement_profile"]])
                           and all(doc[key] == argument[key] for key in ("subject", "scope")) else {}
                           for doc in uses]
                 for field in ("mode", "event"):
@@ -1017,9 +1020,9 @@ class Calculation:
             types = [e for e in self.ev.claim["inputs"] if e["role"] == "goal-type"]
             check(len(types) <= 1)
             fields = self.ev.claim["fields"]
-            if types or "goal" in fields or self.ev.predicate == "derivable":
+            if types or self.ev.predicate == "derivable":
                 goal_key = (types[0]["qualifier"] if types else "") or "goal"
-                check(goal_key in fields and (goal_key == "goal" or "goal" not in fields))
+                check(goal_key in fields)
                 check(goal_key not in ("statement", "title", "proposition", "predicate", "score_only"))
                 check(types or targets(self.ev.claim, "science-rule"))
                 self.charge(len(fields) - 2)

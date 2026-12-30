@@ -162,6 +162,14 @@ pub(crate) fn value<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Err
     input.deserialize_any(JsonValue(false))
 }
 
+/// Decode one complete JSON value, including exact numbers and literal field names.
+pub(crate) fn from_slice(data: &[u8]) -> serde_json::Result<Value> {
+    let mut reader = serde_json::Deserializer::from_slice(data);
+    let parsed = value(&mut reader)?;
+    reader.end()?;
+    Ok(parsed)
+}
+
 /// A tagged enum buffers its fields before visiting them. With a reader,
 /// only the number marker is borrowed. All actual keys are owned.
 pub(crate) fn buffered<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
@@ -327,7 +335,7 @@ pub(crate) fn fits_depth(value: &Value, levels: usize) -> bool {
     }
 }
 
-pub(super) fn normalize(value: &mut Value) -> serde_json::Result<()> {
+pub(crate) fn normalize(value: &mut Value) -> serde_json::Result<()> {
     match value {
         Value::Number(n) => canonical_number(n)?,
         Value::Array(values) => values.iter_mut().try_for_each(normalize)?,
@@ -376,16 +384,14 @@ impl<'de> Visitor<'de> for EnumFields {
     }
 }
 
-// A derived struct also accepts a positional sequence. These interfaces
-// require named fields. Forward the map directly, preserving duplicate keys
-// and exact numbers for the existing field decoders.
+// Each wire object serializes by field name and rejects unknown fields and
+// positional sequences. Forward the map directly so field decoders can
+// detect duplicate keys and preserve exact numbers.
 macro_rules! json_object {
-    ($(#[doc = $doc:expr])* #[derive($($derive:path),*)] $(#[cfg_attr($($cfg:tt)*)])?
-        #[serde(deny_unknown_fields $(, $defaults:ident)?)]
+    ($(#[doc = $doc:expr])* $(#[derive($($derive:path),*)])? $(#[serde($defaults:ident)])?
         $vis:vis struct $name:ident $(<$($param:ident),+>)? { $($fields:tt)* }) => {
         $(#[doc = $doc])*
-        #[derive($($derive),*)]
-        $(#[cfg_attr($($cfg)*)])?
+        #[derive(serde::Serialize $($(, $derive)*)?)]
         #[serde(deny_unknown_fields $(, $defaults)?)]
         $vis struct $name $(<$($param),+>)? { $($fields)* }
 
@@ -400,7 +406,6 @@ macro_rules! json_object {
                     fn visit_map<Fields: serde::de::MapAccess<'de>>(self, map: Fields) -> Result<Self::Value, Fields::Error> {
                         type Target $(<$($param),+>)? = $name $(<$($param),+>)?;
                         #[derive(serde::Deserialize)]
-                        $(#[cfg_attr($($cfg)*)])?
                         // Defaults belong to the target, not to the remote decoder.
                         #[serde(remote = "Target", deny_unknown_fields $(, $defaults, bound(deserialize = ""))?)]
                         struct Decoder $(<$($param),+>)? { $($fields)* }
@@ -429,7 +434,7 @@ macro_rules! exact_enum {
             fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
                 use serde::de::Error;
                 type Target = $name;
-                #[derive(serde::Deserialize)]
+                #[derive($($derive),*, serde::Deserialize)]
                 #[serde(remote = "Target", $($options)*)]
                 enum Decoder { $($variants)* }
                 let object = input.deserialize_map($crate::profile::unique_json::EnumFields)?;

@@ -1,0 +1,5 @@
+kind: upgrade
+body: Each merge source pairs a file with its independently obtained head. Results and zero-based source indices retain the requested order. Point reads still require one source.
+custom:
+  area: Archive CLI
+  action: Replace merge FILE --expected-head HEAD with merge --source FILE HEAD. Repeat the complete pair for each file. In describe use each position of the argument type array in order.

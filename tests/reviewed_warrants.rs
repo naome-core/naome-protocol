@@ -1,7 +1,7 @@
 pub mod support;
 use support::{Cells, scoped};
 
-use crate::support::fixture::{public_key, put, query, sign};
+use crate::support::fixture::{public_key, put, query, research_policy, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Standing, Status, assess},
@@ -41,11 +41,9 @@ fn profile(db: &Archive, polarity: &str, criteria: Value) -> Result<Id> {
 }
 
 fn policy(db: &Archive, profiles: &[Id], correction_source: Id) -> Result<Id> {
-    put(
+    research_policy(
         db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"acquisition_basis":"admitted-custody","keys":{"archivist":[public_key(10)]},
                "source_required_for":["historical-attribution"],
                "rules":{"dating":{"predicate":"historical-attribution","polarity":"pro","role":"archivist",
@@ -67,8 +65,7 @@ fn review(
     observation: &str,
     reason: &str,
 ) -> Result<Document> {
-    let mut citation = link("source-input", source);
-    citation.qualifier = locator.to_owned();
+    let citation = support::named("source-input", locator, source);
     Document::new(
         Kind::Assessment,
         "bridge",
@@ -227,7 +224,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     )?;
     let mixed_query = query(opening, policy, &[watch_arg, uncited])?;
     let initial = db.snapshot_id("sources", Default::default())?;
-    let view = db.question_view(&db.head(initial)?, question, 1000)?;
+    let view = db.question(&db.head(initial)?, question, 1000, None)?;
     for (id, proposition) in [
         (order, "The council ordered the bridge opened on 1 June."),
         (opening, "The bridge opened on 1 June."),
@@ -293,7 +290,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         ],
     )?;
     sign(&db, notice, SCOPE, "input-correction", 11)?;
-    let mut unverified = db.read_head(initial, policy, "read")?;
+    let mut unverified = db.read(initial, policy, "read")?;
     unverified.inputs.retain(|e| e.role != "compare-selector");
     let optional = query(opening, db.document(&unverified, public)?, &[watch_arg])?;
     let amended = db.snapshot("amended watch register", [initial].into())?;
@@ -304,7 +301,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     reader.merge_head(&db, original_head.id()?)?;
     reader.merge_head(&db, amended.id()?)?;
     assert_eq!(
-        reader.resolve_head(initial, register, "read")?,
+        reader.resolve(initial, register, "read")?,
         b"date,event\n1 June,bridge opened\n"
     );
     assert_eq!(
@@ -390,11 +387,7 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
     };
     let denied = |result: naome_protocol::evaluation::Receipt, reason: &str| {
         assert_eq!(result.result, Some(Standing::Unresolved));
-        assert!(
-            result.obligations().iter().any(|s| s.contains(reason)),
-            "{:?}",
-            result.obligations()
-        );
+        support::assert_obligation(&result, reason);
     };
     let alien = profile(&db, "pro", json!({"dating":"Different edition criteria."}))?;
     denied(
@@ -452,7 +445,7 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
         decide(pro, &[submit(&db, &without_source, 10)?.0])?,
         "requires a cited source",
     );
-    let mut fail = valid.clone();
+    let mut fail = valid;
     fail.fields.insert("status".into(), json!("fail"));
     let rejected = decide(pro, &[submit(&db, &fail, 10)?.0])?;
     assert_eq!(rejected.result, Some(Standing::Unresolved));
@@ -481,9 +474,7 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
 }
 
 fn alternative(condition: Id, polarity: &str) -> Link {
-    let mut edge = link("alternative", condition);
-    edge.qualifier = polarity.into();
-    edge
+    support::named("alternative", polarity, condition)
 }
 
 #[cfg(feature = "cli")]
@@ -534,9 +525,9 @@ fn grade_open_review(supply: bool, context_only: bool) -> Result<()> {
     )?;
     entry.fields.insert("status".into(), json!("unknown"));
     entry.inputs.push(link("condition", first));
-    let mut margin = link("source-input", source);
-    margin.qualifier = "margin".into();
-    entry.inputs.push(margin);
+    entry
+        .inputs
+        .push(support::named("source-input", "margin", source));
     let (review, signature) = submit(&db, &entry, 10)?;
     let mut submitted = vec![review];
     let mut signed_failure = None;
@@ -801,11 +792,9 @@ fn check_interpretations_after_exchange(
                    "criteria":{"meaning":"Does the source warrant the claim under the named assumption?"}}),
         vec![alternative(first, "pro"), alternative(second, "pro")],
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         subject,
-        "research-policy",
         json!({
             "source_required_for": ["interpretation"],
             "keys": {"reviewer": [public_key(10)], "data-origin": [public_key(7)]}
@@ -978,11 +967,9 @@ fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result
     let db = Archive::memory()?;
     let claim = attribution(&db)?;
     let issuer = public_key(10);
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({
             "acquisition_basis":"admitted-custody",
             "keys":{"archivist":[issuer],"notice":[issuer]},
@@ -1090,38 +1077,21 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
     let after = db
         .snapshot_id("first signature", [view.id()?].into())?
         .to_string();
-    assert!(
-        cli(
-            root.path(),
-            &["replay", &legacy.to_string(), "--head", &after]
-        )
-        .is_err()
-    );
-    let status = cli(
-        root.path(),
-        &["replay", &alternate_copy.to_string(), "--head", &after],
-    )?;
+    let reject = |args: &[&str]| {
+        let out = support::cli::explicit(root.path(), "trial.nao", args).output()?;
+        support::cli::failure(&out)
+    };
+    for operation in ["replay", "reassess"] {
+        let issue = reject(&[operation, &legacy.to_string(), "--head", &after])?;
+        assert_eq!(issue["code"], "invalid_receipt");
+        assert_eq!(issue["field"], "original_transcript");
+    }
+    let copy = alternate_copy.to_string();
+    let status = cli(root.path(), &["replay", &copy, "--head", &after])?;
     assert_eq!(status["matches"], false);
-    assert!(
-        cli(
-            root.path(),
-            &[
-                "replay",
-                &alternate_copy.to_string(),
-                "--head",
-                &after,
-                "--require-match"
-            ]
-        )
-        .is_err()
-    );
-    assert!(
-        cli(
-            root.path(),
-            &["reassess", &legacy.to_string(), "--head", &after]
-        )
-        .is_err()
-    );
+    let issue = reject(&["replay", &copy, "--head", &after, "--require-match"])?;
+    assert_eq!(issue["code"], "replay_mismatch");
+    assert_eq!(issue["data"], status);
     assert_eq!(
         cli(
             root.path(),
@@ -1219,12 +1189,7 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
             unsigned.argument_evidence[0].conditional_result,
             Some(if a == "pro" { Supported } else { Refuted })
         );
-        assert!(
-            unsigned
-                .obligations()
-                .iter()
-                .any(|s| s.contains("no admissible archivist signature"))
-        );
+        support::assert_obligation(&unsigned, "no admissible archivist signature");
         let (signed_second, _) = submit(&db, &second_review, 10)?;
         assert_eq!(
             decide(&[signed_first, signed_second])?.result,
@@ -1258,13 +1223,14 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
                 assert_eq!(rejected.result, Some(Unresolved));
                 assert_eq!(rejected.argument_evidence[0].conditional_result, None);
                 assert!(rejected.branches.is_empty());
-                assert!(rejected.obligations().iter().any(|s| s.contains(
+                support::assert_obligation(
+                    &rejected,
                     if condition == Some(first) {
                         "duplicate criterion review"
                     } else {
                         "does not match the declared alternatives"
-                    }
-                )));
+                    },
+                );
             }
         }
     }
@@ -1330,11 +1296,9 @@ fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Re
             vec![link("warrant-profile", profile), link("review", signed)],
         )?);
     }
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"source_required_for":["historical-attribution"],"keys":{"archivist":[public_key(10)],"data-origin":[public_key(7)],"assessor":[public_key(4)]}}),
         profiles
             .into_iter()
@@ -1380,11 +1344,9 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
         json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Check the date in this entry."}}),
         cells.iter().map(|&c| alternative(c, "pro")).collect(),
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"keys":{"archivist":[public_key(10)], "data-origin":[public_key(7)], "assessor":[public_key(4)]},
                "input_correction_keys":{SCOPE:{(source.to_string()):[public_key(11)]}}}),
         std::iter::once(link("warrant-profile", warrant))
@@ -1562,9 +1524,9 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
             assert_eq!(result.claim_standing(Some(cells[1]))?, Standing::Unresolved);
             for (feature, admitted) in [(cells[0], true), (reviews[1], false)] {
                 let request = serde_json::from_value(
-                    json!({"feature_cutoff":head.id()?,"horizon":assessed.id()?,
+                    json!({"commitment":{"cutoff":head.id()?},"horizon":assessed.id()?,
                 "policy":policy,"independent_roles":[],
-                "cases":[{"features":[feature],"receipt":receipt_id,"origin":"inferred","condition":cells[0],"partition":"test"}]}),
+                "cases":[{"inputs":[feature],"receipt":receipt_id,"origin":"inferred","condition":cells[0],"group":"test"}]}),
                 )?;
                 assert_eq!(
                     db.review_evidence(&request)?.rows[0].rejection.is_none(),
@@ -1595,11 +1557,9 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
         json!({"predicate":"observed-coordinate","reviewer_role":"archivist","criteria":{"dating":"Check the entry in the corresponding table."}}),
         cells.iter().map(|&id| alternative(id, "pro")).collect(),
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"keys":{"archivist":[public_key(10)],"data-origin":[public_key(7)],"outcome":[public_key(8)],"assessor":[public_key(4)]}}),
         [vec![link("warrant-profile", profile)], target.grants()].concat(),
     )?;
@@ -1739,11 +1699,9 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             "criteria":{"seal":"A field observation establishes the sealing relationship."}}),
         vec![alternative(primary, "pro"), alternative(disturbed, "pro")],
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         subject,
-        "research-policy",
         json!({"source_required_for":["sealed-before-floor"],"keys":{"field-reviewer":[public_key(12)],"assessor":[public_key(4)]}}),
         vec![link("warrant-profile", profile)],
     )?;
@@ -1841,12 +1799,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             assert!(!peer.replay_assessment(&later, signed)?.matches);
             let received = assess(&peer, &later, &query(claim, policy, &[forwarded])?)?;
             assert_eq!(received.result, Some(Standing::Unresolved));
-            assert!(
-                received
-                    .obligations()
-                    .iter()
-                    .any(|s| s.contains("source witness"))
-            );
+            support::assert_obligation(&received, "source witness");
         }
         let peer = Archive::memory()?;
         peer.merge_head(&db, cut.id()?)?;

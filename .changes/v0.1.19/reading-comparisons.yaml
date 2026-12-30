@@ -1,0 +1,5 @@
+kind: upgrade
+body: A recipient can select a versioned comparison for two issued readings under the same condition. The result retains both inputs and its calculation alongside the original interpretations and verdict.
+custom:
+  area: Scientific interpretations
+  action: Include condition and readings in Rust Synthesis literals. Use None for an unconditional result and an empty readings map for an ordinary interpretation. Inspect Receipt::comparisons for conclusions about two readings.

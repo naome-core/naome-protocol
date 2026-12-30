@@ -1,0 +1,5 @@
+kind: upgrade
+body: The wire decoder distinguishes byte, depth and term exhaustion. The bootstrap checker keeps exhausted vectors unknown using this typed cause.
+custom:
+  area: Wire decoding
+  action: In Rust inspect DecodeLimit on the returned error. In CLI failures use decoder_limit and its limit field with wire_limits. Keep malformed input separate from resource exhaustion.

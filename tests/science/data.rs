@@ -3,6 +3,104 @@ use super::*;
 use naome_protocol::science::{Permissions, ScienceLimits};
 
 #[test]
+fn declared_structure_members_cannot_select_source_windows_or_reports() -> Result<()> {
+    let mut study = Study::new()?;
+    let count = study.count()?;
+    let bytes = study.sequence(count)?;
+    let fields = ["value", "values", "byte_range", "chunk_bytes"];
+    let row = study.define(
+        json!({"type":"structure"}),
+        fields.map(|name| named("field-type", name, count)).into(),
+    )?;
+    let test = study.program(
+        &[("raw", bytes), ("row", row)],
+        json!({"type":"rule","steps":[
+            {"op":"input","name":"raw"},{"op":"input","name":"row"},
+            {"op":"at","sequence":0,"index":1},{"op":"field","record":1,"name":"values"},
+            {"op":"equal","left":2,"right":3}
+        ]}),
+        vec![],
+    )?;
+    let raw = study.db.blob(&[7, 9], study.access)?.id;
+    let data = study.typed_reading(
+        row,
+        raw,
+        json!({"value":1,"values":9,"byte_range":5,"chunk_bytes":0}),
+    )?;
+    let audit = study.audit(data, test)?;
+    let policy = study.grants(Permissions {
+        require_source_bytes: true,
+        auditors: vec![test],
+        ..Default::default()
+    })?;
+    let head = study
+        .db
+        .snapshot_id("declared fields", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, head)?;
+    for db in [&study.db, &peer] {
+        let run = |input, budget| db.compute(head, policy, input, None, budget);
+        rejects(run(data, 1000), Problem::UncheckedSource(data))?;
+        let result = run(audit, 1000)?;
+        assert_eq!(result.source_reads[&data].byte_range, [0, 2]);
+        assert_eq!(result.source_reads[&data].chunk_bytes, None);
+        rejects(run(audit, result.operations - 1), Problem::Budget)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn structure_slots_follow_the_schema_without_becoming_a_sequence() -> Result<()> {
+    let mut study = Study::new()?;
+    let count = study.count()?;
+    let row = study.define(
+        json!({"type":"structure"}),
+        vec![
+            named("field-type", "z", count),
+            named("field-type", "a", count),
+        ],
+    )?;
+    let list = study.sequence(count)?;
+    let named_row = study.typed_reading(row, study.source, json!({"z":12,"a":7}))?;
+    let ordered = study.typed_reading(list, study.source, json!({"value":[12,7]}))?;
+    // The second fraction follows the group length, one framed fraction and its own length.
+    let second = "local.get $ptr i32.const 28 i32.add i64.extend_i32_u
+                  i64.const 32 i64.shl i64.const 16 i64.or";
+    let last_name = study.wasm(&[("x", row)], Some(count), second)?;
+    let last_item = study.wasm(&[("x", list)], Some(count), second)?;
+    let mut read = |schema, op: Value| {
+        study.program(
+            &[("x", schema)],
+            json!({"type":"method","steps":[{"op":"input","name":"x"},op]}),
+            vec![link("result-type", count)],
+        )
+    };
+    let field = json!({"op":"field","record":0,"name":"z"});
+    let index = json!({"op":"at","sequence":0,"index":1});
+    let named = read(row, field.clone())?;
+    let indexed = read(list, index.clone())?;
+    let invalid_index = read(row, index)?;
+    let invalid_field = read(list, field)?;
+    let policy = study.permit(&[last_name, last_item])?;
+    for (data, native, portable, invalid, expected) in [
+        (named_row, named, last_name, invalid_index, 12),
+        (ordered, indexed, last_item, invalid_field, 7),
+    ] {
+        let apply = |method| study.derive(method, &[("x", data)]);
+        let direct = apply(native)?;
+        let framed = apply(portable)?;
+        let wrong_kind = apply(invalid)?;
+        let head = study.db.snapshot_id("field order", Default::default())?;
+        let compute = |input| study.db.compute(head, policy, input, None, 1000);
+        let value = compute(direct)?.value;
+        assert_eq!(json!(value)["value"], json!([expected, 1]));
+        assert_eq!(compute(framed)?.value, value);
+        rejects(compute(wrong_kind), Problem::Incompatible)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn inline_fields_mix_with_linked_readings_without_inheriting_their_provenance() -> Result<()> {
     let (mut s, amount, unit) = Study::with_unit([1, 2])?;
     let status = s.define(json!({"type":"vocabulary","terms":["ok","absent"]}), vec![])?;
@@ -14,17 +112,15 @@ fn inline_fields_mix_with_linked_readings_without_inheriting_their_provenance() 
             named("field-type", "status", status),
         ],
     )?;
-    let total = s.define(
-        json!({"type":"method","parameters":["row"],"steps":[
+    let total = s.program(
+        &[("row", entry)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"row"},
             {"op":"field","record":0,"name":"weight"},
             {"op":"field","record":0,"name":"offset"},
             {"op":"add","left":1,"right":2}
         ]}),
-        vec![
-            named("parameter", "row", entry),
-            link("result-type", amount),
-        ],
+        vec![link("result-type", amount)],
     )?;
     let raw = s.db.blob(b"four half ticks", s.access)?.id;
     let reading = s.put(
@@ -60,10 +156,7 @@ fn inline_fields_mix_with_linked_readings_without_inheriting_their_provenance() 
     ];
     let policy = s.policy(None)?;
     let limited = s.policy(Some(status))?;
-    let strict = s.grants(Permissions {
-        require_source_bytes: true,
-        ..Default::default()
-    })?;
+    let strict = s.require_sources()?;
     let head = s.db.snapshot_id("fields", Default::default())?;
     let peer = Archive::memory()?;
     peer.merge_head(&s.db, head)?;
@@ -101,7 +194,7 @@ fn repeated_leaves_are_typed_at_every_position_and_charged_at_expanded_size() ->
     let leaf = s.number(unit, 4)?;
     let term = |value: Value, bindings: &[(&str, Id)]| {
         let mut links = vec![link("type", pair), link("source-input", s.source)];
-        links.extend(bindings.iter().map(|(k, id)| named("input", k, *id)));
+        links.extend(bindings.iter().map(|&(k, id)| named("input", k, id)));
         s.put(Kind::Occurrence, json!({"value":value}), links)
     };
     let one = [("x", leaf)];
@@ -146,13 +239,11 @@ fn repeated_leaves_are_typed_at_every_position_and_charged_at_expanded_size() ->
 fn the_recipient_can_raise_the_term_limit_without_losing_replay() -> Result<()> {
     let mut s = Study::new()?;
     let schema = s.datatype(json!({"next":["self"],"end":[]}))?;
-    let identity = s.define(
-        json!({"type":"evaluator","parameters":["tree"],
+    let identity = s.program(
+        &[("tree", schema)],
+        json!({"type":"evaluator",
         "cases":[{"when":["x"],"then":"x"}]}),
-        vec![
-            named("parameter", "tree", schema),
-            link("result-type", schema),
-        ],
+        vec![link("result-type", schema)],
     )?;
     let policy = |depth| {
         s.grants(Permissions {
@@ -170,13 +261,7 @@ fn the_recipient_can_raise_the_term_limit_without_losing_replay() -> Result<()> 
     for _ in 0..48 {
         value = json!(["next", value]);
     }
-    let input = |value: &Value| {
-        s.put(
-            Kind::Occurrence,
-            json!({"value":value}),
-            vec![link("type", schema), link("source-input", s.source)],
-        )
-    };
+    let input = |value: &Value| s.typed_reading(schema, s.source, json!({"value":value}));
     let fits = input(&value)?;
     let too_deep = input(&json!(["next", value]))?;
     let mut q = s.submission(
@@ -204,15 +289,12 @@ fn the_recipient_can_raise_the_term_limit_without_losing_replay() -> Result<()> 
 fn an_explicit_empty_sequence_and_structured_notes_do_not_create_readings() -> Result<()> {
     let mut s = Study::new()?;
     let count = s.count()?;
-    let sequence = s.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let length = s.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let sequence = s.sequence(count)?;
+    let length = s.program(
+        &[("s", sequence)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"s"},{"op":"length","sequence":0}]}),
-        vec![
-            named("parameter", "s", sequence),
-            named("result-kind", "1", count),
-            link("result-type", count),
-        ],
+        vec![named("result-kind", "1", count), link("result-type", count)],
     )?;
     let annotation = s.put(
         Kind::Occurrence,
@@ -261,9 +343,10 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
         json!({"type":"datatype","constructors":{"node":["self"],"end":["p"]}}),
         vec![named("component-type", "p", payload)],
     )?;
-    let identity = study.define(
-        json!({"type":"method","parameters":["input"],"steps":[{"op":"input","name":"input"}]}),
-        vec![named("parameter", "input", tree), link("result-type", tree)],
+    let identity = study.program(
+        &[("input", tree)],
+        json!({"type":"method","steps":[{"op":"input","name":"input"}]}),
+        vec![link("result-type", tree)],
     )?;
     let policy = study.grants(Permissions {
         limits: ScienceLimits {
@@ -278,11 +361,7 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
             raw = Value::Array(vec![raw]);
         }
         let source = study.db.blob(&serde_json::to_vec(&raw)?, study.access)?.id;
-        let sample = study.put(
-            Kind::Occurrence,
-            json!({}),
-            vec![link("type", payload), link("source-input", source)],
-        )?;
+        let sample = study.typed_reading(payload, source, json!({}))?;
         let mut witness = json!(["end", "x"]);
         let mut goal = json!(["end", raw]);
         for _ in 1..48 {
@@ -298,11 +377,11 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
                 named("input", "x", sample),
             ],
         )?;
-        let mut q = study.submission(
+        let mut q = study.typed_query(
             identity,
             json!({"predicate":"matches","goal":goal}),
-            "input",
-            record,
+            Some(tree),
+            vec![named("input", "input", record)],
             policy,
         )?;
         q.budget = 100_000;
@@ -314,4 +393,85 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
     checked(&study.db, head, &fits, Standing::Supported)?;
     unresolved(&study.db, head, &too_deep, Problem::Depth)?;
     Ok(())
+}
+
+#[test]
+fn an_agent_defined_echo_span_requires_ordered_boundaries_and_a_score_reference() -> Result<()> {
+    let (mut study, ticks, unit) = Study::with_unit([1, 2])?;
+    let later = study.program(
+        &[("echo", ticks), ("onset", ticks)],
+        json!({"type":"rule","steps":[{"op":"input","name":"echo"},
+            {"op":"input","name":"onset"},{"op":"greater","left":0,"right":1}]}),
+        vec![],
+    )?;
+    let part = study.define(
+        json!({"type":"relation","role":"in-score",
+        "from":"derivation","to":"plan","meaning":"locates an echo in a performance"}),
+        vec![],
+    )?;
+    let score = study.put(Kind::Plan, json!({"title":"Canon for three bells"}), vec![])?;
+    let span = study.define(
+        json!({"type":"structure"}),
+        vec![
+            named("field-type", "onset", ticks),
+            named("field-type", "echo", ticks),
+            link("validator", later),
+            named("relation-type", "in-score", part),
+        ],
+    )?;
+    let delay = study.program(
+        &[("span", span)],
+        json!({"type":"method","steps":[
+            {"op":"input","name":"span"},{"op":"field","record":0,"name":"echo"},
+            {"op":"field","record":0,"name":"onset"},{"op":"subtract","left":1,"right":2}
+        ]}),
+        vec![link("result-type", ticks)],
+    )?;
+    let make = |echo, target| {
+        let mut edges = vec![
+            link("type", span),
+            named("field", "onset", study.number(unit, 4)?),
+            named("field", "echo", study.number(unit, echo)?),
+        ];
+        if let Some(id) = target {
+            edges.extend([
+                named("relation-type", "in-score", part),
+                link("in-score", id),
+            ]);
+        }
+        let object = study.put(Kind::Derivation, json!({}), edges)?;
+        study.derive(delay, &[("span", object)])
+    };
+    let valid = make(9, Some(score))?;
+    let equal = make(4, Some(score))?;
+    let missing = make(5, None)?;
+    let unrelated = make(5, Some(study.number(unit, 2)?))?;
+    let admitted = study.policy(None)?;
+    let denied = study.policy(Some(later))?;
+    let head = study.db.snapshot_id("new object", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, head)?;
+    let run = |input, budget| peer.compute(head, admitted, input, None, budget);
+    let result = run(valid, 1000)?;
+    assert_eq!(json!(result.value)["value"], json!([5, 2]));
+    assert_eq!(result.sources.len(), 2);
+    assert!(
+        [span, delay, later, part]
+            .iter()
+            .all(|id| result.definitions.contains(id))
+    );
+    assert_eq!(
+        study
+            .db
+            .compute(head, admitted, valid, None, result.operations)?,
+        result
+    );
+    rejects(run(valid, result.operations - 1), Problem::Budget)?;
+    rejects(run(equal, 1000), Problem::Prerequisite)?;
+    rejects(run(unrelated, 1000), Problem::Prerequisite)?;
+    rejects(run(missing, 1000), Problem::Invalid)?;
+    rejects(
+        peer.compute(head, denied, valid, None, 1000),
+        Problem::Unadmitted(later),
+    )
 }

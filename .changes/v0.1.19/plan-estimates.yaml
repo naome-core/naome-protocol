@@ -1,0 +1,5 @@
+kind: upgrade
+body: Plan generators can return structured actions, objectives and cost models. An objective pinned by the question must still match exactly.
+custom:
+  area: Research plans
+  action: For label objectives and actions with unsigned whole-unit costs, add the capabilities.science.generate.integer_estimates link to the question.

@@ -1,6 +1,7 @@
 //! Two independent checks. Withdrawing the proof leaves the counterexample intact.
 use super::fixture::{public_key, put, query};
-use crate::support::fixture::RESEARCH_POLICY;
+use super::named;
+use crate::support::fixture::research_policy;
 use anyhow::Result;
 use naome_protocol::{
     evaluation::Query,
@@ -20,10 +21,6 @@ pub fn seed(db: &Archive) -> Result<[Query; 2]> {
     let blob = |bytes: &[u8]| db.blob(bytes, Id::blob(PUBLIC)).map(|b| b.id);
     let author = blob(b"Example mathematics group")?;
     let reference = blob(b"Natural order. A positive singleton starts with binary 1, followed by its remaining bits. Union preserves nonemptiness and exclusion of zero.")?;
-    let named = |role, name: &str, id| Link {
-        qualifier: name.into(),
-        ..link(role, id)
-    };
     let mut admitted = vec![];
     let mut define = |body, mut edges: Vec<Link>| -> Result<Id> {
         edges.extend([link("responsible", author), link("source-input", reference)]);
@@ -102,14 +99,7 @@ pub fn seed(db: &Archive) -> Result<[Query; 2]> {
         ],
     )?;
     let key = public_key(9);
-    let policy = put(
-        db,
-        Kind::Policy,
-        subject,
-        RESEARCH_POLICY,
-        json!({"keys":{"notice":[key]}}),
-        admitted,
-    )?;
+    let policy = research_policy(db, subject, json!({"keys":{"notice":[key]}}), admitted)?;
     let submit = |claim, rule, name, schema, value: Value| {
         let source = blob(&serde_json::to_vec(&value)?)?;
         let input = record(

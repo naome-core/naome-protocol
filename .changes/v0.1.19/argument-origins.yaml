@@ -1,0 +1,5 @@
+kind: upgrade
+body: Review verifies a signed origin label for each argument across delegations. A case can combine independently attested observations, simulations and other origins. The returned argument_origins map identifies each declaration.
+custom:
+  area: Evidence review
+  action: In Rust, use OriginExpectation for Case.origin and verify_origin. Supply one label for all arguments, pin the complete map by argument ID or omit the JSON field to verify the declared labels without imposing a common origin.

@@ -1,0 +1,4 @@
+kind: change
+body: A conformance key can identify an open argument with no method or no warrant basis. Both fields remain required. An explicit null matches only an absent value.
+custom:
+  area: Conformance grading

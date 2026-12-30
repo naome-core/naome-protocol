@@ -1,0 +1,4 @@
+kind: change
+body: Shared-source checks follow every declared parent. A common source can support the claim even when another branch is incomplete. Missing or invalid parents alone no longer establish disjointness.
+custom:
+  area: Evidence assessment

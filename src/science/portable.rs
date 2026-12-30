@@ -1,9 +1,9 @@
 //! Closed, deterministic functions on the same typed boundary as native programs.
 //! Each invocation gets fresh memory, no host imports and a shared fuel allowance.
 use super::{
-    Engine, Fraction, Id, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Members, Problem::*, Type, Value,
+    Engine, Fraction, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Problem::*, Type, Value, check_record,
 };
-use anyhow::{Context, Result, bail, ensure};
+use crate::prelude::*;
 use std::sync::Arc;
 use wasmi::{
     CompilationMode, Config, EnforcedLimits, ExternType, Instance, Store, StoreLimitsBuilder,
@@ -17,7 +17,7 @@ pub(crate) const BLOCK: usize = 256;
 
 pub(super) fn decode_hex(raw: &str, max: usize) -> Result<Vec<u8>> {
     ensure!(raw.len() <= 2 * max, Limit);
-    ensure!(!raw.bytes().any(|b| b.is_ascii_uppercase()), Invalid);
+    check_record(!raw.bytes().any(|b| b.is_ascii_uppercase()))?;
     hex::decode(raw).context(Invalid)
 }
 
@@ -38,19 +38,12 @@ pub(super) mod octets {
 }
 
 pub(super) mod json_data {
-    use crate::profile::unique_json;
+    use super::unique_json;
     use serde::{Deserializer, Serialize, Serializer, de::Error};
     use std::sync::Arc;
 
-    pub fn parse(data: &[u8]) -> serde_json::Result<serde_json::Value> {
-        let mut reader = serde_json::Deserializer::from_slice(data);
-        let value = unique_json::value(&mut reader)?;
-        reader.end()?;
-        Ok(value)
-    }
-
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        parse(bytes)
+        unique_json::from_slice(bytes)
             .map_err(serde::ser::Error::custom)?
             .serialize(serializer)
     }
@@ -68,7 +61,7 @@ pub(super) mod json_data {
 impl Engine<'_> {
     /// Canonical field data, with no implicit access to the rest of the archive.
     pub(super) fn json_input(&mut self, schema: Id, value: impl serde::Serialize) -> Result<Value> {
-        let data = crate::profile::unique_json::canonical_bytes(serde_json::to_value(value)?)?;
+        let data = unique_json::canonical_bytes(serde_json::to_value(value)?)?;
         if matches!(self.types[&schema], Type::Json) {
             ensure!(data.len() <= MAX_VALUE_BYTES, Limit);
             self.spend(data.len().div_ceil(BLOCK))?;
@@ -93,7 +86,7 @@ impl Engine<'_> {
         match self.types[&schema] {
             Type::Bytes => {}
             Type::Json | Type::Text { .. } => {
-                let value = json_data::parse(&data).context(InvalidEncoding(schema))?;
+                let value = unique_json::from_slice(&data).context(InvalidEncoding(schema))?;
                 if let Type::Text { allow_empty } = self.types[&schema] {
                     ensure!(
                         value
@@ -102,21 +95,22 @@ impl Engine<'_> {
                         InvalidEncoding(schema)
                     );
                 }
-                let canonical = crate::profile::unique_json::canonical_bytes(value)
-                    .context(InvalidEncoding(schema))?;
+                let canonical =
+                    unique_json::canonical_bytes(value).context(InvalidEncoding(schema))?;
                 ensure!(canonical.len() <= MAX_VALUE_BYTES, Limit);
                 return Ok(Value::Json {
                     schema,
                     data: canonical.into(),
                 });
             }
-            Type::Format { validator, raw } => {
+            Type::Format { ref validator, raw } => {
+                let validator = validator.clone();
                 let input = Value::Bytes {
                     schema: raw,
                     data: data.clone(),
                 };
                 ensure!(
-                    self.call(validator, &[input], depth + 1)?.truth()?,
+                    self.invoke(&validator, &[input], depth + 1)?.truth()?,
                     InvalidEncoding(schema)
                 );
             }
@@ -131,7 +125,7 @@ impl Value {
         let (Self::Bytes { data, .. } | Self::Json { data, .. }) = self else {
             bail!(Incompatible)
         };
-        json_data::parse(data).context(Invalid)
+        unique_json::from_slice(data).context(Invalid)
     }
 }
 
@@ -191,9 +185,7 @@ impl Module {
             space: grant.pages * PAGE,
             steps: engine.remaining(),
         };
-        let framed = args
-            .iter()
-            .try_for_each(|arg| input.frame(engine, arg, engine.grants.limits.depth));
+        let framed = args.iter().try_for_each(|arg| input.frame(engine, arg, 0));
         engine.spend(engine.remaining() - input.steps)?;
         framed?;
         let usage = engine.trace.wasm.entry(id).or_insert(super::WasmUse {
@@ -285,7 +277,7 @@ impl Module {
             Type::Vocabulary(_) => engine
                 .symbol(schema, std::str::from_utf8(data).context(bad)?)
                 .context(bad),
-            Type::Quantity { .. } => {
+            Type::Quantity(..) => {
                 ensure!(data.len() == 16, bad);
                 let n = i64::from_le_bytes(data[..8].try_into()?);
                 let d = i64::from_le_bytes(data[8..].try_into()?);
@@ -316,11 +308,9 @@ impl Module {
 
 /// Each argument and each child has a little-endian u32 byte length.
 fn take<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (size, rest) = input.split_at_checked(4)?;
+    let size = input.split_off(..4)?;
     let len = u32::from_le_bytes(size.try_into().ok()?) as usize;
-    let (frame, tail) = rest.split_at_checked(len)?;
-    *input = tail;
-    Some(frame)
+    input.split_off(..len)
 }
 
 struct Frames {
@@ -345,6 +335,7 @@ impl Frames {
     }
 
     fn frame(&mut self, engine: &Engine<'_>, value: &Value, depth: usize) -> Result<()> {
+        ensure!(engine.meter.depth.permits(depth), Depth);
         let start = self.data.len();
         self.append(&[0; 4])?;
         match value {
@@ -364,21 +355,14 @@ impl Frames {
                 self.append(&(constructor.len() as u32).to_le_bytes())?;
                 self.append(constructor.as_bytes())?;
                 for child in args.iter() {
-                    self.frame(engine, child, depth.checked_sub(1).context(Depth)?)?;
+                    self.frame(engine, child, depth + 1)?;
                 }
             }
-            Value::Group { .. } => match engine.group(value)? {
-                Members::Fields(fields) => {
-                    for (_, item) in fields {
-                        self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
-                    }
+            Value::Group { .. } => {
+                for item in engine.group(value)?.iter() {
+                    self.frame(engine, item, depth + 1)?;
                 }
-                Members::Items(items) => {
-                    for item in items.iter() {
-                        self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
-                    }
-                }
-            },
+            }
             _ => bail!(Incompatible),
         }
         let len = (self.data.len() - start - 4) as u32;

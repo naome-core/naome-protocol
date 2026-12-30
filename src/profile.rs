@@ -12,10 +12,32 @@ pub const PROFILE: &[u8] = include_bytes!("../spec/kits/research-profile.txt");
 /// Maximum nested arrays and objects readable by the research JSON decoder.
 pub const MAX_JSON_DEPTH: usize = 127;
 
+/// Object keys are literal, including dots, slashes, empty strings and digits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FieldPart {
+    Key(String),
+    Index(usize),
+}
+
 pub(crate) static PROFILE_ID: std::sync::LazyLock<Id> =
     std::sync::LazyLock::new(|| Id::blob(PROFILE));
+pub(crate) const MEASUREMENT_PROFILE: &str = "measurement-profile";
+pub(crate) const INTEGER_ESTIMATES: &str = "integer-estimates";
+
+/// Bind the research profile's measurement coordinates on a claim or observation.
+pub fn measurement_profile() -> Link {
+    link(MEASUREMENT_PROFILE, *PROFILE_ID)
+}
+
+/// Require label objectives and actions and unsigned integer cost estimates for proposals.
+pub fn integer_estimates() -> Link {
+    link(INTEGER_ESTIMATES, *PROFILE_ID)
+}
 
 pub const PUBLIC: &[u8] = br#"{"purposes":["read"],"version":1}"#;
+pub(crate) static PUBLIC_ID: std::sync::LazyLock<Id> =
+    std::sync::LazyLock::new(|| Id::blob(PUBLIC));
 
 pub(crate) type RoleKeys = BTreeMap<String, BTreeSet<PublicKey>>;
 
@@ -76,8 +98,7 @@ record_kinds! { |doc|
 use unique_json::json_object;
 
 json_object! {
-    #[derive(Debug, Clone, Serialize, PartialEq)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, PartialEq)]
     pub struct Document {
         /// Optional assertion of the research profile ID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,8 +114,7 @@ json_object! {
 }
 
 json_object! {
-    #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, Eq, PartialEq)]
     pub struct Link {
         pub role: String,
         pub target: Id,
@@ -103,19 +123,13 @@ json_object! {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DependencyRole {
-    Outcome,
-    Evidence,
-    Audit,
-    History,
-    ReceiptContext,
-}
-
 /// Audit links do not participate in source-correction propagation. They
 /// cannot independently bind an observation in a scientific program.
 pub(crate) fn audit_role(role: &str) -> bool {
     matches!(role, "correction" | "previous-result" | "previous-version")
+}
+pub(crate) fn outcome_role(role: &str) -> bool {
+    matches!(role, "reading" | "outcome" | "outcome-input")
 }
 
 /// Candidate endpoints for discovery. Admission and scope depend on the notice action.
@@ -124,6 +138,11 @@ pub(crate) fn notice_endpoint(role: &str) -> bool {
 }
 
 impl Document {
+    pub(crate) fn measures(&self) -> bool {
+        matches!(self.kind, Kind::Claim | Kind::Occurrence)
+            && self.unqualified(MEASUREMENT_PROFILE).ok().flatten() == Some(*PROFILE_ID)
+    }
+
     pub fn new(
         kind: Kind,
         subject: &str,
@@ -216,11 +235,7 @@ impl Document {
             let [Term::Text(role), Term::Text(qualifier)] = a.as_slice() else {
                 bail!("invalid role and qualifier")
             };
-            inputs.push(Link {
-                role: role.clone(),
-                target: e.target,
-                qualifier: qualifier.clone(),
-            });
+            inputs.push(qualified_link(role, qualifier, e.target));
         }
         let d = Self {
             profile: None,
@@ -237,65 +252,70 @@ impl Document {
         ensure!(canonical == *bytes, "noncanonical research record");
         Ok(d)
     }
-    pub(crate) fn dependency_role(&self, link: &Link) -> DependencyRole {
-        match link.role.as_str() {
-            "reading" | "outcome" | "outcome-input" => DependencyRole::Outcome,
-            "previous-version"
-                if self.kind == Kind::Profile
-                    && self.scope == crate::science::SCOPE
-                    && link.qualifier.is_empty() =>
-            {
-                DependencyRole::History
-            }
-            role if audit_role(role) => DependencyRole::Audit,
-            role if self.kind == Kind::Assessment
-                && self.fields.contains_key("original_transcript") =>
-            {
-                match role {
-                    "visible-notice" | "previous-receipt" | "reassessed-from" => {
-                        DependencyRole::History
-                    }
-                    "dependency" | "required-notice" => DependencyRole::ReceiptContext,
-                    _ => DependencyRole::Evidence,
-                }
-            }
-            _ => DependencyRole::Evidence,
-        }
+    /// Decide once per argument whether its witnesses are controlled outcomes.
+    /// Both ordinary and concealed inputs remain evidentiary premises.
+    pub(crate) fn outcome_test(&self) -> impl Fn(&Link) -> bool {
+        let checker = self.kind == Kind::Argument && self.has_role(crate::science::CHECKER_ROLE);
+        move |edge| outcome_role(&edge.role) || checker && edge.role == "witness"
+    }
+
+    pub(crate) fn has_transcript(&self) -> bool {
+        self.kind == Kind::Assessment && self.fields.contains_key("original_transcript")
+    }
+
+    pub(crate) fn receipt_context(&self, role: &str) -> bool {
+        matches!(role, "dependency" | "required-notice") && self.has_transcript()
+    }
+
+    fn receipt_history(&self, role: &str) -> bool {
+        matches!(
+            role,
+            "visible-notice" | "previous-receipt" | "reassessed-from"
+        ) && self.has_transcript()
+    }
+
+    pub(crate) fn historical(&self, edge: &Link) -> bool {
+        self.receipt_history(&edge.role)
+            || edge.role == "previous-version"
+                && self.kind == Kind::Profile
+                && self.scope == crate::science::SCOPE
+                && edge.qualifier.is_empty()
+    }
+
+    pub(crate) fn has_history(&self) -> bool {
+        self.inputs.iter().any(|edge| self.historical(edge))
     }
 
     /// Comparison history still constrains access. It cannot alone make a
     /// previous use current. Keep recorded dependencies and required notices.
     pub(crate) fn active_links(&self) -> impl Iterator<Item = &Link> {
-        self.inputs
-            .iter()
-            .filter(|edge| self.dependency_role(edge) != DependencyRole::History)
+        self.inputs.iter().filter(|edge| !self.historical(edge))
     }
 
-    pub(crate) fn is_premise(&self, edge: &Link) -> bool {
-        matches!(
-            self.dependency_role(edge),
-            DependencyRole::Evidence | DependencyRole::Outcome
-        )
+    /// Previous-version is always an audit role, even outside definition history.
+    pub(crate) fn is_premise(&self, role: &str) -> bool {
+        !audit_role(role) && !self.receipt_history(role) && !self.receipt_context(role)
     }
 
-    /// Follow scientific outcome inputs and the complete payload of a captured observation.
-    pub(crate) fn outcome_inputs(&self) -> impl Iterator<Item = Id> + '_ {
-        self.inputs
-            .iter()
-            .filter(move |link| {
-                self.dependency_role(link) == DependencyRole::Outcome
-                    || (self.kind == Kind::Occurrence
-                        && self.scope == crate::payload::CAPTURED_EVIDENCE_SCOPE
-                        && link.role == "payload")
-            })
-            .map(|link| link.target)
+    pub(crate) fn links(&self, role: &str) -> impl Iterator<Item = &Link> {
+        self.inputs.iter().filter(move |l| l.role == role)
+    }
+
+    pub(crate) fn role_bindings(&self, role: &str) -> BTreeSet<(Id, &str)> {
+        self.links(role)
+            .map(|l| (l.target, l.qualifier.as_str()))
+            .collect()
     }
 
     pub fn roles<'a>(&'a self, role: &'a str) -> impl Iterator<Item = Id> + 'a {
-        self.inputs
-            .iter()
-            .filter(move |l| l.role == role)
-            .map(|l| l.target)
+        self.links(role).map(|l| l.target)
+    }
+    pub(crate) fn has_role(&self, role: &str) -> bool {
+        self.roles(role).next().is_some()
+    }
+    /// Membership only. Enforce uniqueness or a qualifier separately when required.
+    pub(crate) fn links_to(&self, role: &str, target: Id) -> bool {
+        self.roles(role).any(|id| id == target)
     }
     pub(crate) fn text_field(&self, key: &str) -> Option<&str> {
         self.fields.get(key)?.as_str()
@@ -314,6 +334,19 @@ impl Document {
         self.subject == other.subject && self.scope == other.scope
     }
 
+    /// A declaration of release. Scope, custody, cutoff, signatures and
+    /// absence of prior exposure require the caller's independent evidence.
+    pub(crate) fn released(&self, plan: Id) -> Result<bool> {
+        Ok(self.kind == Kind::Occurrence
+            && self.one("plan")? == plan
+            && self.field::<u64>("sealed")? < self.field::<u64>("released")?
+            && self.field::<bool>("concealed")?)
+    }
+
+    pub(crate) fn is_research_policy(&self) -> bool {
+        self.kind == Kind::Policy && self.scope == RESEARCH_POLICY
+    }
+
     pub(crate) fn role_keys(&self) -> Result<RoleKeys> {
         unique_json::sets(self.raw_field("keys")?).context("invalid keys")
     }
@@ -323,18 +356,20 @@ impl Document {
             .with_context(|| format!("missing {role}"))
     }
 
+    pub(crate) fn optional_link(&self, role: &str) -> Result<Option<&Link>> {
+        let mut edges = self.links(role);
+        let edge = edges.next();
+        ensure!(edges.next().is_none(), "ambiguous {role}");
+        Ok(edge)
+    }
     pub(crate) fn optional(&self, role: &str) -> Result<Option<Id>> {
-        let mut r = self.roles(role);
-        let id = r.next();
-        ensure!(r.next().is_none(), "ambiguous {role}");
-        Ok(id)
+        Ok(self.optional_link(role)?.map(|e| e.target))
     }
     /// A single optional binding with no selector or parameter name.
     pub(crate) fn unqualified(&self, role: &str) -> Result<Option<Id>> {
-        let mut edges = self.inputs.iter().filter(|e| e.role == role);
-        let edge = edges.next();
+        let edge = self.optional_link(role)?;
         ensure!(
-            edges.next().is_none() && edge.is_none_or(|e| e.qualifier.is_empty()),
+            edge.is_none_or(|e| e.qualifier.is_empty()),
             "ambiguous {role}"
         );
         Ok(edge.map(|e| e.target))
@@ -345,6 +380,21 @@ impl Document {
         self.fields
             .get(key)
             .with_context(|| format!("missing {key}"))
+    }
+
+    /// Resolve a field path without converting object keys to array indices.
+    pub fn field_at(&self, path: &[FieldPart]) -> Option<&Value> {
+        let (FieldPart::Key(first), tail) = path.split_first()? else {
+            return None;
+        };
+        let mut value = self.fields.get(first)?;
+        for part in tail {
+            value = match part {
+                FieldPart::Key(key) => value.as_object()?.get(key)?,
+                FieldPart::Index(i) => value.as_array()?.get(*i)?,
+            };
+        }
+        Some(value)
     }
 
     /// Serde buffers tagged enums in a format that cannot carry i128.
@@ -359,11 +409,18 @@ impl Document {
         &'a self,
         key: &str,
     ) -> Result<T> {
+        self.optional_field(key).map(Option::unwrap_or_default)
+    }
+
+    /// Missing and present-but-invalid fields always have distinct outcomes.
+    pub(crate) fn optional_field<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        key: &str,
+    ) -> Result<Option<T>> {
         self.fields
             .get(key)
             .map(T::deserialize)
             .transpose()
-            .map(Option::unwrap_or_default)
             .with_context(|| format!("invalid {key}"))
     }
 
@@ -373,15 +430,18 @@ impl Document {
     }
 }
 pub fn link(role: &str, target: Id) -> Link {
+    qualified_link(role, "", target)
+}
+
+/// Bind a name or locator to one use of a target, preserving its exact text.
+pub fn qualified_link(role: &str, qualifier: impl Into<String>, target: Id) -> Link {
     Link {
         role: role.into(),
         target,
-        qualifier: String::new(),
+        qualifier: qualifier.into(),
     }
 }
 json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub(crate) struct Access {
         version: u8,
         purposes: Vec<String>,
@@ -424,15 +484,16 @@ pub(crate) enum AccessUse<'a> {
     ReviewRead,
 }
 
-impl AccessUse<'_> {
-    pub(crate) fn permits(self, bytes: &[u8]) -> bool {
-        allows(
-            bytes,
-            match self {
-                Self::Purpose(name) => name,
-                Self::ReviewRead => "read",
-            },
-        )
+impl<'a> AccessUse<'a> {
+    pub(crate) fn accepts_point(self) -> bool {
+        matches!(self, Self::Purpose("read"))
+    }
+
+    pub(crate) fn purpose(self) -> &'a str {
+        match self {
+            Self::Purpose(name) => name,
+            Self::ReviewRead => "read",
+        }
     }
 }
 

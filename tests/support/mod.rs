@@ -7,9 +7,9 @@ pub mod proof;
 use anyhow::Result;
 use fixture::Investigation;
 use naome_protocol::{
-    evaluation::{Query, Standing, assess},
+    evaluation::{Check, Impact, OpenTaskKey, Query, Receipt, Standing, assess},
     profile::{Document, Kind, Link},
-    review::{RejectionCode, ReviewRequest, ReviewRow},
+    review::{RejectionCode, Review, ReviewRequest, ReviewRow},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -31,6 +31,37 @@ pub fn scoped<'a>(
 }
 
 #[track_caller]
+pub fn assert_task(receipt: &Receipt, matches: impl FnMut(&OpenTaskKey) -> bool) {
+    assert!(receipt.open_tasks.keys().any(matches), "{receipt:?}");
+}
+
+#[track_caller]
+pub fn assert_check(receipt: &Receipt, matches: impl FnMut(&Check) -> bool) {
+    assert!(receipt.checks.iter().any(matches), "{receipt:?}");
+}
+
+#[track_caller]
+pub fn assert_obligation(receipt: &Receipt, fragment: &str) {
+    let obligations = receipt.obligations();
+    assert!(
+        obligations.iter().any(|message| message.contains(fragment)),
+        "missing {fragment:?} in {obligations:?}"
+    );
+}
+
+#[track_caller]
+pub fn assert_impact(impact: &Impact, kind: &str, target: Id, expected: bool) {
+    assert_eq!(
+        impact
+            .by_kind
+            .get(kind)
+            .is_some_and(|ids| ids.contains(&target)),
+        expected,
+        "{kind} {target} in {impact:?}"
+    );
+}
+
+#[track_caller]
 pub fn assert_rejected(row: &ReviewRow, code: RejectionCode) {
     assert_eq!(
         row.rejection.as_ref().map(|r| r.code),
@@ -39,20 +70,20 @@ pub fn assert_rejected(row: &ReviewRow, code: RejectionCode) {
     );
 }
 
+/// Ordered receipt IDs of eligible rows, regardless of the scientific verdict.
+pub fn accepted_receipts(review: &Review) -> Vec<Id> {
+    review
+        .rows
+        .iter()
+        .filter(|row| row.rejection.is_none())
+        .map(|row| row.receipt)
+        .collect()
+}
+
 #[track_caller]
 pub fn assert_verified(db: &Archive, request: &ReviewRequest, expected: &[Id]) -> Result<()> {
     let report = db.review_evidence(request)?;
-    assert_eq!(
-        report
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        expected,
-        "{:?}",
-        report.rows
-    );
+    assert_eq!(accepted_receipts(&report), expected, "{:?}", report.rows);
     Ok(())
 }
 
@@ -96,7 +127,7 @@ pub fn bind_witnesses(receipt: &mut Document) -> Result<()> {
         at..at,
         sources
             .into_iter()
-            .map(|s| named("source-witness", &s.source.to_string(), s.record)),
+            .map(|s| named("source-witness", s.source.to_string(), s.record)),
     );
     Ok(())
 }
@@ -108,51 +139,43 @@ pub fn with_argument(query: &Query, argument: Id) -> Query {
     }
 }
 
-/// Commands with an explicit database and JSON on standard output.
 #[cfg(feature = "cli")]
-pub fn run_json(
-    root: &std::path::Path,
-    db: impl AsRef<std::ffi::OsStr>,
-    args: &[&str],
-) -> Result<Value> {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
-        .current_dir(root)
-        .arg("--db")
-        .arg(db)
-        .args(args)
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
+pub mod cli;
+#[cfg(feature = "cli")]
+pub use cli::run_json;
 
-pub fn review_case(feature: Id, receipt: Id, partition: &str) -> naome_protocol::review::Case {
+pub fn review_case(input: Id, receipt: Id, group: &str) -> naome_protocol::review::Case {
     naome_protocol::review::Case {
-        features: vec![feature],
+        inputs: vec![input],
         receipt,
         origin: "synthetic".into(),
         condition: None,
         origin_attestations: Default::default(),
-        partition: partition.into(),
+        group: Some(group.into()),
+    }
+}
+
+pub fn commitment(cutoff: Id, plan: Option<Id>) -> naome_protocol::review::Commitment {
+    naome_protocol::review::Commitment {
+        cutoff,
+        plan,
+        bindings: Vec::new(),
+        concealed_roles: Default::default(),
     }
 }
 
 pub fn review_request(
-    feature_cutoff: Id,
+    cutoff: Id,
     horizon: Id,
     policy: Id,
     cases: Vec<naome_protocol::review::Case>,
 ) -> ReviewRequest {
     ReviewRequest {
-        feature_cutoff,
+        commitment: Some(commitment(cutoff, None)),
         horizon,
         policy,
         cases,
         standing: Default::default(),
-        forecast_plan: None,
         independent_roles: Default::default(),
     }
 }
@@ -177,13 +200,7 @@ pub fn definition(db: &Archive, name: &str, body: Value, mut links: Vec<Link>) -
     )
 }
 
-pub fn named(role: &str, qualifier: &str, target: Id) -> Link {
-    Link {
-        role: role.into(),
-        qualifier: qualifier.into(),
-        target,
-    }
-}
+pub use naome_protocol::profile::qualified_link as named;
 
 /// A study that designates a single cell by its row in a fixed column.
 pub struct Cells {

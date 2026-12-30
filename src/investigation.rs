@@ -1,23 +1,23 @@
-//! Record proposed plans without choosing or carrying them out.
+//! Generate proposals and reproduce the decisions made between observations.
+mod workflow;
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, link},
+    profile::{link, qualified_link},
     store::{Archive, ReadBudget},
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::BTreeSet;
+pub(crate) use workflow::Pending;
+pub use workflow::{
+    Adoption, Allocation, ResearchEvent, ResearchResult, ResearchState, ResearchStep, ResearchTrace,
+};
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// Run a generator on one question and any explicitly bound observations.
     /// No list of candidate experiments is needed.
-    #[derive(Debug, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug)]
     pub struct ProposalRequest {
         pub question: Id,
         pub generator: Id,
-        #[serde(default, deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(default, deserialize_with = "unique_json::named")]
         pub inputs: std::collections::BTreeMap<String, Id>,
         pub limit: usize,
         pub budget: usize,
@@ -47,8 +47,8 @@ impl Archive {
             Problem::Limit
         );
         self.with_writer(|| {
-            let inventory = self.inventory_reader(head)?;
-            let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
+            let inventory = self.inventory(head)?;
+            let mut bytes = ReadBudget::standard();
             let grants = inventory
                 .read_bounded(policy, &mut bytes)
                 .context(Problem::Unavailable(policy))?;
@@ -65,10 +65,8 @@ impl Archive {
                 Problem::InvalidProposals(request.generator)
             );
             let (plans, calculation) = science::generate_plans(
-                science::Inputs {
-                    docs: &docs,
-                    reader: Some(&mut (&inventory, &mut bytes)),
-                },
+                &docs,
+                &mut (&inventory, &mut bytes),
                 &grants,
                 question,
                 request,
@@ -80,9 +78,7 @@ impl Archive {
                 link("snapshot", inventory.deposit_manifest()?),
             ];
             for (name, &id) in &request.inputs {
-                let mut edge = link("input", id);
-                edge.qualifier = name.clone();
-                links.push(edge);
+                links.push(qualified_link("input", name, id));
             }
             let mut fields = json!({
                 "method": "generate-plans",

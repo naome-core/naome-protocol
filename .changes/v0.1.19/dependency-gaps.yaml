@@ -1,0 +1,5 @@
+kind: upgrade
+body: The Rust dependency closure and explain now identify step and depth limits separately, including when both stop the same input. Missing, unreadable and restricted inputs share one reason.
+custom:
+  area: Dependency traversal
+  action: Read each Closure.frontier or dependencies.frontier value as an array of step_budget, depth_limit or unavailable_input codes. Replace comparisons against display strings. Receipt frontier IDs are unchanged.

@@ -8,34 +8,70 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_DEPTH: usize = 48;
 pub(crate) const MAX_TERMS: usize = 500_000;
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct Id {
-    suite: u8,
-    class: u8,
-    digest: [u8; 32],
+/// The decoder stopped at a published wire bound before reaching a verdict.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodeLimit {
+    #[error("byte budget exhausted")]
+    Bytes,
+    #[error("decoder budget exhausted")]
+    Depth,
+    #[error("decoder budget exhausted")]
+    Terms,
 }
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct Id([u8; Id::PACKED_LEN]);
+
+/// A set of full identifiers in canonical order, as used in pinned inventories and receipts.
+pub type IdSet = std::collections::BTreeSet<Id>;
 
 #[derive(thiserror::Error, Debug)]
 #[error("identity mismatch for {0}")]
-pub(crate) struct IdentityMismatch(Id);
+pub(crate) struct IdentityMismatch(pub(crate) Id);
 
 impl Id {
-    fn new(suite: u8, class: u8, tag: &[u8], bytes: &[u8]) -> Self {
+    pub(crate) const TEXT_LEN: usize = 68;
+    pub(crate) const PACKED_LEN: usize = 33;
+
+    pub(crate) fn from_text(text: &[u8]) -> Option<Self> {
+        let [b'1', b':', class @ (b'0' | b'1'), b':', hex @ ..] = text else {
+            return None;
+        };
+        let mut digest = [0; 32];
+        hex::decode_to_slice(hex, &mut digest).ok()?;
+        (!hex.iter().any(u8::is_ascii_uppercase)).then(|| Self::from_digest(class - b'0', &digest))
+    }
+
+    fn new(class: u8, tag: &[u8], bytes: &[u8]) -> Self {
         let mut hash = Sha256::new();
         hash.update(tag);
         hash.update([0]);
         hash.update(bytes);
-        Self {
-            suite,
-            class,
-            digest: hash.finalize().into(),
-        }
+        Self::from_digest(class, &hash.finalize().into())
+    }
+
+    fn from_digest(class: u8, digest: &[u8; 32]) -> Self {
+        let mut bytes = [class; Self::PACKED_LEN];
+        bytes[1..].copy_from_slice(digest);
+        Self(bytes)
+    }
+
+    /// The catalog and page dictionary use the same order as the canonical
+    /// IDs. Only suite 1 is admitted. Every byte of the digest is retained.
+    pub(crate) fn packed(&self) -> &[u8; Self::PACKED_LEN] {
+        &self.0
+    }
+
+    pub(crate) fn unpack(bytes: &[u8]) -> Result<Self> {
+        let (&class, digest) = bytes.split_first().context("empty reference")?;
+        Self::checked_reference(1, class.into(), digest)
     }
     pub fn record(bytes: &[u8]) -> Self {
-        Self::new(1, 0, b"REP-record", bytes)
+        Self::new(0, b"REP-record", bytes)
     }
     pub fn blob(bytes: &[u8]) -> Self {
-        Self::new(1, 1, b"REP-blob", bytes)
+        Self::new(1, b"REP-blob", bytes)
     }
     /// Compute the ordinary blob ID incrementally, without retaining the file.
     pub fn read_blob_id(mut reader: impl std::io::Read) -> Result<Self> {
@@ -44,17 +80,13 @@ impl Id {
         Ok(Self::from_blob_digest(hash.finalize().into()))
     }
     pub fn blob_digest(self) -> Option<[u8; 32]> {
-        (self.class == 1).then_some(self.digest)
+        (!self.is_record()).then_some(*self.reference_parts().2)
     }
     pub fn from_blob_digest(digest: [u8; 32]) -> Self {
-        Self {
-            suite: 1,
-            class: 1,
-            digest,
-        }
+        Self::from_digest(1, &digest)
     }
     pub fn is_record(self) -> bool {
-        self.class == 0
+        self.0[0] == 0
     }
     pub fn verify(self, bytes: &[u8]) -> Result<()> {
         let actual = if self.is_record() {
@@ -67,9 +99,10 @@ impl Id {
     }
     fn cbor(self, out: &mut Vec<u8>) {
         header(4, 3, out);
-        header(0, self.suite.into(), out);
-        header(0, self.class.into(), out);
-        cbor_string(2, &self.digest, out);
+        let (suite, class, digest) = self.reference_parts();
+        header(0, suite.into(), out);
+        header(0, class.into(), out);
+        cbor_string(2, digest, out);
     }
     fn read(t: Term) -> Result<Self> {
         let [Term::Uint(s), Term::Uint(c), Term::Bytes(d)] = t.fields("invalid reference")? else {
@@ -78,49 +111,33 @@ impl Id {
         Self::checked_reference(s, c, &d)
     }
     pub(crate) fn reference_parts(&self) -> (u8, u8, &[u8; 32]) {
-        (self.suite, self.class, &self.digest)
+        (1, self.0[0], self.0.last_chunk().unwrap())
     }
     pub(crate) fn checked_reference(suite: u64, class: u64, digest: &[u8]) -> Result<Self> {
         ensure!(
             matches!((suite, class), (1, 0) | (1, 1)),
             "unknown reference suite or class"
         );
-        Ok(Self {
-            suite: suite as u8,
-            class: class as u8,
-            digest: digest.try_into().context("invalid digest length")?,
-        })
+        Ok(Self::from_digest(
+            class as u8,
+            digest.try_into().context("invalid digest length")?,
+        ))
     }
 }
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut encoded = [0; 64];
-        hex::encode_to_slice(self.digest, &mut encoded).map_err(|_| fmt::Error)?;
+        let (suite, class, digest) = self.reference_parts();
+        hex::encode_to_slice(digest, &mut encoded).map_err(|_| fmt::Error)?;
         let digest = std::str::from_utf8(&encoded).map_err(|_| fmt::Error)?;
-        write!(f, "{}:{}:{digest}", self.suite, self.class)
+        write!(f, "{suite}:{class}:{digest}")
     }
 }
 impl FromStr for Id {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        let mut digest = [0; 32];
-        ensure!(s.len() == 4 + 2 * digest.len(), "invalid identifier length");
-        let mut parts = s.split(':');
-        let suite_text = parts.next().context("missing suite")?;
-        let suite = suite_text.parse()?;
-        let class_text = parts.next().context("missing class")?;
-        let class = class_text.parse()?;
-        let encoded = parts.next().context("missing digest")?;
-        hex::decode_to_slice(encoded, &mut digest)?;
-        let id = Self::checked_reference(suite, class, &digest)?;
-        ensure!(
-            suite_text.len() == 1
-                && class_text.len() == 1
-                && parts.next().is_none()
-                && !encoded.bytes().any(|byte| byte.is_ascii_uppercase()),
-            "noncanonical identifier"
-        );
-        Ok(id)
+        ensure!(s.len() == Self::TEXT_LEN, "invalid identifier length");
+        Self::from_text(s.as_bytes()).context("noncanonical identifier")
     }
 }
 impl Serialize for Id {
@@ -193,7 +210,7 @@ impl Term {
         out
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        ensure!(bytes.len() <= MAX_BYTES, "byte budget exhausted");
+        ensure!(bytes.len() <= MAX_BYTES, DecodeLimit::Bytes);
         let mut left = MAX_TERMS;
         let mut input = bytes;
         let mut canonical = true;
@@ -228,26 +245,23 @@ fn cbor_string(major: u8, bytes: &[u8], out: &mut Vec<u8>) {
     header(major, bytes.len() as u64, out);
     out.extend_from_slice(bytes);
 }
-fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-    let (a, b) = input.split_at_checked(n).context("truncated CBOR")?;
-    *input = b;
-    Ok(a)
-}
 fn read_cbor(
     input: &mut &[u8],
     depth: usize,
     left: &mut usize,
     canonical: &mut bool,
 ) -> Result<Term> {
-    ensure!(depth <= MAX_DEPTH && *left > 0, "decoder budget exhausted");
+    ensure!(depth <= MAX_DEPTH, DecodeLimit::Depth);
+    ensure!(*left > 0, DecodeLimit::Terms);
     *left -= 1;
-    let tag = take(input, 1)?[0];
+    let mut take = |n| input.split_off(..n).context("truncated CBOR");
+    let tag = take(1)?[0];
     let n = match tag & 31 {
         v @ 0..=23 => u64::from(v),
         v @ 24..=27 => {
             let mut buf = [0; 8];
             let count = argument_bytes(v);
-            buf[8 - count..].copy_from_slice(take(input, count)?);
+            buf[8 - count..].copy_from_slice(take(count)?);
             let value = u64::from_be_bytes(buf);
             // Defer this error until structural validation and trailing bytes.
             *canonical &= v == argument_code(value);
@@ -260,11 +274,11 @@ fn read_cbor(
     }
     let len = usize::try_from(n)?;
     match tag >> 5 {
-        2 => Ok(Term::Bytes(take(input, len)?.to_vec())),
-        3 => Ok(Term::Text(std::str::from_utf8(take(input, len)?)?.into())),
+        2 => Ok(Term::Bytes(take(len)?.to_vec())),
+        3 => Ok(Term::Text(std::str::from_utf8(take(len)?)?.into())),
         4 => {
             ensure!(len <= input.len(), "truncated array");
-            ensure!(len <= *left, "decoder budget exhausted");
+            ensure!(len <= *left, DecodeLimit::Terms);
             Ok(Term::Array(
                 (0..len)
                     .map(|_| read_cbor(input, depth + 1, left, canonical))

@@ -1,0 +1,5 @@
+kind: upgrade
+body: Question views retain relation_unknown and report distinct science problem codes and charged interpreter operations. A caller can distinguish a step shortage from an invalid value, missing evidence or a policy restriction without receiving protected identifiers.
+custom:
+  area: Question views
+  action: Read relation_problems and relation_operations alongside coverage_reasons. Follow next_action before retrying. Update Rust QuestionView literals and exhaustive patterns for the two added fields. Use Problem::kind to classify a scientific failure without its input ID.

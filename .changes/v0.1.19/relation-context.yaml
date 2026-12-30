@@ -1,0 +1,4 @@
+kind: change
+body: Relations can now read typed fields through premise links and compare complete sets of sources, optionally restricted to an earlier inventory. Missing evidence leaves the comparison open.
+custom:
+  area: Scientific relations

@@ -1,0 +1,4 @@
+kind: change
+body: Rust callers can construct a link with a field name, argument label or source locator using profile::qualified_link(role, qualifier, target). The link retains the exact qualifier and target.
+custom:
+  area: Research records

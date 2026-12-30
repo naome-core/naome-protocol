@@ -1,0 +1,3 @@
+This release changes the archive format and CLI responses. Version 0.1.19 rejects v0.1.18 archives, including extracted copies. There is no migration. Keep the matching reader for each existing archive.
+
+Agents can search for evidence, trace joint method use and follow corrections across snapshots. They can record and replay research decisions, revise a question using existing evidence and independently check a proposed method before adopting it. The CLI reports the outcome and next step of each request.

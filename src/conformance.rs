@@ -1,26 +1,23 @@
 mod witnesses;
 use witnesses::{ExpectedNotice, ExpectedReview};
 
+use crate::prelude::*;
 use crate::{
     evaluation::{
         Check, OpenTaskKey, Query, ReadInventory, Receipt, ReceiptBranch, SourceUse, Standing,
         Status, WarrantBasis, assess_with_inventory, validate_query,
     },
     store::Archive,
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde::{Serializer, ser::SerializeMap};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::VecDeque,
     fs::File,
     io::{Read, Write},
     path::Path,
 };
 
-crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
     pub struct Case {
         pub family: String,
         pub archive: String,
@@ -30,9 +27,21 @@ crate::profile::unique_json::json_object! {
 }
 
 impl Case {
-    fn validate(&self, pin: Id) -> Result<()> {
-        ensure!(!self.family.trim().is_empty(), "empty case family");
-        ensure!(self.head == pin, "inconsistent suite archive pin");
+    fn validate(&self, id: &str, pin: Id) -> Result<()> {
+        ensure!(
+            !self.family.trim().is_empty(),
+            SuiteFailure::EmptyCaseFamily {
+                case: id.to_owned()
+            }
+        );
+        ensure!(
+            self.head == pin,
+            SuiteFailure::ConflictingSuitePins {
+                archive: self.archive.clone(),
+                expected_head: pin,
+                actual_head: self.head,
+            }
+        );
         validate_archive_name(&self.archive)?;
         validate_query(&self.query)
     }
@@ -41,9 +50,7 @@ impl Case {
 /// A conformance document keyed by case name. Duplicate names make an input ambiguous.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
-pub struct CaseMap<T>(
-    #[serde(deserialize_with = "crate::profile::unique_json::named")] BTreeMap<String, T>,
-);
+pub struct CaseMap<T>(#[serde(deserialize_with = "unique_json::named")] BTreeMap<String, T>);
 
 impl<T> Default for CaseMap<T> {
     fn default() -> Self {
@@ -88,17 +95,15 @@ impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
 }
 
 pub type Cases = CaseMap<Case>;
-crate::profile::unique_json::json_object! {
+json_object! {
     /// An independently specified observation in the checks for one submitted argument.
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     struct RequiredCheck {
         argument: Id,
         test: String,
         status: Status,
         inputs: Vec<Id>,
         /// Scientific values this check contributes to its argument's branch range.
-        #[serde(serialize_with = "crate::profile::unique_json::sorted_fields")]
+        #[serde(serialize_with = "unique_json::sorted_fields")]
         branches: Vec<ReceiptBranch>,
     }
 }
@@ -109,13 +114,13 @@ impl RequiredCheck {
     }
 }
 
-crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
     struct ExpectedArgument {
         id: Id,
-        method: String,
-        basis: WarrantBasis,
+        #[serde(deserialize_with = "Option::deserialize")]
+        method: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        basis: Option<WarrantBasis>,
         result: Option<Standing>,
         #[serde(default)]
         conditional_result: Option<Standing>,
@@ -129,29 +134,27 @@ crate::profile::unique_json::json_object! {
         report_cases_checked: bool,
         source_required: bool,
         /// Adjudicated citations. When citations are optional, a report may name any subset.
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         sources: BTreeSet<SourceUse>,
         /// Required scientific tests that passed without a citation.
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         uncited_required_tests: BTreeSet<String>,
         applicable_notices: Vec<ExpectedNotice>,
         reviews: Vec<ExpectedReview>,
     }
 }
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// The adjudicated expectations for one case in a suite key.
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub struct ExpectedEvidence {
         verdict: String,
         head: Id,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        visible_notices: BTreeSet<Id>,
-        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-        notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
+        #[serde(deserialize_with = "unique_json::set")]
+        visible_notices: IdSet,
+        #[serde(deserialize_with = "unique_json::sets")]
+        notice_classifications: BTreeMap<Id, IdSet>,
         checks: Vec<RequiredCheck>,
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        #[serde(deserialize_with = "unique_json::set")]
         tasks: BTreeSet<OpenTaskKey>,
         arguments: Vec<ExpectedArgument>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,10 +162,103 @@ crate::profile::unique_json::json_object! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         judgment: Option<crate::science::Judgment>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         interpretations: BTreeMap<String, crate::science::Judgment>,
     }
 }
+
+/// First disagreement for one submitted case in the receiver's verification order.
+/// Indices refer to the submitted check array. Task keys exclude display messages.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum EvidenceFailure {
+    IncompleteHorizon,
+    ExaminedArgumentsMismatch,
+    QueryMismatch,
+    InvalidArgumentRanges,
+    InvalidInterpretation,
+    JudgmentMismatch,
+    InterpretationMismatch,
+    MissingDependency,
+    UnexpectedCheck {
+        index: usize,
+        test: String,
+    },
+    MissingCheck {
+        argument: Id,
+        test: String,
+        status: Status,
+    },
+    EmptyTaskMessage,
+    OpenTasksMismatch {
+        missing: Vec<OpenTaskKey>,
+        unexpected: Vec<OpenTaskKey>,
+    },
+    ArgumentMismatch {
+        argument: Id,
+    },
+    SourceMismatch {
+        argument: Id,
+    },
+    ClaimStandingMismatch,
+    BranchCountMismatch {
+        argument: Option<Id>,
+    },
+    BranchMismatch {
+        argument: Id,
+    },
+    NoticeClassificationMismatch,
+    NoticesMismatch,
+    InvalidNoticeExclusion {
+        argument: Id,
+    },
+    InvalidNoticeAuthority {
+        notice: Id,
+    },
+    ReviewMismatch {
+        argument: Id,
+    },
+    UnexpectedWitnessCheck,
+}
+
+/// Match a distinct witness to each obligation. A prior match can move to
+/// another slot along an augmenting path. Only change the assignment on
+/// success, without recursion on caller-supplied data.
+fn assign<T: Copy>(
+    item: T,
+    assigned: &mut [Option<T>],
+    accepts: impl Fn(usize, T) -> bool,
+) -> bool {
+    // Independent checks usually fill a vacant slot without scratch storage.
+    if let Some(slot) = (0..assigned.len()).find(|&i| assigned[i].is_none() && accepts(i, item)) {
+        assigned[slot] = Some(item);
+        return true;
+    }
+    let mut queue = VecDeque::from([(item, None)]);
+    let mut path = vec![None; assigned.len()];
+    while let Some((candidate, previous)) = queue.pop_front() {
+        for slot in 0..assigned.len() {
+            if path[slot].is_some() || !accepts(slot, candidate) {
+                continue;
+            }
+            path[slot] = Some((candidate, previous));
+            if let Some(displaced) = assigned[slot] {
+                queue.push_back((displaced, Some(slot)));
+                continue;
+            }
+            let mut next = Some(slot);
+            while let Some(current) = next {
+                let (observation, parent) = path[current].unwrap();
+                assigned[current] = Some(observation);
+                next = parent;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+use EvidenceFailure::*;
 
 impl ExpectedEvidence {
     fn evidence_failure(
@@ -170,10 +266,12 @@ impl ExpectedEvidence {
         id: &str,
         case: &Case,
         entry: &CaseReceipt,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<EvidenceFailure>> {
         ensure!(
             !self.checks.is_empty(),
-            "case {id} lacks adjudicated evidence"
+            SuiteFailure::MissingExpectedChecks {
+                case: id.to_owned()
+            }
         );
         let receipt = &entry.receipt;
         // An answer key can list the contributions in any order. Resolve it
@@ -186,7 +284,9 @@ impl ExpectedEvidence {
             .collect::<Vec<_>>();
         ensure!(
             order.len() == self.arguments.len() && positions.is_empty(),
-            "case {id} lacks adjudicated argument contributions"
+            SuiteFailure::InvalidExpectedArguments {
+                case: id.to_owned()
+            }
         );
         let examined = receipt.argument_evidence.iter().map(|arg| &arg.argument);
         Ok(
@@ -194,148 +294,105 @@ impl ExpectedEvidence {
                 || !receipt.frontier.is_empty()
                 || !receipt.notice_scan_complete()
             {
-                Some("incomplete evidence horizon".into())
+                Some(IncompleteHorizon)
             } else if !examined.eq(case.query.arguments.iter()) {
-                Some("examined arguments differ from the query".into())
+                Some(ExaminedArgumentsMismatch)
             } else if entry.head != case.head
                 || entry.head != self.head
                 || entry.query != case.query
-                || ![case.query.target, case.query.policy]
-                    .iter()
-                    .all(|id| receipt.dependencies.contains(id))
+                || !receipt.dependencies.contains(&case.query.target)
+                || !receipt.dependencies.contains(&case.query.policy)
             {
-                Some("wrong snapshot or assessment query".into())
-            } else if let Err(error) = receipt
-                .validate_argument_ranges()
-                .and_then(|_| receipt.validate_interpretations())
-            {
-                Some(error.to_string())
+                Some(QueryMismatch)
+            } else if receipt.validate_argument_ranges().is_err() {
+                Some(InvalidArgumentRanges)
+            } else if receipt.validate_interpretations().is_err() {
+                Some(InvalidInterpretation)
             } else if receipt.judgment != self.judgment {
-                Some("primary scientific judgment differs from the key".into())
+                Some(JudgmentMismatch)
             } else if receipt.synthesis != self.synthesis
                 || receipt.interpretations != self.interpretations
             {
-                Some("scientific interpretation differs from the key".into())
+                Some(InterpretationMismatch)
             } else {
-                self.check_failure(receipt)
-                    .or_else(|| self.branch_failure(receipt))
-                    .or_else(|| self.obligation_failure(receipt))
-                    .or_else(|| self.argument_failure(receipt, &order))
+                self.contributions(receipt, &order).err()
             },
         )
     }
 
-    fn check_failure(&self, receipt: &Receipt) -> Option<String> {
-        if receipt
-            .checks
-            .iter()
-            .flat_map(|c| &c.inputs)
+    fn checked_witnesses<'a>(
+        &self,
+        receipt: &'a Receipt,
+    ) -> Result<Vec<Option<&'a Check>>, EvidenceFailure> {
+        let inputs = receipt.checks.iter().flat_map(|c| &c.inputs);
+        let arguments = receipt.argument_evidence.iter().map(|arg| &arg.argument);
+        if inputs
+            .chain(arguments)
             .any(|id| !receipt.dependencies.contains(id))
-            || receipt
-                .argument_evidence
-                .iter()
-                .any(|arg| !receipt.dependencies.contains(&arg.argument))
         {
-            return Some("missing check or argument dependency".into());
+            return Err(MissingDependency);
         }
 
         // Each obligation needs a distinct observation. An observation can meet
         // several input subsets, so its first possible assignment is provisional.
         let mut assigned = vec![None; self.checks.len()];
-        for (index, check) in receipt.checks.iter().enumerate() {
-            if !self.checks.iter().any(|required| required.concerns(check)) {
-                continue;
+        let mut witnesses = Vec::with_capacity(receipt.checks.len());
+        for (index, (owner, check)) in receipt.attributed_checks().enumerate() {
+            let mut witness = witnesses::witness_check(check).then_some(check);
+            if self.checks.iter().any(|required| required.concerns(check)) {
+                let unexpected = || UnexpectedCheck {
+                    index,
+                    test: check.test.clone(),
+                };
+                let arg = owner.ok_or_else(unexpected)?;
+                if !assign(check, &mut assigned, |slot, candidate| {
+                    let required = &self.checks[slot];
+                    required.argument == arg.argument
+                        && required.status == candidate.status
+                        && required.concerns(candidate)
+                }) {
+                    return Err(unexpected());
+                }
+                if self.local_test(arg.method.as_deref(), &check.inputs) {
+                    witness = None;
+                }
             }
-            // validate_argument_ranges established disjoint, ordered check ranges.
-            let evidence = &receipt.argument_evidence;
-            let position = evidence.partition_point(|arg| arg.checks.end <= index);
-            if !evidence.get(position).is_some_and(|arg| {
-                arg.checks.start <= index
-                    && self.assign_check(arg.argument, &receipt.checks, index, &mut assigned)
-            }) {
-                return Some(format!(
-                    "unexpected or contradictory '{}' check",
-                    check.test
-                ));
-            }
+            witnesses.push(witness);
         }
-        assigned.iter().position(Option::is_none).map(|index| {
+        if let Some(index) = assigned.iter().position(Option::is_none) {
             let check = &self.checks[index];
-            format!(
-                "missing {:?} check '{}' for argument {}",
-                check.status, check.test, check.argument
-            )
-        })
-    }
-
-    /// Find an augmenting path within one argument. Only update the matching
-    /// after reaching a free slot, without recursing on caller-supplied data.
-    fn assign_check(
-        &self,
-        argument: Id,
-        checks: &[Check],
-        index: usize,
-        assigned: &mut [Option<usize>],
-    ) -> bool {
-        let mut queue = VecDeque::from([(index, None)]);
-        let mut path = vec![None; assigned.len()];
-        while let Some((candidate, previous)) = queue.pop_front() {
-            let check = &checks[candidate];
-            for (slot, required) in self.checks.iter().enumerate() {
-                if path[slot].is_some()
-                    || required.argument != argument
-                    || required.status != check.status
-                    || !required.concerns(check)
-                {
-                    continue;
-                }
-                path[slot] = Some((candidate, previous));
-                if let Some(displaced) = assigned[slot] {
-                    queue.push_back((displaced, Some(slot)));
-                    continue;
-                }
-                let mut next = Some(slot);
-                while let Some(current) = next {
-                    let (observation, parent) = path[current].unwrap();
-                    assigned[current] = Some(observation);
-                    next = parent;
-                }
-                return true;
-            }
+            return Err(MissingCheck {
+                argument: check.argument,
+                test: check.test.clone(),
+                status: check.status,
+            });
         }
-        false
+        Ok(witnesses)
     }
 
-    fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
+    fn contributions(&self, receipt: &Receipt, order: &[usize]) -> Result<(), EvidenceFailure> {
+        let mut witnesses = self.checked_witnesses(receipt)?;
+        self.validate_branches(receipt)?;
         let tasks = &receipt.open_tasks;
         if tasks.values().any(|message| message.trim().is_empty()) {
-            return Some("a structured open task has no display message".into());
+            return Err(EmptyTaskMessage);
         }
-        if tasks.keys().eq(self.tasks.iter()) {
-            return None;
+        if !tasks.keys().eq(self.tasks.iter()) {
+            let absent = |key: &&OpenTaskKey| !tasks.contains_key(*key);
+            let extra = |key: &&OpenTaskKey| !self.tasks.contains(*key);
+            return Err(OpenTasksMismatch {
+                missing: self.tasks.iter().filter(absent).cloned().collect(),
+                unexpected: tasks.keys().filter(extra).cloned().collect(),
+            });
         }
-        let missing: Vec<_> = self
-            .tasks
-            .iter()
-            .filter(|key| !tasks.contains_key(key))
-            .collect();
-        let extra: Vec<_> = tasks
-            .keys()
-            .filter(|key| !self.tasks.contains(key))
-            .collect();
-        Some(format!(
-            "open tasks differ: missing {missing:?}, unexpected {extra:?}"
-        ))
-    }
-
-    fn argument_failure(&self, receipt: &Receipt, order: &[usize]) -> Option<String> {
         let pairs = self
             .arguments
             .iter()
             .zip(order.iter().map(|&i| &receipt.argument_evidence[i]));
         for (expected, arg) in pairs.clone() {
-            if arg.method.as_deref() != Some(&expected.method)
-                || arg.basis != Some(expected.basis)
+            let argument = expected.id;
+            if arg.method != expected.method
+                || arg.basis != expected.basis
                 || arg.result != expected.result
                 || arg.conditional_result != expected.conditional_result
                 || arg.unconditional_delegated_conflict != expected.unconditional_delegated_conflict
@@ -343,11 +400,8 @@ impl ExpectedEvidence {
                 || arg.qualitative_only != expected.qualitative_only
                 || arg.report_cases_checked != expected.report_cases_checked
             {
-                return Some(format!(
-                    "wrong method, basis or standing for argument {}",
-                    expected.id
-                ));
-            };
+                return Err(ArgumentMismatch { argument });
+            }
             let sources_match = if expected.source_required {
                 arg.sources == expected.sources
             } else {
@@ -361,22 +415,19 @@ impl ExpectedEvidence {
                 })
                 || arg.uncited_required_tests != expected.uncited_required_tests
             {
-                return Some(format!(
-                    "wrong source evidence for argument {}",
-                    expected.id
-                ));
+                return Err(SourceMismatch { argument });
             }
         }
         if receipt
             .result
             .is_some_and(|result| receipt.claim_standing(None).ok() != Some(result))
         {
-            return Some("claim standing differs from its argument contributions".into());
+            return Err(ClaimStandingMismatch);
         }
-        self.witness_failure(receipt, pairs)
+        self.validate_witnesses(receipt, pairs, &mut witnesses)
     }
 
-    fn branch_failure(&self, receipt: &Receipt) -> Option<String> {
+    fn validate_branches(&self, receipt: &Receipt) -> Result<(), EvidenceFailure> {
         let mut expected = BTreeMap::<Id, Vec<&ReceiptBranch>>::new();
         for check in &self.checks {
             expected
@@ -385,36 +436,32 @@ impl ExpectedEvidence {
                 .extend(&check.branches);
         }
         if expected.values().map(Vec::len).sum::<usize>() != receipt.branches.len() {
-            return Some("wrong number of scientific branches".into());
+            return Err(BranchCountMismatch { argument: None });
         }
-        for entry in &receipt.argument_evidence {
-            let mut remaining = expected.remove(&entry.argument).unwrap_or_default();
-            let branches = &receipt.branches[entry.branches.clone()];
+        for view in receipt.arguments() {
+            let view = view.map_err(|_| InvalidArgumentRanges)?;
+            let argument = view.proof.argument;
+            let mut remaining = expected.remove(&argument).unwrap_or_default();
+            let branches = view.branches;
             if remaining.len() != branches.len() {
-                return Some(format!(
-                    "wrong branch count for argument {}",
-                    entry.argument
-                ));
+                return Err(BranchCountMismatch {
+                    argument: Some(argument),
+                });
             }
             for branch in branches {
                 let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
-                    return Some(format!(
-                        "wrong scientific branch for argument {}",
-                        entry.argument
-                    ));
+                    return Err(BranchMismatch { argument });
                 };
                 remaining.swap_remove(matched);
             }
         }
-        None
+        Ok(())
     }
 }
 /// Per-case expectations deserialized from the suite's adjudicated evidence key.
 pub type SuiteKey = CaseMap<ExpectedEvidence>;
 
-crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
     pub struct CaseReceipt {
         pub head: Id,
         pub query: Query,
@@ -423,15 +470,19 @@ crate::profile::unique_json::json_object! {
 }
 pub type Submissions = CaseMap<CaseReceipt>;
 
-/// Receiver-owned ceilings on the sum of the work requested by all suite cases.
+// Keep the flattened options from replacing the suite command's own help.
+#[cfg_attr(
+    doc,
+    doc = "Receiver-owned ceilings on the sum of the work requested by all suite cases."
+)]
 #[derive(clap::Args)]
 pub struct SuiteWork {
     /// Maximum evaluation steps for scans, arguments and selected syntheses,
     /// plus one per previous receipt or required notice.
-    #[arg(long, default_value_t = Self::default().max_total_steps)]
+    #[arg(long, default_value_t = Self::default().max_total_steps, add = crate::cli::Quantity::STEPS)]
     max_total_steps: u64,
     /// Maximum sum of declared evaluation byte budgets for all cases.
-    #[arg(long, default_value_t = Self::default().max_evaluation_bytes)]
+    #[arg(long, default_value_t = Self::default().max_evaluation_bytes, add = crate::cli::Quantity::BYTES)]
     max_evaluation_bytes: u64,
 }
 
@@ -443,9 +494,89 @@ impl Default for SuiteWork {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteDocument {
+    Evidence,
+    Submissions,
+}
+
+/// Structural failures precede grading. A disagreement on a valid input
+/// belongs to Grade, including the per-case evidence comparison.
+#[derive(thiserror::Error, Debug, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SuiteFailure {
+    #[error("empty conformance suite")]
+    EmptySuite,
+    #[error("case inventory mismatch")]
+    SuiteInventoryMismatch {
+        document: SuiteDocument,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        missing_case: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unexpected_case: Option<String>,
+    },
+    #[error("empty case family")]
+    EmptyCaseFamily { case: String },
+    #[error("unknown outcome")]
+    UnknownVerdict { case: String },
+    #[error("case {case} lacks adjudicated evidence")]
+    MissingExpectedChecks { case: String },
+    #[error("case {case} lacks adjudicated argument contributions")]
+    InvalidExpectedArguments { case: String },
+    #[error("expected a regular suite file")]
+    InvalidSuiteFile { file: String },
+    #[error("invalid archive name")]
+    InvalidSuiteArchiveName { archive: String },
+    #[error("inconsistent suite archive pin")]
+    ConflictingSuitePins {
+        archive: String,
+        expected_head: Id,
+        actual_head: Id,
+    },
+}
+
+fn check_inventory<T>(cases: &Cases, values: &CaseMap<T>, document: SuiteDocument) -> Result<()> {
+    // Report at most the first difference in each direction, in case order.
+    ensure!(
+        cases.keys().eq(values.keys()),
+        SuiteFailure::SuiteInventoryMismatch {
+            document,
+            missing_case: cases
+                .keys()
+                .find(|name| !values.contains_key(*name))
+                .cloned(),
+            unexpected_case: values
+                .keys()
+                .find(|name| !cases.contains_key(*name))
+                .cloned(),
+        }
+    );
+    Ok(())
+}
+
+/// The exhausted work or byte allowance. Individual archives have a fixed ceiling.
+#[derive(thiserror::Error, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteLimit {
+    #[error("suite exceeds --max-total-steps")]
+    TotalSteps,
+    #[error("suite exceeds --max-evaluation-bytes")]
+    EvaluationBytes,
+    #[error("suite exceeds --max-archive-bytes")]
+    ArchiveBytes,
+    #[error("archive exceeds the per-file byte limit")]
+    SingleArchiveBytes,
+    #[error("conformance report exceeds --max-bytes")]
+    ReportBytes,
+}
+
+pub(crate) const MAX_SINGLE_ARCHIVE_BYTES: u64 = 256 << 20;
+
 impl SuiteWork {
     fn admit(&self, cases: &Cases) -> Result<u64> {
-        ensure!(!cases.is_empty(), "empty conformance suite");
+        ensure!(!cases.is_empty(), SuiteFailure::EmptySuite);
         let mut steps = self.max_total_steps;
         let mut bytes = self.max_evaluation_bytes;
         for case in cases.values() {
@@ -455,12 +586,10 @@ impl SuiteWork {
                 .and_then(|steps| steps.checked_add(q.previous_receipts.len() as u64))
                 .and_then(|steps| steps.checked_add(q.required_notices.len() as u64))
                 .context("suite step charge overflow")?;
-            steps = steps
-                .checked_sub(charge)
-                .context("suite exceeds --max-total-steps")?;
+            steps = steps.checked_sub(charge).context(SuiteLimit::TotalSteps)?;
             bytes = bytes
                 .checked_sub(q.byte_limit as u64)
-                .context("suite exceeds --max-evaluation-bytes")?;
+                .context(SuiteLimit::EvaluationBytes)?;
         }
         Ok(steps)
     }
@@ -485,7 +614,9 @@ impl SuiteDirectory {
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
-            "invalid archive name"
+            SuiteFailure::InvalidSuiteArchiveName {
+                archive: name.to_owned()
+            }
         );
         Ok(())
     }
@@ -501,14 +632,21 @@ impl SuiteDirectory {
             .with_context(|| format!("opening suite file {name}"))?
             .into_std();
         let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "expected a regular suite file");
+        ensure!(
+            metadata.is_file(),
+            SuiteFailure::InvalidSuiteFile {
+                file: name.to_owned()
+            }
+        );
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
             ensure!(
                 metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                "unexpected reparse point in suite"
+                SuiteFailure::InvalidSuiteFile {
+                    file: name.to_owned()
+                }
             );
         }
         Ok(file)
@@ -516,7 +654,12 @@ impl SuiteDirectory {
 }
 
 fn validate_archive_name(name: &str) -> Result<()> {
-    ensure!(name.ends_with(".nao"), "expected a .nao suite archive");
+    ensure!(
+        name.ends_with(".nao"),
+        SuiteFailure::InvalidSuiteArchiveName {
+            archive: name.to_owned()
+        }
+    );
     SuiteDirectory::validate_name(name)
 }
 
@@ -527,13 +670,17 @@ fn with_archive<T>(
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
     validate_archive_name(name)?;
-    let limit = (*remaining).min(256 << 20);
+    let limit = (*remaining).min(MAX_SINGLE_ARCHIVE_BYTES);
     let mut reader = dir.file(name)?.take(limit + 1);
     let value = read(&mut reader);
     let consumed = limit + 1 - reader.limit();
     ensure!(
         consumed <= limit,
-        "archive or aggregate archive byte limit exceeded"
+        if limit == MAX_SINGLE_ARCHIVE_BYTES {
+            SuiteLimit::SingleArchiveBytes
+        } else {
+            SuiteLimit::ArchiveBytes
+        }
     );
     *remaining -= consumed;
     value
@@ -586,9 +733,7 @@ struct ReportBuffer {
 impl Write for ReportBuffer {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if data.len() > self.limit - self.bytes.len() {
-            return Err(std::io::Error::other(
-                "conformance report exceeds --max-bytes",
-            ));
+            return Err(std::io::Error::other(SuiteLimit::ReportBytes));
         }
         self.bytes.write(data)
     }
@@ -609,13 +754,24 @@ pub(crate) fn report(
         bytes: Vec::new(),
         limit,
     };
+    // Serialization into ReportBuffer has exactly one possible I/O error.
+    // Keep input archive I/O failures separate from this output limit.
+    let writing = |error: serde_json::Error| -> anyhow::Error {
+        if error.is_io() {
+            SuiteLimit::ReportBytes.into()
+        } else {
+            error.into()
+        }
+    };
     let mut serializer = serde_json::Serializer::pretty(&mut buf);
-    let mut map = serializer.serialize_map(Some(cases.len()))?;
+    let mut map = serializer
+        .serialize_map(Some(cases.len()))
+        .map_err(writing)?;
     visit_cases(dir, cases, work, archive_budget, |key, receipt| {
-        Ok(map.serialize_entry(key, &receipt)?)
+        map.serialize_entry(key, &receipt).map_err(writing)
     })?;
-    map.end()?;
-    buf.write_all(b"\n")?;
+    map.end().map_err(writing)?;
+    buf.write_all(b"\n").context(SuiteLimit::ReportBytes)?;
     Ok(buf.bytes)
 }
 
@@ -631,7 +787,7 @@ fn visit_cases(
         let (head, queries) = groups
             .entry(&case.archive)
             .or_insert((case.head, Vec::new()));
-        case.validate(*head)?;
+        case.validate(key, *head)?;
         queries.push((key, &case.query));
     }
     let mut remaining = work.admit(cases)?;
@@ -643,68 +799,55 @@ fn visit_cases(
             Ok(std::io::copy(reader, &mut file)?)
         })?;
         let (archive, _) = Archive::open_verified(file.path(), head, Default::default())?;
-        let view = archive.head(head)?;
-        let mut inventory = ReadInventory::default();
-        // Reserve any additional synthesis work before evaluating the case.
-        let mut policies = BTreeMap::new();
-        for (key, query) in queries {
-            let count = policies.entry(query.policy).or_insert_with(|| {
-                archive
-                    .read(&view, query.policy, "read")
-                    .map_or(0, |policy| {
+        let snapshot = archive.head(head)?;
+        archive.with_inventory(&snapshot, |view| {
+            let mut inventory = ReadInventory::default();
+            // Reserve any additional synthesis work before evaluating the case.
+            let mut policies = BTreeMap::new();
+            for (key, query) in queries {
+                let count = policies.entry(query.policy).or_insert_with(|| {
+                    view.read(query.policy).map_or(0, |policy| {
                         policy
                             .roles(crate::science::SYNTHESIS_ROLE)
                             .chain(policy.roles(crate::science::JUDGMENT_ROLE))
                             .count() as u64
                     })
-            });
-            let extra = count
-                .checked_mul(query.budget.max(1) as u64)
-                .context("suite step charge overflow")?;
-            remaining = remaining
-                .checked_sub(extra)
-                .context("suite exceeds --max-total-steps")?;
-            let receipt = assess_with_inventory(&archive, &view, query, &mut inventory)?.receipt;
-            visit(
-                key,
-                CaseReceipt {
-                    head,
-                    query: query.clone(),
-                    receipt,
-                },
-            )?;
-        }
+                });
+                let extra = count
+                    .checked_mul(query.budget.max(1) as u64)
+                    .context("suite step charge overflow")?;
+                remaining = remaining
+                    .checked_sub(extra)
+                    .context(SuiteLimit::TotalSteps)?;
+                let receipt = assess_with_inventory(view, query, &mut inventory).receipt;
+                visit(
+                    key,
+                    CaseReceipt {
+                        head,
+                        query: query.clone(),
+                        receipt,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
-// Retain the submitted names in Grade::differences. Decode the key and the
-// observed label here so both use the same schema and rejection boundary.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Verdict {
-    Pass,
-    Fail,
-    #[serde(rename = "fail+pass")]
-    Mixed,
-    #[serde(rename = "fail+unknown")]
-    FailUnknown,
-    #[serde(rename = "pass+unknown")]
-    PassUnknown,
-    #[serde(rename = "fail+pass+unknown")]
-    MixedUnknown,
-    Supported,
-    Refuted,
-    Contested,
-    Unresolved,
-    Unknown,
-    Judgment,
+// Disagreement counts may group verdicts only after comparing the exact labels.
+vocabulary! {
+    enum Verdict, as_str;
+    "pass" => Pass, "fail" => Fail, "fail+pass" => Mixed,
+    "fail+unknown" => FailUnknown, "pass+unknown" => PassUnknown,
+    "fail+pass+unknown" => MixedUnknown, "supported" => Supported,
+    "refuted" => Refuted, "contested" => Contested, "unresolved" => Unresolved,
+    "unknown" => Unknown, "judgment" => Judgment,
 }
 
 impl Verdict {
-    fn parse(name: &str) -> Result<Self> {
+    fn parse(case: &str, name: &str) -> Result<Self> {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
-            .ok()
-            .context("unknown outcome")
+            .map_err(|_| SuiteFailure::UnknownVerdict { case: case.into() }.into())
     }
 }
 
@@ -713,20 +856,15 @@ fn verdict(receipt: &Receipt) -> String {
         return "unknown".into();
     }
     if let Some(judgment) = &receipt.judgment {
-        return if judgment.issued().is_some() {
-            "judgment"
-        } else {
-            "unknown"
-        }
-        .into();
+        return judgment.issued().map_or("unknown", |_| "judgment").into();
     }
     if let Some(standing) = receipt.result {
         return standing.as_str().to_owned();
     }
     let scores: BTreeSet<_> = receipt
-        .branches
-        .iter()
-        .filter_map(|branch| branch.score().map(|s| s.as_str()))
+        .branch_scores(None)
+        .flatten()
+        .map(Status::as_str)
         .collect();
     if scores.is_empty() {
         "unknown".into()
@@ -745,7 +883,7 @@ pub struct Grade {
     pub other_disagreements: BTreeSet<String>,
     pub differences: BTreeMap<String, (String, String)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub evidence_failures: BTreeMap<String, String>,
+    pub evidence_failures: BTreeMap<String, EvidenceFailure>,
     pub by_family: BTreeMap<String, FamilyScore>,
 }
 #[derive(Default, Serialize)]
@@ -756,23 +894,21 @@ pub struct FamilyScore {
 
 /// Grade current-format receipts against the caller's case catalogue and trusted evidence key.
 pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Result<Grade> {
-    ensure!(
-        !cases.is_empty() && cases.keys().eq(evidence.keys()) && cases.keys().eq(submitted.keys()),
-        "case inventory mismatch"
-    );
+    ensure!(!cases.is_empty(), SuiteFailure::EmptySuite);
+    check_inventory(cases, evidence, SuiteDocument::Evidence)?;
+    check_inventory(cases, submitted, SuiteDocument::Submissions)?;
     let mut pins = BTreeMap::new();
     let mut grade = Grade {
         total: cases.len(),
         ..Grade::default()
     };
     for (id, case) in cases.iter() {
-        case.validate(*pins.entry(&case.archive).or_insert(case.head))?;
+        case.validate(id, *pins.entry(&case.archive).or_insert(case.head))?;
         let expected = &evidence[id];
         let entry = &submitted[id];
-        let got = verdict(&entry.receipt);
-        Verdict::parse(&expected.verdict)?;
-        let observed = Verdict::parse(&got)?;
-        let verdict_matches = got == expected.verdict;
+        let adjudicated = Verdict::parse(id, &expected.verdict)?;
+        let observed = Verdict::parse(id, &verdict(&entry.receipt))?;
+        let verdict_matches = observed == adjudicated;
         let failure = expected.evidence_failure(id, case, entry)?;
         let correct = usize::from(verdict_matches && failure.is_none());
         grade.correct += correct;
@@ -788,18 +924,14 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
                 Verdict::Pass | Verdict::Supported => grade.incorrect_acceptance += 1,
                 Verdict::Fail | Verdict::Refuted => grade.incorrect_rejection += 1,
                 Verdict::Unknown | Verdict::Unresolved => grade.incorrect_abstention += 1,
-                Verdict::Mixed
-                | Verdict::FailUnknown
-                | Verdict::PassUnknown
-                | Verdict::MixedUnknown
-                | Verdict::Contested
-                | Verdict::Judgment => {
+                _ => {
                     grade.other_disagreements.insert(id.clone());
                 }
             }
-            grade
-                .differences
-                .insert(id.clone(), (expected.verdict.clone(), got));
+            grade.differences.insert(
+                id.clone(),
+                (adjudicated.as_str().into(), observed.as_str().into()),
+            );
         }
     }
     Ok(grade)

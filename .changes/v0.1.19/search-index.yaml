@@ -1,0 +1,5 @@
+kind: upgrade
+body: Archives store complete identifiers in binary and keep search tables separate. A single page dictionary represents keys and values in both inventory and search trees. Reading restores the original record and payload bytes. Physical file digests and suite pins change. An explicit index build can reuse a verified append history. Search reads the inventory when no usable projection is present. Withdrawal clears the cached pages and exchange omits them.
+custom:
+  area: Archive storage
+  action: Handle unsupported_archive_schema on open and merge. The rejected file stays unchanged. Use the original reader for older archives. Start a fresh v0.1.19 archive from the original evidence and its permissions. Rebuilding the index cannot convert a file.

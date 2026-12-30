@@ -1,12 +1,9 @@
 use super::{AssessmentReport, MAX_EVALUATION_BYTE_LIMIT, Query, ReadInventory, Receipt};
+use crate::prelude::*;
 use crate::{
-    profile::{Document, PROFILE, PROFILE_ID},
+    profile::{PROFILE, PROFILE_ID},
     store::{Archive, InventoryReader},
-    wire::Id,
 };
-use anyhow::Result;
-use serde::Serialize;
-use std::collections::BTreeMap;
 
 /// Successful decodes and reused records in notice discovery. These counters do
 /// not include inventory witnesses, permission checks or later evidence reads.
@@ -49,8 +46,12 @@ impl<'a> AssessmentSession<'a> {
         head: Id,
         query: &Query,
     ) -> Result<AssessmentReport> {
+        self.archive.write_batch(|| self.assess_in(head, query))
+    }
+
+    pub(crate) fn assess_in(&mut self, head: Id, query: &Query) -> Result<AssessmentReport> {
         self.archive
-            .assess_and_deposit_using(head, query, Some(&mut self.cache))
+            .assess_and_deposit_in(head, query, Some(&mut self.cache))
     }
 }
 
@@ -62,9 +63,8 @@ struct CachedRecord {
 }
 
 #[derive(Default)]
-pub(super) struct CoverageCache {
+pub(crate) struct CoverageCache {
     records: BTreeMap<Id, CachedRecord>,
-    profile_verified: Option<bool>,
     work: NoticeScanWork,
     revision: Option<(i64, i64, i64)>,
 }
@@ -86,7 +86,6 @@ impl CoverageCache {
             self.records.retain(|_, entry| entry.document.is_some());
         }
         self.revision = Some((data, deposits, withdrawn));
-        self.profile_verified = None;
         self.work = NoticeScanWork::default();
         Ok(())
     }
@@ -98,31 +97,35 @@ impl CoverageCache {
         Ok(())
     }
 
+    /// Reuse only the immutable decode. The profile check belongs to this
+    /// scan and every reader reauthorizes the object at its own horizon.
     pub(super) fn read(
-        &mut self,
+        cache: Option<&mut Self>,
         horizon: &InventoryReader<'_>,
         id: Id,
         bytes: usize,
+        checked: &mut bool,
     ) -> Result<Document> {
-        if let Some(entry) = self.records.get_mut(&id)
+        let decode = |verified| Archive::read_checked(id, verified, |key| horizon.resolve(key));
+        let Some(cache) = cache else {
+            return decode(checked).map(|(doc, _)| doc);
+        };
+        if let Some(entry) = cache.records.get_mut(&id)
             && let Some(document) = entry.document.take()
             && entry.bytes == bytes
-            && horizon
-                .readable(id)
-                .is_ok_and(|access| access == entry.access)
-            && *self.profile_verified.get_or_insert_with(|| {
-                horizon
+            && horizon.readable(id).ok() == Some(entry.access)
+            && (*checked
+                || horizon
                     .resolve(*PROFILE_ID)
-                    .is_ok_and(|(raw, _)| raw == PROFILE)
-            })
+                    .is_ok_and(|(raw, _)| raw == PROFILE))
         {
-            self.work.reused_records += 1;
-            self.work.reused_record_bytes += bytes;
+            *checked = true;
+            cache.work.reused_records += 1;
+            cache.work.reused_record_bytes += bytes;
             return Ok(document);
         }
-
-        let (document, access) = horizon.read_with_binding(id)?;
-        self.records.insert(
+        let (document, access) = decode(checked)?;
+        cache.records.insert(
             id,
             CachedRecord {
                 access,
@@ -130,8 +133,8 @@ impl CoverageCache {
                 document: None,
             },
         );
-        self.work.decoded_records += 1;
-        self.work.decoded_record_bytes += bytes;
+        cache.work.decoded_records += 1;
+        cache.work.decoded_record_bytes += bytes;
         Ok(document)
     }
 

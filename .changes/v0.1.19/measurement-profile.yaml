@@ -1,0 +1,5 @@
+kind: upgrade
+body: Ordinary fields named mode, event or gauge no longer exclude scoped withdrawals. Assessment, impact and review use the selected measurement profile or the coordinates required by a calibrated or certified method.
+custom:
+  area: Scoped withdrawals
+  action: Use the capabilities.science.measurement_profile link on ordinary measurements and claims declaring coordinates, or profile::measurement_profile in Rust. Reassess unbound uses before relying on an exclusion. In a calibrated rule list auxiliary roles in unmeasured only when their fields are independent of measurement coordinates.

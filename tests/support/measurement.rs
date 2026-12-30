@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use ed25519_dalek::SigningKey;
 use naome_protocol::{
     evaluation::{Query, Standing},
-    profile::{Document, Kind, Link, PUBLIC, attest, link},
+    profile::{Document, Kind, Link, PUBLIC, attest, link, qualified_link as named},
     store::Archive,
     wire::Id,
 };
@@ -34,6 +34,14 @@ pub fn put(
         &Document::new(kind, subject, scope, fields, links)?,
         Id::blob(PUBLIC),
     )
+}
+pub fn research_policy(
+    db: &Archive,
+    recipient: &str,
+    fields: Value,
+    grants: Vec<Link>,
+) -> Result<Id> {
+    put(db, Kind::Policy, recipient, RESEARCH_POLICY, fields, grants)
 }
 pub fn bar(store: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
     put(store, kind, SUBJECT, SCOPE, fields, links)
@@ -72,7 +80,7 @@ pub fn predicate_rule(
     if !recorded.is_empty() {
         definition["recorded"] = json!(recorded);
     }
-    let mut canonical = steps.clone();
+    let mut canonical = steps;
     canonical.sort_all_objects();
     let bytes = serde_json::to_vec(&canonical)?;
     let source = db.blob(&bytes, Id::blob(PUBLIC))?.id;
@@ -109,13 +117,9 @@ fn criterion(predicate: &str) -> Value {
     }
 }
 
-pub fn measurement_rules(db: &Archive) -> Result<(Vec<Link>, Vec<Id>)> {
+pub fn measurement_rules(db: &Archive, signals: &[&str]) -> Result<(Vec<Link>, Vec<Id>)> {
     let source = db.blob(b"Shared offset with simultaneous absolute bounds. Score the envelope and test the intersection.",Id::blob(PUBLIC))?.id;
     let author = db.blob(b"Trial investigators", Id::blob(PUBLIC))?.id;
-    let named = |role, name: &str, id| Link {
-        qualifier: name.into(),
-        ..link(role, id)
-    };
     let mut grants = vec![];
     let mut definition = |name: &str, body: Value, mut links: Vec<Link>| -> Result<Id> {
         links.extend([link("responsible", author), link("source-input", source)]);
@@ -209,7 +213,7 @@ pub fn measurement_rules(db: &Archive) -> Result<(Vec<Link>, Vec<Id>)> {
         };
         let mut claim = |step| {
             let i = push(step);
-            links.push(named("result-kind", &i.to_string(), um));
+            links.push(named("result-kind", i.to_string(), um));
             i
         };
         let (score, support, refute) = if predicate.ends_with("above") {
@@ -243,23 +247,21 @@ pub fn measurement_rules(db: &Archive) -> Result<(Vec<Link>, Vec<Id>)> {
         };
         push(json!({"op":"score","input":score}));
         push(json!({"op":"decide","when":consistent,"support":support,"refute":refute}));
-        rules.push(definition(
-            predicate,
-            json!({"type":"rule","parameters":[],"predicate":predicate,
-            "steps":steps,"requires":[0,1,6]}),
-            links,
-        )?);
+        let mut body = json!({"type":"rule","parameters":[],"predicate":predicate,
+            "steps":steps,"requires":[0,1,6]});
+        if !signals.is_empty() {
+            body["unmeasured"] = json!(signals);
+        }
+        rules.push(definition(predicate, body, links)?);
     }
     Ok((grants, rules))
 }
 
 pub(super) fn laboratory_policy(store: &Archive, mut grants: Vec<Link>) -> Result<Id> {
     grants.push(link("admit-definition", difference(store)?));
-    put(
+    research_policy(
         store,
-        Kind::Policy,
         "synthetic-laboratories",
-        RESEARCH_POLICY,
         json!({
             "acquisition_basis": "admitted-custody",
             "keys": {"calibration":[public_key(1),public_key(2)],"projection":[public_key(3)],"assessor":[public_key(4)],"horizon":[public_key(5)],"release":[public_key(6)],"data-origin":[public_key(7)]},
@@ -281,7 +283,11 @@ pub struct Investigation {
     pub control: Id,
 }
 pub fn seed(store: &Archive) -> Result<Investigation> {
-    let (grants, rules) = measurement_rules(store)?;
+    seed_with_signals(store, &[])
+}
+
+pub fn seed_with_signals(store: &Archive, signals: &[&str]) -> Result<Investigation> {
+    let (grants, rules) = measurement_rules(store, signals)?;
     let policy = laboratory_policy(store, grants)?;
     let question = bar(
         store,

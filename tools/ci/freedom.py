@@ -271,13 +271,13 @@ def controls(s, call, query, program, definitions, sources, path, original):
     limited = call("partial.nao", "assess", head, "-", data=compact(query))["receipt"]
     require(limited["result"] == "unresolved" and source in limited["frontier"], "missing shared source")
 
-    def admit(defs, *options):
-        return call("reader.nao", "science", "admit", "reader", "-", *options, data=compact(defs))
+    def admit(defs, **permissions):
+        request = dict(receiver="reader", definitions=defs, permissions=permissions)
+        return call("reader.nao", "science", "admit", "-", data=compact(request))
 
-    allowed = ["--argument", argument]
-    local = admit(definitions, *allowed)
-    without = admit([d for d in definitions if d != program], *allowed)
-    strict = admit(definitions, *allowed, "--require-source-bytes")
+    local = admit(definitions, arguments=[argument])
+    without = admit([d for d in definitions if d != program], arguments=[argument])
+    strict = admit(definitions, arguments=[argument], require_source_bytes=True)
     unbound = admit(definitions)
     issued = call("reader.nao", "snapshot", "review", "--parent", head)
 
@@ -303,10 +303,10 @@ def controls(s, call, query, program, definitions, sources, path, original):
     # Local denial must survive a repeat merge. It must not revoke the other
     # archive's independent access to the same source.
     call("origin.nao", "withdraw", source)
-    call("origin.nao", "merge", "copy.nao", "--expected-head", head)
+    call("origin.nao", "merge", "--source", "copy.nao", head)
     hidden = call("origin.nao", "assess", head, "-", data=compact(query))["receipt"]
     require(hidden["result"] == "unresolved" and source in hidden["frontier"], "access was restored")
-    call("origin.nao", "resolve", head, source, "hidden", reject=True)
+    call("origin.nao", "show", head, source, "--output", "hidden", reject=True)
     require(not (path / "hidden").exists(), "disclosed a withdrawn source")
 
     # The verifier retains the original result and the exact snapshot it used.
@@ -323,7 +323,7 @@ def controls(s, call, query, program, definitions, sources, path, original):
     s.commit()
     current = s.archive.head
     write(path / "revision.nao", s.archive)
-    call("reader.nao", "merge", "revision.nao", "--expected-head", current)
+    call("reader.nao", "merge", "--source", "revision.nao", current)
     amended = call("reader.nao", "assess", current, "-", data=compact(query))
     revised = amended["receipt"]
     require(revised["result"] == "unresolved" and revised["visible_notices"] == [notice], "missed revision")
@@ -348,7 +348,7 @@ def exercise(p, name, variant, path, call, reference, answer):
     s, query, question, derived, program, defs, sources, other = author(p, name, variant)
     head = s.archive.head
     write(path / "origin.nao", s.archive)
-    merge = ["merge", "origin.nao", "--expected-head", head]
+    merge = ["merge", "--source", "origin.nao", head]
     accepted, = call("reader.nao", *merge)
     require(accepted["complete"] and call("reader.nao", *merge) == [accepted], "incomplete transfer")
     call("reader.nao", "extract", head, "copy.nao")
@@ -403,7 +403,7 @@ def exercise(p, name, variant, path, call, reference, answer):
     return head, reports[0]["id"]
 
 
-def verify(p, nao, invoke):
+def verify(p, invoke):
     from freedom_reference import HOLDOUT, REFERENCE
 
     require(EXPERIMENTS.keys() == REFERENCE.keys(), "changed case inventory")
@@ -415,5 +415,5 @@ def verify(p, nao, invoke):
             for i, (value, answer) in enumerate(zip(values, answers, strict=True)):
                 with TemporaryDirectory() as work:
                     exercise(p, name, i, Path(work),
-                             lambda *args, **kw: invoke(nao, work, *args, **kw), value, answer)
+                             lambda *args, **kw: invoke(work, *args, **kw), value, answer)
             print(f"Verified {name}: equivalent representations, countercase, admission, limits and revisions")

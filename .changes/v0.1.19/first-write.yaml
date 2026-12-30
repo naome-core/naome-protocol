@@ -1,0 +1,5 @@
+kind: upgrade
+body: A rejected first write leaves the requested archive absent. Commands that need a prior snapshot or payload open an existing archive. Commands without a working archive ignore NAO_ARCHIVE.
+custom:
+  area: Working archives
+  action: Use init to create an empty archive explicitly. Handle archive_not_found by selecting an existing archive for operations on earlier evidence.

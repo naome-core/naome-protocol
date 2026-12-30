@@ -3,11 +3,11 @@ use support::{
     assert_rejected, assert_standing, assert_verified, replace_input, scoped, with_argument,
 };
 
-use crate::support::fixture::{self, Investigation, put};
+use crate::support::fixture::{self, Investigation, put, research_policy};
 use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Receipt, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    profile::{Kind, PUBLIC, link},
+    profile::{Kind, PUBLIC, link, measurement_profile},
     review::{RejectionCode, ReviewRequest, ReviewStanding},
     store::{Archive, Snapshot},
     wire::Id,
@@ -146,7 +146,7 @@ fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Resul
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert!(receipt.horizon_complete && receipt.frontier.is_empty());
     assert_eq!(receipt.applicable_notices, [correction, withdrawal].into());
-    let impact = archive.impact_head(current.id()?, withdrawal, 1000, Some(query.policy))?;
+    let impact = archive.impact(current.id()?, withdrawal, 1000, Some(query.policy))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
     let head = current.id()?;
@@ -200,7 +200,7 @@ fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawa
         [correction, first, second, correction_withdrawal].into()
     );
     for withdrawal in [first, second, correction_withdrawal] {
-        let impact = archive.impact_head(head, withdrawal, 1000, Some(query.policy))?;
+        let impact = archive.impact(head, withdrawal, 1000, Some(query.policy))?;
         assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
         assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
     }
@@ -231,7 +231,7 @@ fn question_follows_only_scoped_calibration_signatures_of_correction_notices() -
     let after = archive.snapshot("withdrawn signature", [before.id()?].into())?;
 
     for (head, withdrawn) in [(&before, false), (&after, true)] {
-        let view = archive.question_at(Some(head.id()?), question, 1000)?;
+        let view = archive.question(head.id()?, question, 1000, None)?;
         assert!(!view.limited_coverage);
         let contains = |id| view.records.iter().any(|row| row.id == id);
         assert!(contains(correction) && contains(valid));
@@ -360,7 +360,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
         &db,
         Kind::Occurrence,
         json!({"positions":[10,15],"unit":"um","mode":"axis","event":1}),
-        vec![link("calibration", cal)],
+        vec![link("calibration", cal), measurement_profile()],
     )?;
     let feature = db.blob(b"independent feature", Id::blob(PUBLIC))?.id;
     let claim = fixture::bar(
@@ -525,7 +525,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
     let blocked = assess(&peer, &view, &separate)?;
     assert!(blocked.synthesis.is_none());
     assert!(blocked.applicable_notices.contains(&notice));
-    let impact = peer.impact_head(after, notice, 1000, Some(admitted))?;
+    let impact = peer.impact(after, notice, 1000, Some(admitted))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     for id in [argument, receipt, delegated.arguments[0]] {
         assert!(
@@ -534,7 +534,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
         );
     }
     // Without admission the recipient has no basis for pruning the graph.
-    let conservative = peer.impact_head(after, notice, 1000, Some(declined))?;
+    let conservative = peer.impact(after, notice, 1000, Some(declined))?;
     assert!(conservative.by_kind["argument"].contains(&argument));
     let mut review = review_request(
         before,
@@ -557,7 +557,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
     let input_notice = withdraw(&db, reading)?;
     let gone = db.snapshot_id("withdrawn input", [after].into())?;
     peer.merge_head(&db, gone)?;
-    let affected = peer.impact_head(gone, input_notice, 1000, Some(admitted))?;
+    let affected = peer.impact(gone, input_notice, 1000, Some(admitted))?;
     for id in [argument, receipt, delegated.arguments[0]] {
         assert!(
             affected.by_kind.values().any(|ids| ids.contains(&id)),
@@ -620,7 +620,7 @@ fn recorded_fields_preserve_access_to_the_input_and_rights_of_all_sources() -> R
     let peer = Archive::memory()?;
     peer.merge_head(&db, after)?;
     assert!(peer.replay_assessment(&peer.head(after)?, receipt)?.matches);
-    assert!(peer.resolve_head(after, receipt, "audit").is_err());
+    assert!(peer.resolve(after, receipt, "audit").is_err());
     let review = review_request(
         before,
         after,
@@ -709,7 +709,7 @@ fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
     let assessment = assess(&archive, &head, query)?;
     assert_eq!(assessment.result, Some(Standing::Unresolved));
     assert!(!assessment.applicable_notices.contains(&notice));
-    let impact = archive.impact(&head, notice, 1000)?;
+    let impact = archive.impact(&head, notice, 1000, None)?;
     assert_eq!(impact.frontier, [notice].into());
     assert!(impact.by_kind.is_empty());
     Ok(())
@@ -736,7 +736,7 @@ fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -
     let head = archive.snapshot("corrected first event", [before.id()?].into())?;
     assert_standing(&archive, &head, first, Standing::Refuted)?;
     assert_standing(&archive, &head, &later, Standing::Supported)?;
-    let impact = archive.impact_head(head.id()?, correction, 1000, Some(first.policy))?;
+    let impact = archive.impact(head.id()?, correction, 1000, Some(first.policy))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     assert!(impact.by_kind["argument"].contains(&first.arguments[0]));
     assert!(!impact.by_kind["argument"].contains(&later.arguments[0]));
@@ -757,7 +757,7 @@ fn withdrawals_need_a_surviving_notice_signature() -> Result<()> {
         json!([fixture::public_key(9), fixture::public_key(8)]);
     query.policy = a.document(&policy, Id::blob(PUBLIC))?;
     let argument = query.arguments[0];
-    let plan = a.read_head(case.s0, argument, "read")?.one("plan")?;
+    let plan = a.read(case.s0, argument, "read")?.one("plan")?;
     let origin = fixture::sign(&a, argument, SCOPE, "data-origin", 7)?;
     let notice = fixture::bar(
         &a,
@@ -781,12 +781,9 @@ fn withdrawals_need_a_surviving_notice_signature() -> Result<()> {
         )?;
         let result = assess(&a, &a.snapshot("withdrawal", Default::default())?, &query)?;
         assert_eq!(result.result, Some(Standing::Unresolved));
-        assert!(
-            result
-                .checks
-                .iter()
-                .any(|c| c.test == "scoped notice" && c.inputs == [notice, signature])
-        );
+        support::assert_check(&result, |c| {
+            c.test == "scoped notice" && c.inputs == [notice, signature]
+        });
         last = withdraw(&a, signature)?;
     }
     let head = a.snapshot("no notice authority", Default::default())?;
@@ -1015,14 +1012,9 @@ fn scoped_withdrawal_preserves_other_measurement_modes_and_events() -> Result<()
         json!({"mode":"axial","interval":[3,5]}),
     )?;
     let after = archive.snapshot("limited withdrawal", [before.id()?].into())?;
-    let impact = archive.impact(&after, notice, after.objects.len())?;
+    let impact = archive.impact(&after, notice, after.objects.len(), None)?;
     assert!(impact.frontier.is_empty());
-    assert!(
-        !impact
-            .by_kind
-            .get("occurrence")
-            .is_some_and(|ids| ids.contains(&outside_scope))
-    );
+    support::assert_impact(&impact, "occurrence", outside_scope, false);
     for (mut query, affected) in measurements {
         assert_eq!(
             impact.by_kind["argument"].contains(&query.arguments[0]),
@@ -1090,12 +1082,9 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     assert!(!radial_recheck.applicable_notices.contains(&notice));
     let delegated_recheck = assess(&archive, &after, &delegated)?;
     assert_eq!(delegated_recheck.result, Some(Standing::Unresolved));
-    assert!(
-        delegated_recheck
-            .checks
-            .iter()
-            .any(|check| { check.status == Status::Unknown && check.inputs.contains(&notice) })
-    );
+    support::assert_check(&delegated_recheck, |check| {
+        check.status == Status::Unknown && check.inputs.contains(&notice)
+    });
 
     let mixed = Query {
         arguments: vec![radial.arguments[0], argument].try_into()?,
@@ -1116,14 +1105,9 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
             .contains("required notice applicability unknown")
     );
 
-    let impact = archive.impact(&after, notice, after.objects.len())?;
+    let impact = archive.impact(&after, notice, after.objects.len(), None)?;
     assert!(impact.frontier.is_empty());
-    assert!(
-        impact
-            .by_kind
-            .get("argument")
-            .is_some_and(|ids| ids.contains(&argument))
-    );
+    support::assert_impact(&impact, "argument", argument, true);
     assert!(!impact.by_kind["argument"].contains(&radial.arguments[0]));
     assert!(impact.by_kind["assessment"].contains(&delegated_receipt));
     assert!(!impact.by_kind["assessment"].contains(&receipt));
@@ -1138,26 +1122,13 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
             .collect(),
     );
     let current = archive.review_evidence(&request)?;
-    assert_eq!(
-        current
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        [receipt]
-    );
+    assert_eq!(support::accepted_receipts(&current), [receipt]);
     assert_rejected(&current.rows[1], RejectionCode::ReassessmentRequired);
 
     request.standing = naome_protocol::review::ReviewStanding::Historical;
     let historical = archive.review_evidence(&request)?;
     assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
+        support::accepted_receipts(&historical),
         [receipt, delegated_receipt]
     );
     assert!(historical.rows.iter().all(|row| row.rejection.is_none()));
@@ -1194,15 +1165,9 @@ fn direct_withdrawal_routes_affected_claims_and_arguments_without_a_prior_receip
         let mut members = before.objects.clone();
         members.extend([notice, signature]);
         let after = archive.seal_members(&before.source, before.parents.clone(), members)?;
-        let impact = archive.impact(&after, notice, after.objects.len())?;
+        let impact = archive.impact(&after, notice, after.objects.len(), None)?;
         assert!(impact.frontier.is_empty());
-        assert_eq!(
-            impact
-                .by_kind
-                .get(kind)
-                .is_some_and(|ids| ids.contains(&target)),
-            affected
-        );
+        support::assert_impact(&impact, kind, target, affected);
 
         let required = Query {
             required_notices: vec![notice],
@@ -1239,7 +1204,7 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
     assert_eq!(retained.applicable_notices, [correction].into());
     assert!(retained.visible_notices.contains(&outside));
 
-    let impact = archive.impact(&radial, outside, 1000)?;
+    let impact = archive.impact(&radial, outside, 1000, None)?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     assert!(
         !impact
@@ -1264,7 +1229,7 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
 fn an_unresolved_counter_notice_is_reported_only_without_a_surviving_alternative() -> Result<()> {
     let (a, case) = support::seeded()?;
     let mut query = threshold_query(&a, &case)?;
-    let mut policy = a.read_head(
+    let mut policy = a.read(
         a.snapshot_id("new policy", Default::default())?,
         query.policy,
         "read",
@@ -1334,7 +1299,7 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
     ] {
         let notice = withdrawal(&archive, reading, "restricted use", limits)?;
         let head = archive.snapshot("limited notice", [before.id()?].into())?;
-        let impact = archive.impact(&head, notice, head.objects.len())?;
+        let impact = archive.impact(&head, notice, head.objects.len(), None)?;
         assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
         unresolved.insert(notice);
         let report = archive.assess_and_deposit_report(head.id()?, &query)?;
@@ -1353,14 +1318,11 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert!(!receipt.horizon_complete);
         assert!(!receipt.applicable_notices.contains(&notice));
-        assert!(
-            receipt
-                .checks
-                .iter()
-                .any(|c| c.status == naome_protocol::evaluation::Status::Unknown
-                    && c.inputs.contains(&notice)
-                    && c.basis == reason)
-        );
+        support::assert_check(&receipt, |c| {
+            c.status == naome_protocol::evaluation::Status::Unknown
+                && c.inputs.contains(&notice)
+                && c.basis == reason
+        });
     }
     Ok(())
 }
@@ -1459,7 +1421,7 @@ fn scoped_withdrawal_rechecks_result_and_feature_uses_independently() -> Result<
     );
 
     request.cases[0].receipt = radial_receipt;
-    request.cases[0].features.push(case.calibration);
+    request.cases[0].inputs.push(case.calibration);
     assert_rejected(
         &archive.review_evidence(&request)?.rows[0],
         RejectionCode::ReassessmentRequired,
@@ -1500,7 +1462,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
             (mode, None, Some(2), true),
             (mode, Some(1), None, true),
         ] {
-            let (mut fields, links) = if claim == raw {
+            let (mut fields, mut links) = if claim == raw {
                 (
                     json!({"gauge":"feature","positions":[0,250],"unit":"um"}),
                     vec![],
@@ -1508,6 +1470,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
             } else {
                 (json!({"values":value}), vec![profile.kind()])
             };
+            links.push(measurement_profile());
             fields["mode"] = json!(input_mode);
             if let Some(event) = input_event {
                 fields["event"] = json!(event);
@@ -1551,11 +1514,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
     };
     let historical = archive.review_evidence(&request)?;
     assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .count(),
+        support::accepted_receipts(&historical).len(),
         expected.len()
     );
 
@@ -1567,9 +1526,12 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
         .map(|row| row.rejection.as_ref().map(|rejection| rejection.code))
         .collect();
     assert_eq!(
-        decisions, expected,
+        decisions,
+        expected,
         "cutoff {}, result head {}, policy {}",
-        request.feature_cutoff, request.horizon, request.policy
+        request.commitment.as_ref().unwrap().cutoff,
+        request.horizon,
+        request.policy
     );
     Ok(())
 }
@@ -1602,7 +1564,14 @@ fn feature_groups_keep_their_own_withdrawal_scope() -> Result<()> {
         if let Some(event) = event {
             fields["event"] = json!(event);
         }
-        let reading = put(&archive, Kind::Occurrence, name, scope, fields, vec![])?;
+        let reading = put(
+            &archive,
+            Kind::Occurrence,
+            name,
+            scope,
+            fields,
+            vec![measurement_profile()],
+        )?;
         let grouped = group("observation-catalog", &[reading])?;
         features.push((name, grouped, affected));
         notices.push(reading);
@@ -1696,12 +1665,7 @@ fn check_feature_withdrawal_rows(
                 .collect(),
         )
     };
-    let historical = archive
-        .review_evidence(&request)?
-        .rows
-        .iter()
-        .filter(|row| row.rejection.is_none())
-        .count();
+    let historical = support::accepted_receipts(&archive.review_evidence(&request)?).len();
     assert_eq!(historical, features.len());
 
     request.standing = ReviewStanding::Current;
@@ -1722,7 +1686,9 @@ fn check_feature_withdrawal_rows(
         .collect();
     eprintln!(
         "cutoff {}, result head {}, policy {}, historical {historical}, current {decisions:?}",
-        request.feature_cutoff, request.horizon, request.policy
+        request.commitment.as_ref().unwrap().cutoff,
+        request.horizon,
+        request.policy
     );
     assert_eq!(decisions, expected);
     Ok(())
@@ -1827,12 +1793,9 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
     let corrected = db.snapshot("admitted correction", [unsigned].into())?;
     let stale = assess(&db, &corrected, &old)?;
     assert_eq!(stale.result, Some(Standing::Unresolved));
-    assert!(
-        stale
-            .checks
-            .iter()
-            .any(|c| c.status == Status::Unknown && c.inputs.contains(&correction))
-    );
+    support::assert_check(&stale, |c| {
+        c.status == Status::Unknown && c.inputs.contains(&correction)
+    });
     let (updated, _, revised) = delegate(&db, corrected.id()?, &direct)?;
     assert_eq!(revised, Standing::Refuted);
     fixture::sign(&db, correction, SCOPE, "calibration", 2)?;
@@ -1906,8 +1869,7 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     cells.method = archive.document(&rule, public)?;
     query.budget = 300;
     let coverage = cells.row(1);
-    let mut input = link("source-input", source);
-    input.qualifier = coverage.to_string();
+    let input = support::named("source-input", coverage.to_string(), source);
     let lab = scoped(&archive, "calibration lab", SCOPE);
     let report = lab(
         Kind::Occurrence,
@@ -1984,15 +1946,12 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     let result = assess(&archive, &after, &query)?;
     assert!(result.horizon_complete);
     assert_eq!(result.applicable_notices, [correction, erratum].into());
-    assert!(
-        result
-            .checks
-            .iter()
-            .any(|check| check.test == "input correction applicability"
-                && check.status == Status::Pass
-                && check.inputs.contains(&erratum)
-                && check.inputs.contains(&report))
-    );
+    support::assert_check(&result, |check| {
+        check.test == "input correction applicability"
+            && check.status == Status::Pass
+            && check.inputs.contains(&erratum)
+            && check.inputs.contains(&report)
+    });
     assert!(!result.obligations().is_empty());
     assert_eq!(result.result, Some(Standing::Unresolved));
     Ok(())
@@ -2003,7 +1962,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
 {
     let (sender, case) = support::seeded()?;
     let direct = &case.queries[2];
-    let mut policy = sender.read_head(case.s0, case.policy, "read")?;
+    let mut policy = sender.read(case.s0, case.policy, "read")?;
     policy
         .fields
         .get_mut("keys")
@@ -2015,7 +1974,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
     let notice = fixture::notice(&sender, case.calibration, 80, 1)?;
     let horizon = sender.snapshot_id("same signed notice under both policies", [case.s0].into())?;
     // The recorded change cites the same gauge but uses no calibration adjustment.
-    let argument = sender.read_head(horizon, direct.arguments[0], "read")?;
+    let argument = sender.read(horizon, direct.arguments[0], "read")?;
     let raw = fixture::bar(
         &sender,
         Kind::Claim,
@@ -2023,7 +1982,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
         vec![],
     )?;
     let arg = raw_argument(&sender, raw, argument.roles("reading").next().unwrap(), 1)?;
-    let mut issuer = sender.read_head(case.s0, case.policy, "read")?;
+    let mut issuer = sender.read(case.s0, case.policy, "read")?;
     for p in [&mut issuer, &mut policy] {
         p.inputs.push(link("admit-argument", arg));
     }
@@ -2084,14 +2043,11 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
             changed.applicable_notices.contains(&notice),
             local == case.policy
         );
-        assert!(
-            changed
-                .checks
-                .iter()
-                .any(|check| check.status == Status::Unknown
-                    && check.inputs.contains(&receipt)
-                    && check.inputs.contains(&notice))
-        );
+        support::assert_check(&changed, |check| {
+            check.status == Status::Unknown
+                && check.inputs.contains(&receipt)
+                && check.inputs.contains(&notice)
+        });
         // The next recipient can verify the reason the first recipient accepted or excluded the notice.
         let (second, _, forwarded) = delegate(&recipient, signed.id()?, &delegation)?;
         assert_eq!(forwarded, expected);
@@ -2111,11 +2067,9 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
 fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
     let archive = Archive::memory()?;
     let (profile, value) = temperature_target(&archive)?;
-    let policy = put(
+    let policy = research_policy(
         &archive,
-        Kind::Policy,
         SUBJECT,
-        "research-policy",
         json!({"keys":{"outcome":[fixture::public_key(1),fixture::public_key(2)],"notice":[fixture::public_key(9)]}}),
         profile.grants(),
     )?;
@@ -2135,7 +2089,7 @@ fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
         &archive,
         Kind::Occurrence,
         json!({"values":value,"mode":"thermal","event":4}),
-        vec![profile.kind()],
+        vec![profile.kind(), measurement_profile()],
     )?;
     let arg = fixture::bar(
         &archive,
@@ -2173,9 +2127,9 @@ fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
         assert_eq!(receipt.applicable_notices.len(), 0, "surviving witness {i}");
         let notice = withdraw(&archive, *witness)?;
         let changed = archive.snapshot("published withdrawal", Default::default())?;
-        let impact = archive.impact_with_policy(&changed, notice, 1000, Some(policy))?;
+        let impact = archive.impact(&changed, notice, 1000, Some(policy))?;
         assert!(impact.frontier.is_empty() && impact.by_kind["argument"].contains(&arg));
-        let view = archive.question_view(&changed, question, 1000)?;
+        let view = archive.question(&changed, question, 1000, None)?;
         assert!(!view.limited_coverage);
         assert!(view.records.iter().any(|row| row.id == *witness));
         assert!(view.records.iter().any(|row| row.id == notice));
@@ -2211,13 +2165,19 @@ fn the_two_gauge_warrant_needs_two_named_instruments() -> Result<()> {
 
 #[test]
 fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
-    for (role, extra) in [("reading", false), ("sample", false), ("sample", true)] {
+    for (role, extra, scope) in [
+        ("reading", false, json!({"interval":[2,2]})),
+        ("sample", false, json!({"interval":[2,2]})),
+        ("sample", true, json!({"interval":[2,2]})),
+        ("folio", false, json!({"interval":[3,4]})),
+        ("folio", true, json!({"mode":"digital"})),
+    ] {
         let db = Archive::memory()?;
         let source = db.blob(b"observation log", Id::blob(PUBLIC))?.id;
         let observation = fixture::bar(
             &db,
             Kind::Occurrence,
-            json!({"valid":true,"event":2}),
+            json!({"valid":true,"event":2,"mode":"dorian","gauge":"catalogue"}),
             vec![link("source-input", source)],
         )?;
         let rule = fixture::evidence_rule(
@@ -2233,7 +2193,7 @@ fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
         let argument = fixture::bar(
             &db,
             Kind::Argument,
-            json!({"method":"defined-rule"}),
+            json!({"method":"defined-rule","origin":"synthetic"}),
             vec![
                 link("claim", target),
                 link("science-rule", rule),
@@ -2248,16 +2208,34 @@ fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
             link("admit-argument", argument),
         ]);
         let direct = fixture::query(target, db.document(&policy, Id::blob(PUBLIC))?, &[argument])?;
+        fixture::sign(&db, argument, SCOPE, "data-origin", 7)?;
         let before = db.snapshot_id("checked inputs", Default::default())?;
         let (delegated, receipt, standing) = delegate(&db, before, &direct)?;
         assert_eq!(standing, Standing::Supported);
         let signed = db.snapshot("signed", [before].into())?;
         assert_standing(&db, &signed, &delegated, Standing::Supported)?;
-        restricted_withdrawal(&db, source, json!({"interval":[2,2]}))?;
+        let notice = restricted_withdrawal(&db, source, scope)?;
         let after = db.snapshot("scoped", [signed.id()?].into())?;
-        assert_standing(&db, &after, &direct, Standing::Unresolved)?;
-        assert_standing(&db, &after, &delegated, Standing::Unresolved)?;
-        assert!(db.replay_local_assessment(receipt)?.matches);
+        let peer = Archive::memory()?;
+        peer.merge_head(&db, after.id()?)?;
+        for mut query in [direct.clone(), delegated] {
+            query.required_notices.push(notice);
+            assert_standing(&peer, &after, &query, Standing::Unresolved)?;
+        }
+        let impact = peer.impact(&after, notice, 1000, None)?;
+        assert!(impact.by_kind["argument"].contains(&argument));
+        assert!(impact.by_kind["assessment"].contains(&receipt));
+        let request = review_request(
+            before,
+            after.id()?,
+            direct.policy,
+            vec![review_case(rule, receipt, "test")],
+        );
+        assert_rejected(
+            &peer.review_evidence(&request)?.rows[0],
+            RejectionCode::ReassessmentRequired,
+        );
+        assert!(peer.replay_assessment(&after, receipt)?.matches);
     }
     Ok(())
 }

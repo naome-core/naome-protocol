@@ -21,18 +21,15 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
     )?;
     let rule = study.above(qty, unit, 5)?;
     let add = study.plus(qty)?;
-    let seq = study.define(json!({"type":"sequence"}), vec![link("item-type", qty)])?;
-    let aggregate = study.define(
+    let seq = study.sequence(qty)?;
+    let aggregate = study.program(
+        &[("values", seq), ("baseline", qty)],
         json!({
-        "type":"method","parameters":["values","baseline"],"steps":[
+        "type":"method","steps":[
             {"op":"input","name":"values"},{"op":"input","name":"baseline"},
             {"op":"at","sequence":0,"index":1},{"op":"subtract","left":2,"right":1}
         ]}),
-        vec![
-            named("parameter", "values", seq),
-            named("parameter", "baseline", qty),
-            link("result-type", qty),
-        ],
+        vec![link("result-type", qty)],
     )?;
     let feature = study.put(
         Kind::Question,
@@ -133,11 +130,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
     forged.fields.get_mut("original_transcript").unwrap()["synthesis"]["calculation"]["value"]["value"] =
         json!([8, 1]);
     let forged_id = study.db.document(&forged, access)?;
-    let superseded = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Incorrect scale in the previous edition."}),
-        vec![link("target", predecessor)],
-    )?;
+    let superseded = study.withdraw(predecessor, "Incorrect scale in the previous edition.")?;
     sign(superseded, "notice")?;
     // A feature can itself be a scientific definition. Challenge the old
     // definition in its own scope as well as in the measurement study.
@@ -173,33 +166,22 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         assert!(!current.applicable_notices.contains(&superseded));
         let extraction = db.review_evidence(&request)?;
         assert_eq!(
-            extraction
-                .rows
-                .iter()
-                .filter(|row| row.rejection.is_none())
-                .map(|row| row.receipt)
-                .collect::<Vec<_>>(),
+            support::accepted_receipts(&extraction),
             [receipt],
             "{:?}",
             extraction.rows
         );
-        assert_eq!(
-            extraction.rows[1].rejection.as_ref().unwrap().code,
-            RejectionCode::ReplayMismatch
-        );
+        support::assert_rejected(&extraction.rows[1], RejectionCode::ReplayMismatch);
         let history = db.review_evidence(&ReviewRequest {
             independent_roles: ["previous-version".into()].into(),
             ..request.clone()
         })?;
-        assert_eq!(
-            history.rows[0].rejection.as_ref().unwrap().code,
-            RejectionCode::MissingIndependenceAxis
-        );
+        support::assert_rejected(&history.rows[0], RejectionCode::MissingIndependenceAxis);
         let features = db.review_evidence(&ReviewRequest {
             cases: [vec![unit], vec![unit, predecessor], vec![predecessor, unit]]
                 .into_iter()
                 .map(|features| Case {
-                    features,
+                    inputs: features,
                     ..row(receipt)
                 })
                 .collect(),
@@ -207,10 +189,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         })?;
         assert!(features.rows[0].rejection.is_none(), "{:?}", features.rows);
         for result in &features.rows[1..] {
-            assert_eq!(
-                result.rejection.as_ref().unwrap().code,
-                RejectionCode::ReassessmentRequired
-            );
+            support::assert_rejected(result, RejectionCode::ReassessmentRequired);
         }
     }
     // Lineage is still required for access and replay on both review paths.
@@ -222,35 +201,20 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         })?;
         assert!(unavailable.rows[0].rejection.is_some());
     }
-    let notice = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Incorrect aggregation."}),
-        vec![link("target", aggregate)],
-    )?;
+    let notice = study.withdraw(aggregate, "Incorrect aggregation.")?;
     sign(notice, "notice")?;
     let after = study.db.snapshot_id("withdrawn", [head].into())?;
     let current = study.db.review_evidence(&ReviewRequest {
         horizon: after,
         ..request.clone()
     })?;
-    assert_eq!(
-        current.rows[0].rejection.as_ref().unwrap().code,
-        RejectionCode::ReassessmentRequired
-    );
+    support::assert_rejected(&current.rows[0], RejectionCode::ReassessmentRequired);
     let historical = study.db.review_evidence(&ReviewRequest {
         horizon: after,
         standing: ReviewStanding::Historical,
         ..request
     })?;
-    assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        [receipt]
-    );
+    assert_eq!(support::accepted_receipts(&historical), [receipt]);
 
     // Neither individual argument uses the aggregation method or series.
     // Their exact versions are active premises of the synthesis alone.
@@ -320,16 +284,13 @@ fn a_series_can_include_more_arguments_than_a_program_has_parameters() -> Result
         json!({"type":"datatype","constructors":{"supported":[],"refuted":[]}}),
         vec![],
     )?;
-    let seq = s.define(json!({"type":"sequence"}), vec![link("item-type", vocab)])?;
-    let count = s.define(
-        json!({"type":"method","parameters":["votes"],"steps":[
+    let seq = s.sequence(vocab)?;
+    let count = s.program(
+        &[("votes", seq)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"votes"},{"op":"length","sequence":0}
         ]}),
-        vec![
-            named("parameter", "votes", seq),
-            named("result-kind", "1", qty),
-            link("result-type", qty),
-        ],
+        vec![named("result-kind", "1", qty), link("result-type", qty)],
     )?;
     let claim = s.put(
         Kind::Claim,
@@ -341,7 +302,7 @@ fn a_series_can_include_more_arguments_than_a_program_has_parameters() -> Result
     let mut arguments = vec![];
     for value in 1..=40 {
         let id = s.application(claim, rule, s.number(unit, value)?)?;
-        links.push(named("argument", &format!("{value:02}"), id));
+        links.push(named("argument", format!("{value:02}"), id));
         arguments.push(id);
     }
     let aggregate = s.put(Kind::Derivation, json!({"facts":{}}), links)?;
@@ -373,18 +334,17 @@ fn one_fact_series_can_supply_two_independently_typed_parameters() -> Result<()>
         json!({"type":"datatype","constructors":{"supported":[],"refuted":[]}}),
         vec![],
     )?;
-    let left = study.define(json!({"type":"sequence"}), vec![link("item-type", yes)])?;
-    let right = study.define(json!({"type":"sequence"}), vec![link("item-type", either)])?;
-    let choose = study.define(
+    let left = study.sequence(yes)?;
+    let right = study.sequence(either)?;
+    let choose = study.program(
+        &[("positive", left), ("ordinary", right)],
         json!({
-            "type":"method","parameters":["positive","ordinary"],"requires":[4],
+            "type":"method","requires":[4],
             "steps":[{"op":"input","name":"positive"},{"op":"input","name":"ordinary"},
                 {"op":"length","sequence":1},{"op":"constant","value":[1,1]},
                 {"op":"equal","left":2,"right":3},{"op":"at","sequence":0,"index":0}]
         }),
         vec![
-            named("parameter", "positive", left),
-            named("parameter", "ordinary", right),
             named("result-kind", "2", n),
             named("unit", "3", unit),
             link("result-type", yes),
@@ -492,20 +452,14 @@ fn interpretations_type_check_undecided_auxiliary_inputs() -> Result<()> {
             waiting.interpretations.get("total"),
             Some(Judgment::Open { .. })
         ));
-        assert!(
-            waiting
-                .open_tasks
-                .keys()
-                .any(|k| k.criterion.as_deref() == Some(Problem::JudgmentIncomplete.code()))
-        );
+        support::assert_task(&waiting, |k| {
+            k.criterion.as_deref() == Some(Problem::JudgmentIncomplete.code())
+        });
         let wrong = assess(incompatible)?;
         assert!(wrong.synthesis.is_none());
-        assert!(
-            wrong
-                .open_tasks
-                .keys()
-                .any(|k| k.criterion.as_deref() == Some(Problem::Incompatible.code()))
-        );
+        support::assert_task(&wrong, |k| {
+            k.criterion.as_deref() == Some(Problem::Incompatible.code())
+        });
     }
     Ok(())
 }

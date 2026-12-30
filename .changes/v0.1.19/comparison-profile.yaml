@@ -1,0 +1,5 @@
+kind: upgrade
+body: Compare checks signed inputs against a registered validator, method and criterion. Named evidence can return a typed result and a separate positive, negative or open criterion. Only a protected study checks independent control and reported resource use.
+custom:
+  area: Scientific comparisons
+  action: Use Archive::compare_registered with an explicit ComparisonRule in Rust. Select evidence-comparison for named inputs in the CLI. Keep defined-study for controlled experiments.

@@ -1,24 +1,21 @@
 //! Authenticated archive admission, immutable laboratory lineages and indexed reads.
-use crate::store::scalar;
 mod review;
 pub(super) mod tree;
 pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
 
-use super::{Archive, ArchiveLimits, ObjectAvailability, insert, validate};
-use crate::{
-    profile::{Document, PROFILE, PUBLIC, allows},
-    wire::Id,
+use super::{
+    Archive, ArchiveError::*, ArchiveLimits, NotVisible, ObjectAvailability, insert_bytes, validate,
 };
-use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
+use crate::profile::{PROFILE, PUBLIC, PUBLIC_ID};
+use rusqlite::{OptionalExtension, params};
 use tree::Tree;
 
 pub const BLOCK: usize = 256 * 1024;
 pub(super) const MAX_INDEXED_EDGES: usize = 4096;
 pub const MEMBERS: usize = 64;
+pub const MAX_TIPS: usize = 1024;
 // Includes the largest set of logical parents, jump pointers, unresolved
 // references, positioned rows and an escaped source name.
 pub(super) const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
@@ -38,9 +35,8 @@ pub(super) enum Descriptor {
     Rebuilt = 1,
 }
 
-crate::profile::unique_json::json_object! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Position {
         pub stream: Id,
         pub block: u64,
@@ -80,7 +76,7 @@ impl Item {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Head {
-    pub origins: BTreeSet<Id>,
+    pub origins: IdSet,
     pub inventory: Id,
     pub count: u64,
     pub bootstrap: bool,
@@ -91,16 +87,21 @@ pub struct Head {
     pub tree: Id,
     pub delta: Vec<Member>,
     pub missing: u64,
-    pub unresolved: BTreeSet<Id>,
+    pub unresolved: IdSet,
     pub opaque: u64,
     pub restricted: bool,
 }
 impl Head {
+    /// Even complete ancestry cannot establish disclosure of restricted members.
+    pub(crate) fn limited(&self) -> bool {
+        self.restricted || self.opaque != 0 || self.missing != 0 || !self.unresolved.is_empty()
+    }
+
     pub fn manifest(&self) -> Result<super::Manifest> {
         Ok(self.commitment()?.0)
     }
 
-    pub(super) fn commitment(&self) -> Result<(super::Manifest, Vec<u8>)> {
+    fn commitment(&self) -> Result<(super::Manifest, Vec<u8>)> {
         super::inventory::validate_parents(&self.origins)?;
         let bytes = serde_json::to_vec(self)?;
         let manifest = super::Manifest {
@@ -121,7 +122,7 @@ pub struct Admission {
     pub io: PageIo,
 }
 
-fn object(id: Id) -> String {
+pub(super) fn object(id: Id) -> String {
     format!("o/{id}")
 }
 fn required(id: Id) -> String {
@@ -130,7 +131,7 @@ fn required(id: Id) -> String {
 fn position(slot: &Position) -> String {
     format!("b/{}/{:016x}", slot.stream, slot.block)
 }
-fn dependency(changes: &mut BTreeMap<String, Id>, references: &mut BTreeSet<Id>, from: Id, to: Id) {
+fn dependency(changes: &mut BTreeMap<String, Id>, references: &mut IdSet, from: Id, to: Id) {
     changes.insert(format!("r/{to}/{from}"), from);
     changes.insert(format!("f/{from}/{to}"), to);
     references.insert(to);
@@ -148,24 +149,49 @@ fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u6
         .transpose()
 }
 
+/// A reconstruction checks a predecessor's binding under the selected
+/// head's permissions and budget. It grants no reads at that predecessor.
+enum MemberRead<'a> {
+    At(Id, &'a str),
+    Rebuild(Id, &'a mut ArchiveLimits),
+}
+
 impl Archive {
     pub fn custody_head(&self, id: Id) -> Result<Head> {
-        self.custody_head_if_present(id)?
-            .context("unadmitted paged head")
+        self.custody_head_if_present(id)?.context(UnknownSnapshot)
     }
 
     pub(super) fn custody_head_if_present(&self, id: Id) -> Result<Option<Head>> {
         self.descriptor(id, Descriptor::Rebuilt)
     }
     pub(super) fn descriptor(&self, id: Id, minimum: Descriptor) -> Result<Option<Head>> {
-        scalar::<Vec<u8>>(
-            &self.db,
-            "SELECT CASE WHEN length(data)<=?3 THEN data END
+        Ok(self.descriptor_evidence(id, minimum)?.map(|(h, _)| h))
+    }
+
+    pub(super) fn descriptor_evidence(
+        &self,
+        id: Id,
+        minimum: Descriptor,
+    ) -> Result<Option<(Head, bool)>> {
+        let row: Option<(Vec<u8>, bool)> = self
+            .db
+            .prepare_cached(
+                "SELECT CASE WHEN length(data)<=?3 THEN data END,rebuilt=1
              FROM custody_heads WHERE id=?1 AND rebuilt BETWEEN ?2 AND 1",
-            params![id, minimum as i64, MAX_DESCRIPTOR_BYTES as i64],
-        )
-        .optional()?
-        .map(|data| {
+            )?
+            .query_row(
+                params![id, minimum as i64, MAX_DESCRIPTOR_BYTES as i64],
+                |r| r.try_into(),
+            )
+            .optional()?;
+        row.map(|(stored, rebuilt)| {
+            if let Some((pin, bytes, head)) = &*self.descriptor.borrow()
+                && *pin == id
+                && bytes == &stored
+            {
+                return Ok((head.clone(), rebuilt));
+            }
+            let data = super::packing::read_json(stored.clone(), MAX_DESCRIPTOR_BYTES)?;
             let h: Head = serde_json::from_slice(&data)?;
             let (manifest, canonical) = h.commitment()?;
             manifest.verify(id)?;
@@ -186,41 +212,34 @@ impl Archive {
                     && canonical == data,
                 "invalid custody descriptor"
             );
-            Ok(h)
+            self.descriptor.replace(Some((id, stored, h.clone())));
+            Ok((h, rebuilt))
         })
         .transpose()
     }
     /// Private local branch tips for crash recovery. Historical parents stay addressable.
     pub fn custody_tips(&self, source: &str, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
-        ensure!((1..=1024).contains(&limit), "invalid tip page size");
-        let mut q = self.db.prepare(
-            "SELECT head FROM custody_tips WHERE source=? AND head>? ORDER BY head LIMIT ?",
-        )?;
-        q.query_and_then(
+        super::inventory::validate_source(source)?;
+        ensure!((1..=MAX_TIPS).contains(&limit), InvalidTipLimit);
+        self.candidates(
+            "SELECT head FROM custody_tips WHERE source=? AND head>coalesce(?,zeroblob(0)) ORDER BY head LIMIT ?",
             params![
                 source,
-                after.map(|v| v.to_string()).unwrap_or_default(),
+                after,
                 limit as i64
             ],
-            |r| Ok(r.get(0)?),
-        )?
-        .collect()
-    }
-    fn jump(&self, id: Id, level: u32) -> Result<Option<Id>> {
-        Ok(scalar(
-            &self.db,
-            "SELECT ancestor FROM custody_jumps WHERE head=? AND level=?",
-            params![id, level],
         )
-        .optional()?)
     }
-    pub(super) fn custody_jumps(&self, mut ancestor: Option<Id>) -> Result<Vec<Id>> {
+    fn custody_jumps(&self, mut ancestor: Option<Id>) -> Result<Vec<Id>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT ancestor FROM custody_jumps WHERE head=? AND level=?")?;
         let mut jumps = Vec::new();
-        let mut level = 0;
         while let Some(a) = ancestor {
+            ancestor = query
+                .query_row(params![a, jumps.len() as i64], |r| r.get(0))
+                .optional()?;
             jumps.push(a);
-            ancestor = self.jump(a, level)?;
-            level += 1;
         }
         Ok(jumps)
     }
@@ -231,7 +250,16 @@ impl Archive {
         parent: Option<Id>,
         items: &[Item],
     ) -> Result<Admission> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        self.write_batch(|| self.custody_append_in(source, parent, items))
+    }
+
+    pub(crate) fn custody_append_in(
+        &self,
+        source: &str,
+        parent: Option<Id>,
+        items: &[Item],
+    ) -> Result<Admission> {
+        debug_assert!(!self.db.is_autocommit());
         let admission = self.admit_batch(
             source,
             parent,
@@ -241,7 +269,7 @@ impl Archive {
             None,
         )?;
         self.register_local(
-            &self.custody_head(admission.head)?.manifest()?,
+            admission.head,
             parent,
             parent.is_none() && items.iter().all(|item| !item.member.absent),
         )?;
@@ -252,7 +280,6 @@ impl Archive {
                 self.mark_supplied(admission.head, item.member.id)?;
             }
         }
-        tx.commit()?;
         Ok(admission)
     }
 
@@ -261,33 +288,28 @@ impl Archive {
         source: &str,
         parent: Option<Id>,
         items: &[Item],
-        origins: &BTreeSet<Id>,
+        origins: &IdSet,
         bootstrap_members: bool,
         mut replay: Option<(Id, &mut ArchiveLimits)>,
     ) -> Result<Admission> {
+        super::inventory::validate_source(source)?;
         ensure!(
-            !source.is_empty()
-                && source.len() <= 256
-                && items.len() <= MEMBERS
-                && (!items.is_empty() || !bootstrap_members),
-            "invalid source or batch size"
+            items.len() <= MEMBERS && (!items.is_empty() || !bootstrap_members),
+            InvalidCustodyBatch
         );
         let previous = parent.map(|id| self.custody_head(id)).transpose()?;
         ensure!(
             previous.as_ref().is_none_or(|h| h.source == source),
-            "source changed within lineage"
+            CustodySourceMismatch
         );
         let sequence = previous.as_ref().map_or(Ok(1), |h| {
             h.sequence.checked_add(1).context("sequence overflow")
         })?;
         let root = previous.as_ref().map(|h| h.tree);
-        let mut missing = previous.as_ref().map_or(0, |h| h.missing);
-        let mut unresolved = previous
+        let (mut missing, mut unresolved, mut opaque, mut restricted) = previous
             .as_ref()
-            .map(|h| h.unresolved.clone())
+            .map(|h| (h.missing, h.unresolved.clone(), h.opaque, h.restricted))
             .unwrap_or_default();
-        let mut opaque = previous.as_ref().map_or(0, |h| h.opaque);
-        let mut restricted = previous.as_ref().is_some_and(|h| h.restricted);
         let mut tree = Tree::new(&self.db);
         let mut changes = BTreeMap::new();
         let mut previous_tails = BTreeMap::new();
@@ -295,20 +317,17 @@ impl Archive {
         let mut references = BTreeSet::new();
         // The batch budget covers submitted bytes. Genesis derives its bootstrap locally.
         let total: usize = items.iter().map(|item| item.bytes.len()).sum();
-        ensure!(items.len() == 1 || total <= BATCH_BYTES, "paged byte limit");
+        ensure!(
+            items.len() == 1 || total <= BATCH_BYTES,
+            CustodyBatchByteLimit
+        );
         let mut edges = 0_usize;
-        let public = Id::blob(PUBLIC);
-        let bootstrap = if bootstrap_members {
-            [PUBLIC, PROFILE]
-                .into_iter()
-                .map(|b| Item::blob(b.to_vec(), public))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let keys = bootstrap
-            .iter()
-            .chain(items)
+        let public = *PUBLIC_ID;
+        let bootstrap =
+            bootstrap_members.then(|| [PUBLIC, PROFILE].map(|b| Item::blob(b.to_vec(), public)));
+        let batch = bootstrap.iter().flatten().chain(items);
+        let keys = batch
+            .clone()
             .flat_map(|item| {
                 let id = item.member.id;
                 [object(id), required(id)]
@@ -317,7 +336,7 @@ impl Archive {
             })
             .collect();
         let known = tree.lookup_many(root, keys)?;
-        for item in bootstrap.iter().chain(items) {
+        for item in batch {
             let Member {
                 id,
                 access,
@@ -325,10 +344,7 @@ impl Archive {
                 absent,
             } = item.member;
             let (access, record) = if absent {
-                ensure!(
-                    item.bytes.is_empty() && slot.is_none(),
-                    "absent member carries data"
-                );
+                ensure!(item.bytes.is_empty() && slot.is_none(), InvalidCustodyBatch);
                 (absent_policy(), None)
             } else {
                 (access, validate(id, &item.bytes, access)?)
@@ -336,7 +352,7 @@ impl Archive {
             if let Some(ref slot) = slot {
                 ensure!(
                     !id.is_record() && !item.bytes.is_empty() && item.bytes.len() <= BLOCK,
-                    "invalid raw block"
+                    InvalidStreamBlock
                 );
                 references.insert(slot.stream);
                 dependency(&mut changes, &mut references, slot.stream, id);
@@ -344,23 +360,30 @@ impl Archive {
                 if let Some(&old) = known.get(&key)
                     && old != id
                 {
-                    let parent = previous.as_ref().context("missing stream parent")?;
+                    let (prior, pin) = previous
+                        .as_ref()
+                        .zip(parent)
+                        .context("missing stream parent")?;
                     ensure!(
-                        last_block(&mut tree, parent, slot.stream)? == Some((slot.block, old)),
-                        "only the final stream block can grow"
+                        last_block(&mut tree, prior, slot.stream)? == Some((slot.block, old)),
+                        StreamConflict
                     );
+                    let scope = match &mut replay {
+                        Some((selected, limits)) => MemberRead::Rebuild(*selected, limits),
+                        None => MemberRead::At(pin, "read"),
+                    };
                     let (prefix, original_access) =
-                        self.read_bound_member(&mut tree, parent, old, "read", replay.as_mut())?;
+                        self.read_member(&mut tree, prior, old, scope)?;
                     ensure!(
                         access == original_access
                             && item.bytes.len() > prefix.len()
                             && item.bytes.starts_with(&prefix),
-                        "stream extension must preserve the previous bytes and access"
+                        StreamConflict
                     );
                     previous_tails.insert(key.clone(), old);
                 }
                 if let Some(old) = changes.insert(key, id) {
-                    ensure!(old == id, "conflicting raw block");
+                    ensure!(old == id, StreamConflict);
                 }
             }
             let key = object(id);
@@ -370,7 +393,7 @@ impl Archive {
                 prior = changes.insert(key, access).or(prior);
             }
             if let Some(old) = prior {
-                ensure!(old == access, "conflicting access");
+                ensure!(old == access, ObjectConflict);
                 continue;
             }
             added.insert(id);
@@ -419,8 +442,9 @@ impl Archive {
                 }
             }
             ensure!(
-                insert(&self.db, id, &item.bytes, access)? == ObjectAvailability::Available,
-                "payload withdrawn"
+                insert_bytes(&self.db, id, &item.bytes, access, false)?
+                    == ObjectAvailability::Available,
+                NotVisible("payload withdrawn")
             );
         }
         for &id in &added {
@@ -440,7 +464,7 @@ impl Archive {
             if !added.contains(&id) && !known.contains_key(&object(id)) && !known.contains_key(&key)
             {
                 missing += 1;
-                if unresolved.len() < 64 {
+                if unresolved.len() < MEMBERS {
                     unresolved.insert(id);
                 }
             }
@@ -466,29 +490,38 @@ impl Archive {
             opaque,
             restricted,
         };
+        Ok(Admission {
+            head: self.keep_descriptor(&head, Descriptor::Rebuilt)?,
+            sequence,
+            io: tree.io,
+        })
+    }
+
+    /// Redelivery may strengthen a header to a checked inventory or a full
+    /// reconstruction. Only the reconstruction installs the ancestor index.
+    pub(super) fn keep_descriptor(&self, head: &Head, evidence: Descriptor) -> Result<Id> {
         let (manifest, bytes) = head.commitment()?;
         ensure!(
             bytes.len() <= MAX_DESCRIPTOR_BYTES,
             "oversized custody descriptor"
         );
         let id = manifest.id()?;
-        if self.db.execute(
-            "INSERT INTO custody_heads VALUES(?,?,1)
-             ON CONFLICT(id) DO UPDATE SET rebuilt=1 WHERE rebuilt<1",
-            params![id, bytes],
-        )? != 0
-        {
+        let changed = self
+            .db
+            .prepare_cached(
+                "INSERT INTO custody_heads VALUES(?,?,?)
+                 ON CONFLICT(id) DO UPDATE SET rebuilt=excluded.rebuilt
+                 WHERE rebuilt < excluded.rebuilt",
+            )?
+            .execute(params![id, super::packing::json(bytes), evidence as i64])?;
+        if changed != 0 && matches!(evidence, Descriptor::Rebuilt) {
             for (level, ancestor) in head.ancestors.iter().enumerate() {
                 self.db
                     .prepare_cached("INSERT INTO custody_jumps VALUES(?,?,?)")?
                     .execute(params![id, level as i64, ancestor])?;
             }
         }
-        Ok(Admission {
-            head: id,
-            sequence,
-            io: tree.io,
-        })
+        Ok(id)
     }
 
     fn read_member(
@@ -496,68 +529,74 @@ impl Archive {
         tree: &mut Tree<'_>,
         h: &Head,
         id: Id,
-        purpose: &str,
-    ) -> Result<(Vec<u8>, Id)> {
-        self.read_bound_member(tree, h, id, purpose, None)
-    }
-
-    fn read_bound_member(
-        &self,
-        tree: &mut Tree<'_>,
-        h: &Head,
-        id: Id,
-        purpose: &str,
-        replay: Option<&mut (Id, &mut ArchiveLimits)>,
+        scope: MemberRead<'_>,
     ) -> Result<(Vec<u8>, Id)> {
         let access = tree
             .get(h.tree, &object(id))?
-            .context("outside inventory")?;
-        // A complete reconstruction checks the parent's binding using bytes
-        // admitted at the selected head. It grants no reads at the parent.
-        let pin = if let Some((selected, limits)) = replay {
-            limits.charge(self.size(access)?)?;
-            limits.charge(self.size(id)?)?;
-            *selected
-        } else {
-            h.manifest()?.id()?
+            .context(NotVisible("outside inventory"))?;
+        let (pin, purpose) = match scope {
+            MemberRead::At(pin, purpose) => (pin, purpose),
+            MemberRead::Rebuild(selected, limits) => {
+                limits.charge(self.size(access)?)?;
+                limits.charge(self.size(id)?)?;
+                (selected, "read")
+            }
         };
-        ensure!(!self.omitted(pin, id)?, "withheld member");
+        ensure!(!self.omitted(pin, id)?, NotVisible("withheld member"));
         for grant in super::grant_chain(access) {
             ensure!(
-                tree.get(h.tree, &object(grant))? == Some(Id::blob(PUBLIC))
+                tree.get(h.tree, &object(grant))? == Some(*PUBLIC_ID)
                     && !self.omitted(pin, grant)?,
-                "missing access descriptor"
+                NotVisible("missing access descriptor")
             );
         }
-        self.check_access(access, |p| allows(p, purpose))?;
-        let (bytes, actual) = self.raw(id)?.context("unavailable archive member")?;
+        self.check_access(access, purpose)?;
+        let (bytes, actual) = self
+            .raw(id)?
+            .context(NotVisible("unavailable archive member"))?;
         ensure!(actual == access, "inconsistent custody descriptor");
         super::AccessUse::Purpose(purpose).check_derivative(id, &bytes)?;
         Ok((bytes, access))
     }
-    /// Read permission and policy of the stream descriptor used for new measurement blocks.
-    pub fn custody_stream_access(&self, head: Id, stream: Id) -> Result<Id> {
+    fn with_stream<T>(
+        &self,
+        head: Id,
+        stream: Id,
+        read: impl FnOnce(&Head, &mut Tree<'_>, Id) -> Result<T>,
+    ) -> Result<T> {
         self.with_read_view(|| {
             let h = self.custody_head(head)?;
             let mut tree = Tree::new(&self.db);
-            let (_, access) = self.read_member(&mut tree, &h, stream, "read")?;
-            Ok(access)
+            let (_, access) =
+                self.read_member(&mut tree, &h, stream, MemberRead::At(head, "read"))?;
+            read(&h, &mut tree, access)
         })
+    }
+    /// Read permission and policy of the stream descriptor used for new measurement blocks.
+    pub fn custody_stream_access(&self, head: Id, stream: Id) -> Result<Id> {
+        self.with_stream(head, stream, |_, _, access| Ok(access))
     }
     /// Exclusive end offset of the last positioned block at this immutable head.
     pub fn custody_stream_end(&self, head: Id, stream: Id) -> Result<u64> {
-        self.with_read_view(|| {
-            let h = self.custody_head(head)?;
-            let mut tree = Tree::new(&self.db);
-            self.read_member(&mut tree, &h, stream, "read")?;
-            let Some((block, id)) = last_block(&mut tree, &h, stream)? else {
-                return Ok(0);
+        Ok(self.stream_tail(head, stream)?.1)
+    }
+
+    /// The access policy, end and any partial block must come from the same view.
+    pub(crate) fn stream_tail(&self, head: Id, stream: Id) -> Result<(Id, u64, Vec<u8>)> {
+        self.with_stream(head, stream, |h, tree, access| {
+            let Some((block, id)) = last_block(tree, h, stream)? else {
+                return Ok((access, 0, vec![]));
             };
-            let (bytes, _) = self.read_member(&mut tree, &h, id, "read")?;
-            block
+            let (mut bytes, _) = self.read_member(tree, h, id, MemberRead::At(head, "read"))?;
+            ensure!((1..=BLOCK).contains(&bytes.len()), InvalidStreamBlock);
+            let end = block
                 .checked_mul(BLOCK as u64)
                 .and_then(|offset| offset.checked_add(bytes.len() as u64))
-                .context("stream offset overflow")
+                .context("stream offset overflow")?;
+            if bytes.len() == BLOCK {
+                bytes.clear();
+            }
+            Ok((access, end, bytes))
         })
     }
 
@@ -572,17 +611,16 @@ impl Archive {
     ) -> Result<(Vec<u8>, PageIo)> {
         self.with_read_view(|| {
             let mut tree = Tree::new(&self.db);
-            let (bytes, _) = self.read_member(&mut tree, &self.custody_head(head)?, id, purpose)?;
+            let header = self.custody_head(head)?;
+            let (bytes, _) =
+                self.read_member(&mut tree, &header, id, MemberRead::At(head, purpose))?;
             Ok((bytes, tree.io))
         })
     }
     pub fn custody_range(&self, head: Id, stream: Id, offset: u64, len: usize) -> Result<Vec<u8>> {
-        ensure!(len <= BATCH_BYTES, "range exceeds read budget");
-        let end = offset.checked_add(len as u64).context("range overflow")?;
-        self.with_read_view(|| {
-            let h = self.custody_head(head)?;
-            let mut tree = Tree::new(&self.db);
-            self.read_member(&mut tree, &h, stream, "read")?;
+        ensure!(len <= BATCH_BYTES, StreamRangeLimit);
+        let end = offset.checked_add(len as u64).context(InvalidStreamRange)?;
+        self.with_stream(head, stream, |h, tree, _| {
             let mut out = Vec::with_capacity(len);
             let mut cursor = offset;
             while cursor < end {
@@ -592,14 +630,11 @@ impl Archive {
                 };
                 let id = tree
                     .get(h.tree, &position(&slot))?
-                    .context("unavailable raw block")?;
-                let (data, _) = self.read_member(&mut tree, &h, id, "read")?;
+                    .context(NotVisible("unavailable raw block"))?;
+                let (data, _) = self.read_member(tree, h, id, MemberRead::At(head, "read"))?;
                 let start = (cursor % BLOCK as u64) as usize;
                 let n = (BLOCK - start).min((end - cursor) as usize);
-                out.extend_from_slice(
-                    data.get(start..start + n)
-                        .context("range outside stored block")?,
-                );
+                out.extend_from_slice(data.get(start..start + n).context(InvalidStreamRange)?);
                 cursor += n as u64;
             }
             Ok(out)

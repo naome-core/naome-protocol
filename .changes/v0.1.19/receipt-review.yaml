@@ -1,0 +1,5 @@
+kind: upgrade
+body: Review checks origin, replay and standing for any receipt. The recipient can also pin previously available argument links, check independence across groups and require concealed outcomes under a signed release.
+custom:
+  area: Evidence review
+  action: Use Case.inputs and Case.group in place of features and partition. Replace feature_cutoff and forecast_plan with commitment.cutoff and commitment.plan. Use commitment.bindings to require particular links and concealed_roles for additional outcomes.

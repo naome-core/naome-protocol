@@ -1,0 +1,5 @@
+kind: upgrade
+body: Project can publish named values from a replayed receipt, its claim and recorded dependencies. The new archive contains a signed selection. Its source mapping stays with the custodian. Registered scores use the same selection mechanism. Only a verified registration can authorize their separate signature and queries.
+custom:
+  area: Evidence disclosure
+  action: In Rust replace project_hull and project_hull_with_access with project. Pass the access ID and None for a registered disclosure or Some with an explicit selection.

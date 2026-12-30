@@ -1,53 +1,30 @@
 mod calibration_warrants;
 
 use super::{
-    EvidenceView, Method, ReadInventory,
+    EvidenceView, ReadInventory,
     calibration_identity::CalibrationIdentities,
-    correction::{CalibrationLimits, MeasurementUse, Notice},
+    correction::{CalibrationLimits, Notice},
     dependency_correction::{CorrectionImpact, DependencyCorrection, correction_keys},
     inventory::UnscannedRecords,
+    usage::{EvidenceUse, MeasurementUse, RecordedUses, active_inputs},
 };
+use crate::prelude::*;
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RESEARCH_POLICY},
-    store::{Archive, InventoryReader, ReadBudget, Snapshot},
-    wire::Id,
+    profile::CALIBRATION_EVENT_IDENTITY,
+    store::{Archive, InventoryReader, ReadBudget},
 };
-use anyhow::{Context, Result, ensure};
-use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
 
 impl Archive {
-    /// Route an exact-version input correction from a pinned head. Other notice types,
-    /// aliases and incompletely indexed horizons retain the general bounded scan.
-    pub fn impact_head(
-        &self,
-        head: Id,
+    /// Trace the scientific effects of a correction. Only an explicit recipient
+    /// policy can admit links between independently recorded calibrations.
+    pub fn impact<'a>(
+        &'a self,
+        pin: impl Into<crate::store::Inventory<'a>>,
         notice: Id,
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Impact> {
-        self.with_read_view(|| {
-            self.inventory_reader(head)?
-                .notice_impact(notice, budget, policy)
-        })
-    }
-
-    pub fn impact(&self, s: &Snapshot, notice: Id, budget: usize) -> Result<Impact> {
-        self.impact_with_policy(s, notice, budget, None)
-    }
-
-    /// Trace a correction. An explicit recipient policy admits physical identity
-    /// links between independently recorded calibrations at this snapshot.
-    pub fn impact_with_policy(
-        &self,
-        s: &Snapshot,
-        notice: Id,
-        budget: usize,
-        policy: Option<Id>,
-    ) -> Result<Impact> {
-        self.with_read_view(|| {
-            InventoryReader::materialized(self, s).notice_impact(notice, budget, policy)
-        })
+        self.with_inventory(pin, |view| view.notice_impact(notice, budget, policy))
     }
 }
 
@@ -56,7 +33,7 @@ impl Archive {
 struct IndexedInputs {
     inventory: ReadInventory,
     policy: Option<Document>,
-    selector: Option<BTreeSet<Id>>,
+    selector: Option<IdSet>,
 }
 
 impl InventoryReader<'_> {
@@ -64,8 +41,8 @@ impl InventoryReader<'_> {
         let Some(id) = id else { return Ok(None) };
         let policy = self.read(id)?;
         ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            "unsupported impact policy"
+            policy.is_research_policy(),
+            crate::store::ArchiveError::UnsupportedImpactPolicy
         );
         Ok(Some(policy))
     }
@@ -77,11 +54,11 @@ impl InventoryReader<'_> {
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Option<IndexedInputs>> {
-        let head = self.id()?;
+        let head = self.id();
         let Ok(proof) = self.archive.custody_head(head) else {
             return Ok(None);
         };
-        if !(1..=100_000).contains(&budget) {
+        if !crate::store::custody::Federation::BUDGET.contains(&budget) {
             return Ok(None);
         }
         let source = correction.source;
@@ -95,10 +72,13 @@ impl InventoryReader<'_> {
             return Ok(None);
         }
         let mut inventory = ReadInventory::default();
-        for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
-            if !inventory.read(self, id) {
-                return Ok(None);
-            }
+        let read = |inventory: &mut ReadInventory, ids: &IdSet| {
+            ids.iter().all(|&id| {
+                !id.is_record() || inventory.documents.contains_key(&id) || inventory.read(self, id)
+            })
+        };
+        if !read(&mut inventory, &route.dependents) {
+            return Ok(None);
         }
         let policy = self.impact_policy(policy)?;
         let selector = policy
@@ -122,18 +102,11 @@ impl InventoryReader<'_> {
                 inventory
                     .documents
                     .values()
-                    .filter(|d| {
-                        d.kind == Kind::Occurrence && d.roles("source-input").any(|id| id == source)
-                    })
+                    .filter(|d| d.kind == Kind::Occurrence && d.links_to("source-input", source))
                     .flat_map(|d| d.roles("type")),
             );
-            if extra.len() > budget {
+            if extra.len() > budget || !read(&mut inventory, &extra) {
                 return Ok(None);
-            }
-            for target in extra.into_iter().filter(|id| id.is_record()) {
-                if !inventory.documents.contains_key(&target) && !inventory.read(self, target) {
-                    return Ok(None);
-                }
             }
         }
         Ok(Some(IndexedInputs {
@@ -145,23 +118,25 @@ impl InventoryReader<'_> {
 
     fn notice_impact(&self, notice: Id, budget: usize, policy: Option<Id>) -> Result<Impact> {
         let n = self.read(notice)?;
-        ensure!(n.kind == Kind::Notice, "expected notice");
+        ensure!(
+            n.kind == Kind::Notice,
+            crate::store::ArchiveError::ExpectedNotice
+        );
         let correction_notice = Notice(&n);
         let is_input = DependencyCorrection::is_correction(&n);
-        let has_calibration = !is_input && n.roles("calibration").next().is_some();
+        let has_calibration = !is_input && n.has_role("calibration");
         let targets = correction_notice.target_endpoints();
         ensure!(
             is_input || has_calibration || !targets.is_empty(),
-            "missing notice target"
+            crate::store::ArchiveError::MissingNoticeTarget
         );
         let (inventory, frontier, unscanned);
         let input = is_input
             .then(|| DependencyCorrection::parse(&n, self))
             .transpose()?;
-        let candidates = if let Some(correction) = &input {
-            self.indexed_inputs(notice, correction, budget, policy)?
-        } else {
-            None
+        let candidates = match &input {
+            Some(correction) => self.indexed_inputs(notice, correction, budget, policy)?,
+            None => None,
         };
         let indexed = candidates.is_some();
         let (selected_policy, selector) = if let Some(inputs) = candidates {
@@ -186,7 +161,7 @@ impl InventoryReader<'_> {
             inventory: &inventory,
         };
         let mut result = Impact {
-            snapshot: self.id()?,
+            snapshot: self.id(),
             unscanned,
             notice,
             frontier,
@@ -204,7 +179,7 @@ impl InventoryReader<'_> {
                         policy,
                         budget,
                         inputs,
-                        &ReadBudget::new(super::default_byte_limit()),
+                        &ReadBudget::standard(),
                         |active| {
                             evidence
                                 .signed_corrections(&keys, Some(active))
@@ -234,42 +209,40 @@ impl InventoryReader<'_> {
         };
         // A mixed notice has two independent routes. Limits on a calibration use
         // do not narrow an explicit challenge, and a target cannot widen the calibration.
-        let mut affected = BTreeSet::new();
         let recorded = selected_policy
             .as_ref()
             .and_then(|p| crate::science::Grants::read(p).ok())
-            .map(|grants| {
-                super::correction::RecordedUses::resolve(docs, docs.keys().copied(), grants, budget)
-            })
+            .map(|grants| RecordedUses::resolve(docs, docs.keys().copied(), grants, budget))
             .unwrap_or_default();
-        let linked_uses =
-            || identities.affected_uses(&evidence, notice, &n, docs.keys().copied(), budget, None);
-        if has_calibration {
-            match (n.one("calibration"), correction_notice.calibration_limits()) {
-                (Ok(source), Ok(limits)) => {
-                    affected = trace_notice_impact(
-                        docs,
-                        &recorded,
-                        correction_notice,
-                        &[source].into(),
-                        Some(&limits),
-                        linked_uses()?.collect_into(&mut result.frontier),
-                        |_| Ok(BTreeSet::new()),
-                    )?;
-                }
-                _ => {
-                    result.frontier.insert(notice);
-                }
-            }
+        let calibration = n
+            .optional("calibration")
+            .ok()
+            .flatten()
+            .and_then(|source| Some((source, correction_notice.calibration_limits().ok()?)));
+        let mut linked = if has_calibration && calibration.is_none() {
+            result.frontier.insert(notice);
+            BTreeSet::new()
+        } else {
+            identities
+                .affected_uses(&evidence, notice, &n, docs.keys().copied(), budget, None)?
+                .collect_into(&mut result.frontier)
+        };
+        let mut affected = BTreeSet::new();
+        if let Some((source, limits)) = calibration {
+            affected = trace_notice_impact(
+                docs,
+                &recorded,
+                correction_notice,
+                &[source].into(),
+                Some(&limits),
+                std::mem::take(&mut linked),
+                |_| Ok(BTreeSet::new()),
+            )?;
         }
         if !targets.is_empty() {
-            let warrants = calibration_warrants::CalibrationWarrants::new(docs, correction_notice);
-            let mut linked_targets = if has_calibration {
-                BTreeSet::new()
-            } else {
-                linked_uses()?.collect_into(&mut result.frontier)
-            };
-            linked_targets.extend(attestation_uses(
+            let warrants =
+                calibration_warrants::CalibrationWarrants::new(&inventory, correction_notice);
+            linked.extend(attestation_uses(
                 docs,
                 correction_notice,
                 &targets,
@@ -281,17 +254,8 @@ impl InventoryReader<'_> {
                 correction_notice,
                 &targets,
                 None,
-                linked_targets,
-                |id| {
-                    warrants.users(
-                        id,
-                        correction_notice,
-                        &evidence,
-                        &identities,
-                        budget,
-                        &mut result.frontier,
-                    )
-                },
+                linked,
+                |id| warrants.users(id, &evidence, &identities, budget, &mut result.frontier),
             )?);
         }
         for id in affected {
@@ -303,136 +267,77 @@ impl InventoryReader<'_> {
 
 /// Warrant signatures are selected by a reverse lookup at assessment time.
 fn attestation_uses(
-    docs: &BTreeMap<Id, Document>,
+    docs: &Documents,
     notice: Notice<'_>,
-    targets: &BTreeSet<Id>,
+    targets: &IdSet,
     policy: Option<&Document>,
-) -> Result<BTreeSet<Id>> {
+) -> Result<IdSet> {
     let mut witnesses = BTreeMap::<Id, BTreeSet<&str>>::new();
     let mut authorities = None;
     for signature in targets.iter().filter_map(|id| docs.get(id)) {
-        if signature.kind != Kind::Attestation || !notice.in_scope(&signature.scope) {
-            continue;
-        }
-        let Ok(original) = signature.one("signed-original") else {
-            continue;
-        };
-        let Some(role) = signature.text_field("role") else {
+        let (Ok(original), Some(role)) = (
+            signature.one("signed-original"),
+            signature.text_field("role"),
+        ) else {
             continue;
         };
         let Some(source) = docs.get(&original) else {
             continue;
         };
-        if !matches!(
-            source.kind,
-            Kind::Assessment | Kind::Occurrence | Kind::Projection
-        ) {
+        if !notice.in_scope(&signature.scope)
+            || !matches!(
+                source.kind,
+                Kind::Assessment | Kind::Occurrence | Kind::Projection
+            )
+            || (role == super::usage::OUTCOME
+                && notice.action() == Some("withdraw")
+                && notice.excludes_current_withdrawal(
+                    &source.scope,
+                    MeasurementUse::from_reading(source),
+                ))
+        {
             continue;
         }
         let Ok(key) = signature.attested_by(original, &source.scope, role, None) else {
             continue;
         };
         if let Some(policy) = policy {
-            let keys = match &authorities {
-                Some(keys) => keys,
-                None => authorities.insert(policy.role_keys()?),
-            };
+            let keys = load_once(&mut authorities, || policy.role_keys())?;
             if !keys.get(role).is_some_and(|trusted| trusted.contains(&key)) {
                 continue;
             }
         }
-        if role == "outcome"
-            && notice.action() == Some("withdraw")
-            && notice
-                .excludes_current_withdrawal(&source.scope, MeasurementUse::from_reading(source))
-        {
-            continue;
-        }
         witnesses.entry(original).or_default().insert(role);
     }
-    let mut uses = BTreeSet::new();
     if witnesses.is_empty() {
-        return Ok(uses);
+        return Ok(BTreeSet::new());
     }
-    for (&id, argument) in docs {
-        if argument.kind != Kind::Argument || !notice.in_scope(&argument.scope) {
-            continue;
-        }
-        let (operand, role) = match argument.argument_method() {
-            Some(Method::DefinedRule) => ("outcome", Some("outcome")),
-            Some(Method::Delegated) => ("receipt", Some("assessor")),
-            Some(Method::CertifiedHull) => ("projection", Some("projection")),
-            Some(Method::ReviewedWarrant) => {
-                let profile = argument.one("warrant-profile").ok();
-                if policy.is_some_and(|p| !p.roles("warrant-profile").any(|id| Some(id) == profile))
-                {
-                    continue;
-                }
-                let role = profile
-                    .and_then(|id| docs.get(&id))
-                    .and_then(|d| d.text_field("reviewer_role"));
-                ("review", role)
-            }
-            Some(Method::SignedTests) => {
-                let role = match policy {
-                    Some(p) => {
-                        let Some(name) = argument.text_field("rule") else {
-                            continue;
-                        };
-                        let Some(role) = p
-                            .fields
-                            .get("rules")
-                            .and_then(|r| r.get(name)?.get("role")?.as_str())
-                        else {
-                            continue;
-                        };
-                        Some(role)
-                    }
-                    None => None,
-                };
-                ("test", role)
-            }
-            _ => continue,
-        };
-        if !argument.roles(operand).any(|original| {
-            witnesses
-                .get(&original)
-                .is_some_and(|roles| role.is_none_or(|r| roles.contains(r)))
-        }) {
-            continue;
-        }
-        let measurement =
-            MeasurementUse::for_argument(argument, |id| docs.get(&id)).unwrap_or_default();
-        if notice.action() != Some("withdraw")
-            || !notice.excludes_current_withdrawal(&argument.scope, measurement)
-        {
-            uses.insert(id);
-        }
-    }
-    Ok(uses)
+    Ok(docs
+        .iter()
+        .filter_map(|(&id, doc)| {
+            (notice.in_scope(&doc.scope)
+                && doc.uses_signature(docs, policy, &witnesses)?
+                && (notice.action() != Some("withdraw")
+                    || !notice.excludes_current_withdrawal(
+                        &doc.scope,
+                        MeasurementUse::for_document(doc, |id| docs.get(&id)),
+                    )))
+            .then_some(id)
+        })
+        .collect())
 }
 
 fn trace_notice_impact(
-    docs: &BTreeMap<Id, Document>,
-    recorded: &super::correction::RecordedUses,
+    docs: &Documents,
+    recorded: &RecordedUses,
     notice: Notice<'_>,
-    initial: &BTreeSet<Id>,
+    initial: &IdSet,
     calibration: Option<&CalibrationLimits<'_>>,
-    linked_uses: BTreeSet<Id>,
-    mut warrant_users: impl FnMut(Id) -> Result<BTreeSet<Id>>,
-) -> Result<BTreeSet<Id>> {
+    linked_uses: IdSet,
+    mut warrant_users: impl FnMut(Id) -> Result<IdSet>,
+) -> Result<IdSet> {
     let withdrawal = calibration.is_none() && notice.action() == Some("withdraw");
     let lookup = |id| docs.get(&id);
-    let report_exclusions = |id| {
-        let owner = lookup(id)?;
-        let report = MeasurementUse::reports(owner, lookup)?;
-        Some(move |target| {
-            report(target).is_some_and(|binding| {
-                !binding.also_source
-                    && notice.excludes_current_withdrawal(&owner.scope, binding.coordinates)
-            })
-        })
-    };
     let argument_excluded = |id: Id, argument: &Document| {
         if argument.kind != Kind::Argument || linked_uses.contains(&id) {
             return false;
@@ -445,11 +350,11 @@ fn trace_notice_impact(
         if !withdrawal {
             return false;
         }
-        let common = MeasurementUse::for_argument(argument, |id| docs.get(&id)).unwrap_or_default();
-        if notice.excludes_current_withdrawal(&argument.scope, common) {
+        let usage = EvidenceUse::resolve(Some(argument), |key| docs.get(&key));
+        if notice.excludes_current_withdrawal(&argument.scope, usage.common) {
             return true;
         }
-        let Some(excludes) = report_exclusions(id) else {
+        let Some(excludes) = usage.disjoint_outcomes(notice) else {
             return false;
         };
         let mut exclusions = initial.iter().copied().map(&excludes);
@@ -461,11 +366,10 @@ fn trace_notice_impact(
         }
         // Only a mixed withdrawal needs to distinguish which other targets
         // are reachable. Search the already bounded inventory without I/O.
-        let inputs = super::correction::active_inputs(vec![id], lookup);
+        let inputs = active_inputs([id], lookup);
         initial.intersection(&inputs).copied().all(excludes)
     };
-    let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
-    let mut imports = BTreeSet::new();
+    let mut dependents = BTreeMap::<Id, Vec<(Id, bool)>>::new();
     let mut excluded_uses = BTreeSet::new();
     if withdrawal || calibration.is_some() {
         excluded_uses.extend(
@@ -485,7 +389,7 @@ fn trace_notice_impact(
                         d.roles("calibration").any(|id| initial.contains(&id))
                             && calibration.is_some_and(|limits| limits.excludes(d, None))
                     }
-                    Kind::Occurrence if d.fields.contains_key("gauge") => notice
+                    Kind::Occurrence => notice
                         .excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d)),
                     Kind::Assessment => {
                         let mut arguments = d.roles("argument").peekable();
@@ -513,26 +417,23 @@ fn trace_notice_impact(
         {
             direct.insert(id);
         }
-        let reports = std::cell::LazyCell::new(|| report_exclusions(id));
+        let reports = EvidenceUse::new(Some(d), MeasurementUse::default(), lookup);
         let mut imported = BTreeSet::new();
         if withdrawal {
             d.study_imports(docs, &mut imported);
         }
         for edge in d.active_links() {
-            if recorded.repeated(id, edge)
-                || (recorded.fields(id, edge) && !initial.contains(&edge.target))
-            {
+            if !recorded.follows(id, edge, |target| initial.contains(&target)) {
                 continue;
             }
             // A receipt also lists the report as a flat dependency. Route a
             // disjoint observation through its actual uses, never this shortcut.
             if withdrawal
-                && d.kind == Kind::Assessment
                 && edge.role == "dependency"
                 && initial.contains(&edge.target)
-                && d.dependency_role(edge) == crate::profile::DependencyRole::ReceiptContext
+                && d.has_transcript()
                 && reports
-                    .as_ref()
+                    .disjoint_outcomes(notice)
                     .is_some_and(|excludes| excludes(edge.target))
             {
                 continue;
@@ -550,63 +451,55 @@ fn trace_notice_impact(
             {
                 continue;
             }
-            if imported.contains(&edge.target)
-                && lookup(edge.target).is_some_and(|root| notice.in_scope(&root.scope))
+            let crosses = imported.contains(&edge.target)
+                && lookup(edge.target).is_some_and(|root| notice.in_scope(&root.scope));
+            let users = dependents.entry(edge.target).or_default();
+            if users.last() != Some(&(id, crosses)) {
+                users.push((id, crosses));
+            }
+        }
+    }
+
+    // One record may be reached in more than one capacity. A locally
+    // disjoint use still carries its premises to arguments downstream.
+    // Only an explicit import transfers the original study's withdrawal.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Route {
+        Affected,
+        Premise,
+        Imported,
+    }
+    use Route::*;
+    let roots = initial.union(&linked_uses).map(|&id| (id, Affected));
+    let mut affected = direct;
+    let mut walk = crate::store::BreadthFirst::new(roots);
+    while let Some(((id, route), _)) = walk.pop() {
+        if route == Affected {
+            if !initial.contains(&id) {
+                affected.insert(id);
+            }
+            walk.extend(warrant_users(id)?.into_iter().map(|arg| (arg, Affected)));
+        } else if route == Imported && !notice.in_scope(&docs[&id].scope) {
+            walk.extend([(id, Affected)]);
+        }
+        for &(child, crosses) in dependents.get(&id).into_iter().flatten() {
+            if route == Imported || crosses {
+                walk.extend([(child, Imported)]);
+            }
+            if !excluded_uses.contains(&child)
+                && (route == Affected || docs[&child].kind == Kind::Argument)
             {
-                imports.insert((edge.target, id));
-            }
-            dependents.entry(edge.target).or_default().push(id);
-        }
-    }
-    let mut reached_without_impact = BTreeSet::new();
-    let mut via_import = BTreeSet::new();
-    let mut affected = linked_uses;
-    affected.extend(initial);
-    let mut pending: Vec<_> = affected.iter().copied().collect();
-    while let Some(id) = pending.pop() {
-        let propagates = affected.contains(&id);
-        if propagates {
-            for argument in warrant_users(id)? {
-                if affected.insert(argument) {
-                    pending.push(argument);
-                }
-            }
-        }
-        if let Some(children) = dependents.get(&id) {
-            for &child in children {
-                // Only a path crossing an explicit import carries the
-                // source study's withdrawal into a foreign argument. Its
-                // local coordinates cannot exclude the imported use.
-                let newly_imported = (via_import.contains(&id) || imports.contains(&(id, child)))
-                    && via_import.insert(child);
-                // An unaffected use can still carry premises into another
-                // argument, which evaluates them in its own context.
-                let newly_reached = if (newly_imported && !notice.in_scope(&docs[&child].scope))
-                    || (!excluded_uses.contains(&child)
-                        && (propagates || docs[&child].kind == Kind::Argument))
-                {
-                    affected.insert(child)
-                } else {
-                    withdrawal && !affected.contains(&child) && reached_without_impact.insert(child)
-                };
-                if newly_reached || newly_imported {
-                    pending.push(child);
-                }
+                walk.extend([(child, Affected)]);
+            } else if withdrawal {
+                walk.extend([(child, Premise)]);
             }
         }
     }
-    affected.retain(|id| !initial.contains(id));
-    affected.extend(direct);
     Ok(affected)
 }
 
 impl Impact {
-    fn record(
-        &mut self,
-        docs: &BTreeMap<Id, Document>,
-        id: Id,
-        impact: CorrectionImpact,
-    ) -> Result<()> {
+    fn record(&mut self, docs: &Documents, id: Id, impact: CorrectionImpact) -> Result<()> {
         let groups = match impact {
             CorrectionImpact::Affected => &mut self.by_kind,
             CorrectionImpact::Open => &mut self.needs_reassessment,
@@ -632,15 +525,15 @@ pub struct Impact {
     /// Unexamined suffix of the snapshot’s record order.
     pub unscanned: Option<UnscannedRecords>,
     pub notice: Id,
-    pub by_kind: BTreeMap<String, BTreeSet<Id>>,
+    pub by_kind: BTreeMap<String, IdSet>,
     /// Possible uses whose declared input coverage cannot exclude the change.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub needs_reassessment: BTreeMap<String, BTreeSet<Id>>,
+    pub needs_reassessment: BTreeMap<String, IdSet>,
     /// Recorded uses with disjoint selectors and a complete search frontier.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub outside_scope: BTreeMap<String, BTreeSet<Id>>,
+    pub outside_scope: BTreeMap<String, IdSet>,
     /// Admitted signer for an input correction. Without it the impact trace is advisory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correction_authority: Option<Id>,
-    pub frontier: BTreeSet<Id>,
+    pub frontier: IdSet,
 }

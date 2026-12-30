@@ -37,8 +37,9 @@
   "rules": {
     "access": {
       "coverage": "To exclude a dependency path, account for every eligible input at the base and each admitted change. Preserve source heads. Route a completed custody search with candidates as review and without candidates as outside. For an open search bind the reason into the routing receipt. budget_exhausted calls for more work and target_outside_view for a different inventory. Assess authority and applicability separately.",
+      "cursor": "A local inventory cursor starts with one ASCII type letter followed by the unpadded RFC 4648 base64url encoding of exactly 66 bytes. Concatenate two suite 1 IDs in binary order, each one class octet and the complete 32 digest octets. Require class 01 then 00. For RecordCursor use r, the snapshot and the last examined record. SearchCursor uses s and the binding in the search module. Reject unknown letters, other alphabets, padding, incorrect lengths and other classes. Positions are exclusive. Compare the decoded records in canonical ID order within a single view.",
       "derivatives": "Derive at most read permission for an assessment, scientific calculation, comparison, proposal or signed report. Check every source independently. A missing grant cannot supply a value. A projection must request exactly read permission and its sources must permit it. Use the same descriptor for its claim, signature and disclosed range. A point disclosure cannot authorize a review or a new disclosure.",
-      "lookup": "Bind discovery and explanation to a head, access context, predicates and budget. Resolve each explanation in one read view, including availability and access checks. A later explanation checks current availability even at the same head. Return only permitted matches and preserve every disclosed edge label and qualifier. Distinguish a complete result, continuation and unresolved coverage. A record cursor is HEAD/RECORD and resumes after that record at the same head. Resolve by expected ID and purpose. A missing or withheld object cannot supply negative evidence.",
+      "lookup": "Bind discovery and explanation to a head, access context, predicates and budget. Resolve each explanation in one read view, including availability and access checks. A later explanation checks current availability even at the same head. Return only permitted matches and preserve every disclosed edge label and qualifier. Distinguish a complete result, continuation and unresolved coverage. A record cursor resumes after its record at exactly that head. Resolve by expected ID and purpose. A missing or withheld object cannot supply negative evidence.",
       "purpose": "The custodian controls admission. Require an Access object with version 1 and the requested purpose. Reject the entire descriptor if it contains an unknown field or the retired purpose train. The public grant permits only read. Explicit custom purposes on original objects do not extend to their derivatives. Missing, invalid, unavailable or unknown access grants nothing. Verify the record, its profile and each dependency separately. A reader or discovery scan interpreting an authorized record may read the public research profile as syntax under read. This exception requires the exact public grant and a readable profile at the same horizon. A multi-source union permits an object for a purpose if some selected source permits that use. Availability can change without altering inventory membership. Withdrawal cannot recall copies already released."
     },
     "bootstrap": {
@@ -75,6 +76,7 @@
       ]
     },
     "research": {
+      "field_path": "Start at the fields object. Use a nonempty array of at most wire_limits.research_json_depth components. Each string selects a literal object key, including empty strings, dots, slashes and digits. Each unsigned integer selects a zero-based array index. The first component must be a string. A missing key, out-of-range index or mismatched container produces no value. A present null is a value.",
       "json": "Bound the nesting of the complete research body by wire_limits.research_json_depth. Count each array or object as one level, including the body array and the fields object. Scalars and strings take zero levels. Emit compact UTF-8 without BOM, whitespace between tokens or trailing newline. Preserve array and edge order. Sort unique decoded object names recursively by UTF-8 bytes. Quote with ASCII double quotes. Escape double quote and backslash as \\\" and \\\\. Use \\b, \\t, \\n, \\f, \\r for the five short controls and \\u00hh with lowercase hex for all remaining U+0000 through U+001F. Emit every other scalar literally including slash, with no Unicode normalization.",
       "numbers": "Keep integer tokens exactly except -0. For -0, a decimal point or exponent, preserve sign, remove insignificant leading and trailing zeros, and adjust the power of ten exactly. Zero becomes 0.0 or -0.0. Require a signed 32-bit input exponent, including for zero. For nonzero decimals the normalized scientific exponent must also fit signed 32 bits. For exponent -5 through 15 inclusive use ordinary notation with .0 on integral decimals. Otherwise write one leading digit, optional fractional digits, e, explicit sign and unpadded exponent. Never round through a binary float. A decimal and an integer may denote the same quantity and identify different records.",
       "payload": "An ordered-chunks Descriptor has a required media field equal to its subject, algorithm SHA-256, unsigned length and sha256 equal to the lowercase raw digest of the concatenation. Require only chunk edges in byte order to nonempty blobs with the running unsigned byte offset as canonical decimal qualifier, starting at zero. Check each ID, total length and digest within budget before accepting the result. A zero-length payload has no chunks. An Occurrence in captured-evidence links its payload as an outcome input.",
@@ -106,6 +108,13 @@
         ],
         "type": "object"
       },
+      "DecodeLimit": {
+        "enum": [
+          "bytes",
+          "depth",
+          "terms"
+        ]
+      },
       "Document": {
         "additionalProperties": false,
         "properties": {
@@ -123,14 +132,7 @@
             "$ref": "#/$defs/Kind"
           },
           "profile": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "scope": {
             "minLength": 1,
@@ -149,6 +151,16 @@
         ],
         "type": "object"
       },
+      "FieldPart": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/usize"
+          }
+        ]
+      },
       "Hex": {
         "pattern": "^([0-9a-f]{2})*$",
         "type": "string"
@@ -156,6 +168,25 @@
       "Id": {
         "pattern": "^1:[01]:[0-9a-f]{64}$",
         "type": "string"
+      },
+      "IdList": {
+        "items": {
+          "$ref": "#/$defs/Id"
+        },
+        "type": "array"
+      },
+      "IdSet": {
+        "items": {
+          "$ref": "#/$defs/Id"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "IndexList": {
+        "items": {
+          "$ref": "#/$defs/usize"
+        },
+        "type": "array"
       },
       "Kind": {
         "enum": [
@@ -199,9 +230,52 @@
         ],
         "type": "object"
       },
+      "NullableId": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Id"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "NullableSize": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/usize"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "NullableString": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "PublicKey": {
         "pattern": "^[0-9a-f]{64}$",
         "type": "string"
+      },
+      "StringList": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "StringSet": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
       },
       "i128": {
         "maximum": 170141183460469231731687303715884105727,

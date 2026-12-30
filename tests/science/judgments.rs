@@ -22,8 +22,8 @@ fn primary_evidence_is_framed_per_argument_independently_of_query_order() -> Res
     )?;
     let a = study.application(claim, test, study.number(unit, 3)?)?;
     let b = study.application(claim, test, study.number(unit, 5)?)?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
-    let series = study.define(json!({"type":"sequence"}), vec![link("item-type", raw)])?;
+    let raw = study.bytes()?;
+    let series = study.sequence(raw)?;
     let projection = study.put(Kind::Derivation, json!({"fact":"evidence"}), vec![])?;
     // Return the sequence payload unchanged to inspect the actual program inputs.
     let echo = study.wasm(
@@ -170,12 +170,13 @@ fn grade_primary(db: &Archive, head: Id, q: &Query, checked: &Receipt, rule: Id)
 #[test]
 fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let term = study.datatype(json!({"answer":[]}))?;
-    let rule = study.define(
-        json!({"type":"evaluator","parameters":["text"],
+    let rule = study.program(
+        &[("text", raw)],
+        json!({"type":"evaluator",
             "cases":[{"when":["x"],"then":["answer"]}]}),
-        vec![named("parameter", "text", raw), link("result-type", term)],
+        vec![link("result-type", term)],
     )?;
     let identity = |schema| {
         (
@@ -192,15 +193,11 @@ fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -
         json!({"predicate":"derivable","goal":["answer"]}),
         vec![link("science-rule", rule)],
     )?;
-    let arg = study.put(
-        Kind::Argument,
-        json!({"method":"defined-rule"}),
-        vec![
-            link("claim", claim),
-            link("science-rule", rule),
-            named("claim-input", "text", claim),
-        ],
-    )?;
+    let arg = study.rule_argument(vec![
+        link("claim", claim),
+        link("science-rule", rule),
+        named("claim-input", "text", claim),
+    ])?;
     let policy = |op, program, require| -> Result<_> {
         let interpretation = study.put(
             Kind::Derivation,
@@ -236,8 +233,10 @@ fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -
     assert!(assess(permitted, Standing::Supported)?.synthesis.is_some());
     let denied = assess(blocked, Standing::Unresolved)?;
     assert!(denied.synthesis.is_none());
-    assert!(denied.open_tasks.keys().any(|key| key.inputs.contains(&arg)
-        && key.criterion.as_deref() == Some(Problem::UncheckedArgument(arg).code())));
+    support::assert_task(&denied, |key| {
+        key.inputs.contains(&arg)
+            && key.criterion.as_deref() == Some(Problem::UncheckedArgument(arg).code())
+    });
     let evidence = assess(diagnostics, Standing::Unresolved)?
         .synthesis
         .unwrap();
@@ -255,17 +254,14 @@ fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -
 fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> Result<()> {
     let access = Id::blob(PUBLIC);
     let mut study = Study::with_access(access)?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;
     let category = study.define(
         json!({"type":"vocabulary","terms":["a","b","c","d","e"]}),
         vec![],
     )?;
-    let sequence = study.define(
-        json!({"type":"sequence"}),
-        vec![link("item-type", category)],
-    )?;
+    let sequence = study.sequence(category)?;
     // The test proposition has a single decimal digit as its final field. Classify
     // the distance from that anchor without first collapsing it to true or false.
     let rule = study.wasm(
@@ -453,7 +449,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         assert_eq!(report.result, None);
         assert!(report.claim_standing(None).is_err());
         assert!(matches!(report.judgment, Some(Judgment::Open { .. })));
-        assert!(report.open_tasks.keys().any(|key| key.code == "judgment"));
+        support::assert_task(&report, |key| key.code == "judgment");
         assert!(study.db.replay_local_assessment(open)?.matches);
         assert!(report.judgment.as_ref().unwrap().issued().is_none());
     }
@@ -473,11 +469,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     );
     let original = study.db.review_evidence(&mixed_request)?;
     assert!(original.rows[0].rejection.is_none(), "{:?}", original.rows);
-    let secondary = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Recheck the extra interpretation."}),
-        vec![link("target", extra)],
-    )?;
+    let secondary = study.withdraw(extra, "Recheck the extra interpretation.")?;
     sign(secondary, "notice")?;
     let changed = study
         .db
@@ -496,10 +488,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         horizon: changed,
         ..mixed_request.clone()
     })?;
-    assert_eq!(
-        latest.rows[0].rejection.as_ref().unwrap().code,
-        RejectionCode::ReassessmentRequired
-    );
+    support::assert_rejected(&latest.rows[0], RejectionCode::ReassessmentRequired);
     let historical = study.db.review_evidence(&ReviewRequest {
         horizon: changed,
         standing: ReviewStanding::Historical,
@@ -509,16 +498,12 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     let mut altered = study.db.read(&issued, id, "read")?;
     altered.fields.get_mut("original_transcript").unwrap()["judgment"] = json!(null);
     let forged_id = study.db.document(&altered, access)?;
-    let notice = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"judge no longer valid"}),
-        vec![link("target", judgment)],
-    )?;
+    let notice = study.withdraw(judgment, "judge no longer valid")?;
     sign(notice, "notice")?;
     let after = study.db.snapshot("new evidence", [issued.id()?].into())?;
     let (_, current) = study.db.assess_and_deposit(after.id()?, &q)?;
     assert!(matches!(current.judgment, Some(Judgment::Open { .. })));
-    let mut required = q.clone();
+    let mut required = q;
     required.required_notices.push(notice);
     let (reviewed, challenged) = study.db.assess_and_deposit(after.id()?, &required)?;
     assert!(challenged.horizon_complete);
@@ -535,28 +520,13 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     for db in [&study.db, &recipient] {
         assert!(db.replay_assessment(&db.head(after.id()?)?, id)?.matches);
         let past = db.review_evidence(&request)?;
-        assert_eq!(
-            past.rows
-                .iter()
-                .filter(|row| row.rejection.is_none())
-                .map(|row| row.receipt)
-                .collect::<Vec<_>>(),
-            [id],
-            "{:?}",
-            past.rows
-        );
-        assert_eq!(
-            past.rows[1].rejection.as_ref().unwrap().code,
-            RejectionCode::ReplayMismatch
-        );
+        assert_eq!(support::accepted_receipts(&past), [id], "{:?}", past.rows);
+        support::assert_rejected(&past.rows[1], RejectionCode::ReplayMismatch);
         let now = db.review_evidence(&ReviewRequest {
             standing: ReviewStanding::Current,
             ..request.clone()
         })?;
-        assert_eq!(
-            now.rows[0].rejection.as_ref().unwrap().code,
-            RejectionCode::ReassessmentRequired
-        );
+        support::assert_rejected(&now.rows[0], RejectionCode::ReassessmentRequired);
     }
     Ok(())
 }

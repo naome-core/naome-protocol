@@ -1,0 +1,5 @@
+kind: upgrade
+body: Commands and assessment session lines return status, next_action, effect, optional resume and data. Failed strict comparisons include the checked data in the diagnostic on stderr. A final inventory page with unreadable records reports partial coverage.
+custom:
+  area: CLI results
+  action: Remove --report. Read data instead of the bare value or the session ok field. Expect null for successful verification and previously empty output. Handle failed session lines on stdout. Use suite --raw for direct input to grade and specification --raw for original index, module or resource bytes.

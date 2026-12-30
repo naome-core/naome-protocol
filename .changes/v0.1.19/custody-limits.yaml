@@ -1,0 +1,5 @@
+kind: upgrade
+body: Snapshot and custody writers report invalid_source_name for an empty or oversized UTF-8 name. An invalid custody batch and a multi-member batch over the byte limit have separate codes.
+custom:
+  area: Archive admission
+  action: Check the byte bounds on source in describe. For invalid_custody_batch check the member count. For custody_batch_byte_limit split only if a different history is permitted. Preserve the parent chain.

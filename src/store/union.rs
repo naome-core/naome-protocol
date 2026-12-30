@@ -1,11 +1,7 @@
 //! Current scientific review over explicitly chosen immutable horizons.
-use super::{
-    Archive, ArchiveError, ArchiveLimits, Manifest, NotVisible, inventory::bound_parents, scalar,
-};
-use crate::wire::Id;
-use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::BTreeSet;
+use super::{Archive, ArchiveError, ArchiveLimits, Manifest, NotVisible, inventory::bound_parents};
+use crate::prelude::*;
+use rusqlite::params;
 
 #[derive(Debug, serde::Serialize)]
 pub struct JointReview {
@@ -14,38 +10,36 @@ pub struct JointReview {
 }
 
 impl Archive {
-    fn seal_review_union(&self, parents: BTreeSet<Id>, limits: &mut ArchiveLimits) -> Result<Id> {
+    fn seal_review_union(&self, parents: IdSet, limits: &mut ArchiveLimits) -> Result<Id> {
         let mut objects = BTreeSet::new();
         let mut withheld = BTreeSet::new();
         for &head in &parents {
-            let reader = self.inventory_reader(head)?;
+            let reader = self.inventory(head)?;
             let manifest = reader.manifest();
             limits.charge(manifest.bytes()?.len())?;
-            manifest.pages(
-                &self.db,
-                |_, _| Ok(()),
-                |id| {
-                    limits.charge(0)?;
-                    if !objects.insert(id) && !withheld.contains(&id) {
-                        return Ok(());
+            manifest.members(&self.db, |id| {
+                limits.charge(0)?;
+                if !objects.insert(id) && !withheld.contains(&id) {
+                    return Ok(());
+                }
+                let access = reader.read_access(id, false).and_then(|acl| {
+                    limits.charge(self.size(acl)?)?;
+                    self.policy_bytes(acl, None)?
+                        .context(NotVisible("unavailable access policy"))
+                        .map(drop)
+                });
+                match access {
+                    Ok(()) => {
+                        limits.charge(self.size(id)?)?;
+                        withheld.remove(&id);
                     }
-                    let access = reader.read_access(id, false).and_then(|acl| {
-                        limits.charge(self.size(acl)?)?;
-                        self.check_access(acl, |_| true)
-                    });
-                    match access {
-                        Ok(()) => {
-                            limits.charge(self.size(id)?)?;
-                            withheld.remove(&id);
-                        }
-                        Err(e) if e.is::<NotVisible>() => {
-                            withheld.insert(id);
-                        }
-                        Err(e) => return Err(e),
+                    Err(e) if e.is::<NotVisible>() => {
+                        withheld.insert(id);
                     }
-                    Ok(())
-                },
-            )?;
+                    Err(e) => return Err(e),
+                }
+                Ok(())
+            })?;
         }
         self.seal_ids(
             "joint review",
@@ -68,32 +62,28 @@ impl Archive {
     }
 
     pub(super) fn group_manifest(&self, id: Id) -> Result<Option<Manifest>> {
-        let bytes: Option<Vec<u8>> = scalar(
-            &self.db,
+        self.stored_manifest(id,
             "SELECT CASE WHEN length(manifest)<=?2 THEN manifest END FROM archive_groups WHERE id=?1",
-            params![id, Manifest::MAX_BYTES as i64],
         )
-        .optional()?;
-        bytes.map(|b| Manifest::decode(id, &b)).transpose()
     }
 
     pub(super) fn keep_group(&self, manifest: &Manifest) -> Result<Id> {
         let id = manifest.id()?;
         self.db
             .prepare_cached("INSERT OR IGNORE INTO archive_groups VALUES(?,?)")?
-            .execute(params![id, manifest.bytes()?])?;
+            .execute(params![id, super::packing::json(manifest.bytes()?)])?;
         Ok(id)
     }
 
     /// Seal the exact union, retaining intermediate manifests when a parent list would overflow.
-    pub fn joint_snapshot(&self, heads: BTreeSet<Id>) -> Result<Id> {
+    pub fn joint_snapshot(&self, heads: IdSet) -> Result<Id> {
         self.joint_snapshot_with_limits(heads, ArchiveLimits::default())
     }
 
     /// The budget covers all parent scans and any intermediate groups together.
     pub fn joint_snapshot_with_limits(
         &self,
-        heads: BTreeSet<Id>,
+        heads: IdSet,
         mut limits: ArchiveLimits,
     ) -> Result<Id> {
         ensure!(!heads.is_empty(), super::ArchiveFailure::InvalidSelection);
@@ -109,22 +99,22 @@ impl Archive {
     pub fn review_joint(
         &self,
         request: &crate::review::ReviewRequest,
-        mut parents: BTreeSet<Id>,
+        mut parents: IdSet,
     ) -> Result<JointReview> {
         ensure!(
             request.standing == crate::review::ReviewStanding::Current,
             "joint review requires current standing"
         );
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        parents.insert(request.horizon);
-        let horizon = self.joint_snapshot(parents)?;
-        let mut check = request.clone();
-        check.horizon = horizon;
-        let review = self.review_evidence(&check)?;
-        tx.commit()?;
-        Ok(JointReview {
-            review_horizon: horizon,
-            review,
+        self.write_batch(|| {
+            parents.insert(request.horizon);
+            let horizon = self.joint_snapshot(parents)?;
+            let mut check = request.clone();
+            check.horizon = horizon;
+            let review = self.review_evidence(&check)?;
+            Ok(JointReview {
+                review_horizon: horizon,
+                review,
+            })
         })
     }
 }
@@ -147,7 +137,7 @@ mod tests {
                 Kind::Question,
                 "native source question",
                 "test",
-                serde_json::json!({}),
+                json!({}),
                 vec![crate::profile::link("evidence", member)],
             )?,
             public,
@@ -175,21 +165,21 @@ mod tests {
             .head;
         archive.blob(bytes, public)?;
         assert!(archive.custody_resolve(source, member, "read").is_err());
-        assert!(archive.resolve_head(source, member, "read").is_err());
-        assert!(archive.inventory_reader(source)?.readable(member).is_err());
+        assert!(archive.resolve(source, member, "read").is_err());
+        assert!(archive.inventory(source)?.readable(member).is_err());
         assert_eq!(
             archive
-                .question_at(Some(source), question, 16)?
+                .question(source, question, 16, None)?
                 .unavailable_inputs,
             [member].into()
         );
         let review = archive.joint_snapshot([source].into())?;
         assert!(archive.head(review)?.objects.contains(&member));
-        assert!(archive.resolve_head(review, member, "read").is_err());
+        assert!(archive.resolve(review, member, "read").is_err());
         assert!(archive.custody_resolve(review, member, "read").is_err());
         let local = archive.snapshot_id("separate local cut", Default::default())?;
         let combined = archive.joint_snapshot([source, local].into())?;
-        assert_eq!(archive.resolve_head(combined, member, "read")?, bytes);
+        assert_eq!(archive.resolve(combined, member, "read")?, bytes);
         Ok(())
     }
 }

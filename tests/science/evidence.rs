@@ -2,6 +2,83 @@ use super::*;
 use naome_protocol::evaluation::ReceiptBranch;
 use naome_protocol::science::Value as ScientificValue;
 
+#[test]
+fn a_rule_cannot_exempt_outcomes_or_unknown_roles_from_measurement_checks() -> Result<()> {
+    let mut study = Study::new()?;
+    let signal = study.diary("control", 0, 1)?;
+    for (role, names) in [
+        ("reading", vec!["reading"]),
+        ("outcome", vec!["outcome"]),
+        ("release", vec!["release"]),
+        ("signal", vec!["other"]),
+        ("signal", vec!["signal", "signal"]),
+    ] {
+        let rule = study.define(
+            json!({"type":"rule","parameters":[],
+                "predicate":"reports","unmeasured":names,
+                "steps":[{"op":"observe","test":"all","role":role,"field":"unit","value":"days"}]
+            }),
+            vec![],
+        )?;
+        let report = study.reports(rule, vec![link(role, signal)], &[])?;
+        assert_eq!(report.result, Some(Standing::Unresolved), "{names:?}");
+        support::assert_task(&report, |task| {
+            task.code == Problem::InvalidDefinition(rule).code() && task.inputs.contains(&rule)
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_sources_follow_every_branch_and_preserve_missing_evidence_under_negation() -> Result<()> {
+    use Standing::*;
+    let mut study = Study::new()?;
+    let step = json!({"op":"observe","test":"shared","role":"copy","parent":"folio"});
+    let positive = study.observation_rule(json!([step]), &[], vec![])?;
+    let negative = study.observation_rule(json!([step,{"op":"not","input":0}]), &[], vec![])?;
+    let policy = study.policy(None)?;
+    let a = study.diary("A", 0, 1)?;
+    let b = study.diary("B", 0, 1)?;
+    let derive = |name, parents: &[Id]| {
+        study.put(
+            Kind::Derivation,
+            json!({"copy":name}),
+            parents.iter().map(|&id| link("folio", id)).collect(),
+        )
+    };
+    let root = derive("first", &[a])?;
+    let left = derive("left", &[b])?;
+    let right = derive("right", &[b])?;
+    for (parents, yes, no) in [
+        (vec![a, b], Supported, Refuted),
+        (vec![b, a], Supported, Refuted),
+        (vec![left, root], Supported, Refuted),
+        (vec![left, right], Refuted, Supported),
+        (vec![], Unresolved, Unresolved),
+    ] {
+        let other = derive("second", &parents)?;
+        for (rule, want) in [(positive, yes), (negative, no)] {
+            let q = study.bound_query(
+                rule,
+                json!({"predicate":"reports"}),
+                vec![link("copy", root), link("copy", other)],
+                policy,
+            )?;
+            let head = study.db.snapshot_id("copies", Default::default())?;
+            let receipt = checked(&study.db, head, &q, want)?;
+            for &source in &parents {
+                assert!(
+                    receipt.argument_evidence[0]
+                        .sources
+                        .iter()
+                        .any(|s| s.record == other && s.source == source)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Study {
     fn diary(&self, person: &str, copy: i64, end: i64) -> Result<Id> {
         self.put(
@@ -33,7 +110,7 @@ impl Study {
         )?;
         let mut links = vec![link("claim", claim), link("science-rule", rule)];
         links.extend(bindings);
-        let arg = self.put(Kind::Argument, json!({"method":"defined-rule"}), links)?;
+        let arg = self.rule_argument(links)?;
         let query = assessment(claim, self.policy(None)?, &[arg])?;
         let head = self.db.snapshot_id("reports", Default::default())?;
         let (id, receipt) = self.db.assess_and_deposit(head, &query)?;
@@ -164,12 +241,7 @@ fn unknown_conditions_retain_the_original_obligation_and_choose_neither_arm() ->
         let rule = study.observation_rule(steps, &requires, vec![named("unit", "1", unit)])?;
         let r = study.reports(rule, records.to_vec(), &records)?;
         assert_eq!(r.result, Some(Standing::Unresolved));
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == Problem::Incompatible.code()),
-            "{r:?}"
-        );
+        support::assert_task(&r, |k| k.code == Problem::Incompatible.code());
     }
     Ok(())
 }
@@ -181,6 +253,192 @@ fn change(role: &str) -> Value {
 
 fn changes(test: Value) -> Value {
     json!([change("left"),change("right"),test,{"op":"and","left":0,"right":1}])
+}
+
+#[test]
+fn changes_are_checked_operands_of_independently_admitted_programs() -> Result<()> {
+    use Standing::*;
+    let (mut s, length, metre) = Study::with_unit([1, 1])?;
+    let half = s.define(
+        json!({"type":"unit","symbol":"tick","factor":[1,2]}),
+        vec![link("quantity", length)],
+    )?;
+    let above = s.above(length, metre, 3)?;
+    let step = json!({"op":"observe","test":"difference","role":"sample",
+        "field":"marks","unit":"scale","matching":["axis"]});
+    let mut compact = step.clone();
+    compact["compare"] = json!({"above":"threshold"});
+    let fixed = s.observation_rule(json!([compact]), &[], vec![])?;
+    let program = |step: Value| json!([step,{"op":"call","args":[0]}]);
+    let imports = |unit| {
+        vec![
+            named("result-kind", "0", unit),
+            named("function", "1", above),
+        ]
+    };
+    let free = s.observation_rule(program(step.clone()), &[], imports(half))?;
+    let mut range = step.clone();
+    range["projection"] = json!(["min", "max"]);
+    let projected = s.observation_rule(program(range), &[], imports(half))?;
+    let wrong = s.observation_rule(program(step.clone()), &[], imports(metre))?;
+    let point = s.define(json!({"type":"point"}), vec![link("difference", length)])?;
+    let affine = s.define(
+        json!({"type":"unit","symbol":"tick","factor":1,"offset":100}),
+        vec![link("quantity", point)],
+    )?;
+    let misplaced = s.observation_rule(program(step.clone()), &[], imports(affine))?;
+    let unbound = s.observation_rule(
+        program(step.clone()),
+        &[],
+        vec![named("function", "1", above)],
+    )?;
+    let mut null = step;
+    null["compare"] = Value::Null;
+    let malformed = s.observation_rule(program(null), &[], imports(half))?;
+    let policy = s.policy(None)?;
+    let denied = s.policy(Some(above))?;
+    let query = |rule, sample, policy| {
+        s.bound_query(
+            rule,
+            json!({"predicate":"reports","threshold":6,"axis":"depth","scale":"tick"}),
+            vec![link("sample", sample)],
+            policy,
+        )
+    };
+    for (marks, axis, scale, expected) in [
+        (json!([2, 9]), "depth", "tick", Supported),
+        (json!([2, 8]), "depth", "tick", Refuted),
+        (json!([i64::MAX, i64::MIN]), "depth", "tick", Refuted),
+        (json!([i64::MIN, i64::MAX]), "depth", "tick", Supported),
+        (json!([2, 9]), "width", "tick", Unresolved),
+        (json!([2, 9]), "depth", "m", Unresolved),
+        (json!([2, 9, 3]), "depth", "tick", Unresolved),
+        (json!([2, 9.5]), "depth", "tick", Unresolved),
+        (json!([]), "depth", "tick", Unresolved),
+    ] {
+        let sample = s.put(
+            Kind::Occurrence,
+            json!({"marks":marks,"axis":axis,"scale":scale}),
+            vec![],
+        )?;
+        let q = query(free, sample, policy)?;
+        let reference = query(fixed, sample, policy)?;
+        let head = s.db.snapshot_id("fieldwork", Default::default())?;
+        let peer = Archive::memory()?;
+        peer.merge_head(&s.db, head)?;
+        let a = checked(&s.db, head, &reference, expected)?;
+        let b = checked(&peer, head, &q, expected)?;
+        assert_eq!(a.branches.first(), b.branches.first());
+        if expected != Unresolved {
+            for (r, q) in [(&a, &reference), (&b, &q)] {
+                let Some(ReceiptBranch::Calculation { calculation }) = r.branches.last() else {
+                    panic!()
+                };
+                assert_eq!(calculation.sources, [(q.arguments[0], sample)].into());
+                assert_eq!(
+                    calculation.value,
+                    ScientificValue::Truth {
+                        value: expected == Supported
+                    }
+                );
+                assert_eq!(
+                    calculation.definitions.contains(&above),
+                    q.target != reference.target
+                );
+            }
+        }
+    }
+    let sample = s.put(
+        Kind::Occurrence,
+        json!({"marks":[2,9,3],"axis":"depth","scale":"tick"}),
+        vec![],
+    )?;
+    let q = query(projected, sample, policy)?;
+    let head = s.db.snapshot_id("range", Default::default())?;
+    let r = checked(&s.db, head, &q, Supported)?;
+    assert_eq!(json!(r.branches[0]), json!({"difference":7}));
+    let sample = s.put(
+        Kind::Occurrence,
+        json!({"marks":[2,9],"axis":"depth","scale":"tick"}),
+        vec![],
+    )?;
+    for (rule, policy, problem) in [
+        (wrong, policy, Problem::UnsupportedUnit),
+        (misplaced, policy, Problem::Incompatible),
+        (unbound, policy, Problem::InvalidDefinition(unbound)),
+        (malformed, policy, Problem::InvalidDefinition(malformed)),
+        (free, denied, Problem::Unadmitted(above)),
+    ] {
+        let q = query(rule, sample, policy)?;
+        let head = s.db.snapshot_id("invalid change", Default::default())?;
+        unresolved(&s.db, head, &q, problem)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn identity_guards_bind_direct_reads_and_changes_even_across_withdrawal() -> Result<()> {
+    use crate::support::fixture::sign;
+    use Standing::*;
+    let (mut s, _, unit) = Study::with_unit([1, 1])?;
+    let rule = s.observation_rule(
+        json!([
+            {"op":"observe","test":"distinct","roles":["length","limit"],"key":"station"},
+            {"op":"observe","test":"difference","role":"length","field":"marks","unit":"unit","matching":[]},
+            {"op":"read","kind":"occurrence","role":"limit","field":"ceiling","int64":true},
+            {"op":"greater","left":1,"right":2}
+        ]),
+        &[0],
+        vec![named("result-kind","1",unit),named("result-kind","2",unit)],
+    )?;
+    let policy = s.notice_policy(None)?;
+    let length = s.put(
+        Kind::Occurrence,
+        json!({"station":"A","marks":[2,9],"unit":"m"}),
+        vec![],
+    )?;
+    let query = |station: &str| {
+        let limit = s.put(
+            Kind::Occurrence,
+            json!({"station":station,"ceiling":5,"unit":"m"}),
+            vec![],
+        )?;
+        s.bound_query(
+            rule,
+            json!({"predicate":"reports","unit":"m"}),
+            vec![link("length", length), link("limit", limit)],
+            policy,
+        )
+    };
+    let (q, duplicate, missing) = (query("B")?, query("A")?, query("")?);
+    let first = s.db.snapshot_id("before", Default::default())?;
+    unresolved(&s.db, first, &duplicate, Problem::Prerequisite)?;
+    checked(&s.db, first, &missing, Unresolved)?;
+    let (id, receipt) = s.db.assess_and_deposit(first, &q)?;
+    assert_eq!(receipt.result, Some(Supported));
+    let Some(ReceiptBranch::Calculation { calculation }) = receipt.branches.last() else {
+        panic!()
+    };
+    assert_eq!(calculation.sources.len(), 2);
+    // One rule, two indexed units and their quantity and dimension. Then
+    // four steps, two identity slots, four reads and two normalizations.
+    assert_eq!(calculation.operations, 5 + 4 + 2 + 4 + 2);
+    let notice = s.withdraw(length, "recalibration")?;
+    sign(&s.db, notice, SCOPE, "notice", 10)?;
+    let after = s.db.snapshot_id("after", [first].into())?;
+    let next = s.db.reassess(after, id, &[], None)?;
+    assert_eq!(next.receipt.result, Some(Unresolved));
+    assert!(next.receipt.applicable_notices.contains(&notice));
+    let peer = Archive::memory()?;
+    let latest = s.db.snapshot_id("archive", [after].into())?;
+    peer.merge_head(&s.db, latest)?;
+    let enclosing = peer.head(latest)?;
+    for r in [id, next.id] {
+        assert!(s.db.replay_local_assessment(r)?.matches);
+        assert!(peer.replay_local_assessment(r).is_err());
+        assert!(peer.replay_assessment(&enclosing, r)?.matches);
+    }
+    Ok(())
 }
 
 #[test]
@@ -208,11 +466,7 @@ fn over_budget_traces_still_distinguish_malformed_positions() -> Result<()> {
         q.budget = 64;
         let head = study.db.snapshot_id("over budget", Default::default())?;
         let r = checked(&study.db, head, &q, Standing::Unresolved)?;
-        assert!(
-            r.checks
-                .iter()
-                .any(|c| c.test == "argument warrant" && c.basis == problem)
-        );
+        support::assert_check(&r, |c| c.test == "argument warrant" && c.basis == problem);
     }
     Ok(())
 }
@@ -283,11 +537,7 @@ fn a_missing_identity_cannot_rescue_a_known_duplicate() -> Result<()> {
         let r = study.reports(rule, inputs, &[])?;
         assert_eq!(r.result, Some(Standing::Unresolved));
         assert_eq!(json!(r.branches[3])["missing"], 1);
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == "check" && k.inputs.contains(&missing))
-        );
+        support::assert_task(&r, |k| k.code == "check" && k.inputs.contains(&missing));
         assert_eq!(
             r.open_tasks
                 .keys()
@@ -342,11 +592,7 @@ fn a_distinctness_requirement_checks_the_actual_operands_even_with_a_different_r
         if second == missing {
             missing_identity(&r, missing);
         } else if result == Standing::Unresolved {
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == Problem::Prerequisite.code())
-            );
+            support::assert_task(&r, |k| k.code == Problem::Prerequisite.code());
         } else {
             let cited: std::collections::BTreeSet<_> = r.argument_evidence[0]
                 .sources
@@ -367,11 +613,7 @@ fn a_distinctness_requirement_checks_the_actual_operands_even_with_a_different_r
     ] {
         let r = study.reports(people, bindings, &fixed)?;
         assert_eq!(r.result, Some(Standing::Unresolved), "{r:?}");
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == Problem::Invalid.code())
-        );
+        support::assert_task(&r, |k| k.code == Problem::Invalid.code());
     }
     Ok(())
 }
@@ -402,9 +644,9 @@ fn identity_guards_bind_single_occurrences_even_without_numeric_measurements() -
     steps[2] = json!({"op":"observe","test":"present","role":"entry"});
     let invalid = study.observation_rule(steps, &[0], vec![])?;
     let r = study.reports(invalid, vec![link("log", a), link("entry", b)], &[])?;
-    assert!(r.open_tasks.keys().any(
-        |k| k.code == Problem::InvalidDefinition(invalid).code() && k.inputs.contains(&invalid)
-    ));
+    support::assert_task(&r, |k| {
+        k.code == Problem::InvalidDefinition(invalid).code() && k.inputs.contains(&invalid)
+    });
     Ok(())
 }
 
@@ -440,14 +682,9 @@ fn identity_guards_reject_unrelated_ambiguous_or_malformed_selections() -> Resul
         test["test"] = json!("distinct");
         let rule = study.observation_rule(changes(test), &[2], vec![])?;
         let receipt = study.reports(rule, bindings.clone(), &[])?;
-        assert!(
-            receipt
-                .open_tasks
-                .keys()
-                .any(|k| k.code == Problem::InvalidDefinition(rule).code()
-                    && k.inputs.contains(&rule)),
-            "{receipt:?}"
-        );
+        support::assert_task(&receipt, |k| {
+            k.code == Problem::InvalidDefinition(rule).code() && k.inputs.contains(&rule)
+        });
     }
     Ok(())
 }
@@ -514,14 +751,10 @@ fn a_plan_only_reopens_the_argument_that_depends_on_it() -> Result<()> {
             .is_superset(&[question, plan, note].into())
     );
     assert_eq!(receipt.argument_evidence[0].sources.len(), 2);
-    let notice = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Design revised."}),
-        vec![link("target", plan)],
-    )?;
+    let notice = s.withdraw(plan, "Design revised.")?;
     sign(&s.db, notice, SCOPE, "notice", 10)?;
     let next = s.db.snapshot("after", [before].into())?;
-    let view = s.db.question_view(&next, question, 1000)?;
+    let view = s.db.question(&next, question, 1000, None)?;
     assert!(!view.limited_coverage);
     for target in [plan, note, q.target, q.arguments[0], other, first, sum] {
         assert!(view.records.iter().any(|r| r.id == target), "{target}");
@@ -663,8 +896,9 @@ fn an_unchecked_summary_cannot_substitute_for_original_evidence() -> Result<()> 
         for (original, q) in &queries {
             let r = checked(db, head.id()?, q, Standing::Unresolved)?;
             assert!(r.branches.is_empty());
-            assert!(r.open_tasks.keys().any(|k|
-                k.code == "unbound_scientific_evidence" && k.inputs.contains(original)));
+            support::assert_task(&r, |k| {
+                k.code == "unbound_scientific_evidence" && k.inputs.contains(original)
+            });
         }
     }
     Ok(())
@@ -712,11 +946,9 @@ fn checking_a_device_id_cannot_validate_a_contradictory_copy() -> Result<()> {
         )?;
         assert_eq!(r.result, Some(expected));
         if expected == Standing::Unresolved {
-            assert!(
-                r.open_tasks.keys().any(
-                    |k| k.code == "unbound_scientific_evidence" && k.inputs.contains(&original)
-                )
-            );
+            support::assert_task(&r, |k| {
+                k.code == "unbound_scientific_evidence" && k.inputs.contains(&original)
+            });
         }
     }
     Ok(())
@@ -747,11 +979,9 @@ fn a_count_checks_the_identity_through_intermediate_copies() -> Result<()> {
         let r = study.reports(count, vec![link("entry", quoted), link("entry", b)], &[])?;
         assert_eq!(r.result, Some(expected));
         if expected == Standing::Unresolved {
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == "unbound_scientific_evidence" && k.inputs.contains(&a))
-            );
+            support::assert_task(&r, |k| {
+                k.code == "unbound_scientific_evidence" && k.inputs.contains(&a)
+            });
         }
     }
     Ok(())
@@ -769,12 +999,9 @@ fn named_differences_check_the_original_behind_each_record() -> Result<()> {
     )?;
     let report = study.reports(difference, vec![link("sample", sample)], &[])?;
     assert_eq!(report.result, Some(Standing::Unresolved));
-    assert!(
-        report
-            .open_tasks
-            .keys()
-            .any(|k| k.code == "unbound_scientific_evidence" && k.inputs.contains(&control))
-    );
+    support::assert_task(&report, |k| {
+        k.code == "unbound_scientific_evidence" && k.inputs.contains(&control)
+    });
     Ok(())
 }
 
@@ -889,11 +1116,7 @@ fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
         vec![link("claim", claim), link("receipt", old)],
     )?;
     let signed = head(conflict)?;
-    let withdrawal = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"lost control"}),
-        vec![link("target", proof)],
-    )?;
+    let withdrawal = s.withdraw(proof, "lost control")?;
     sign(&s.db, withdrawal, SCOPE, "notice", 6)?;
     let current = head(signed)?;
     let peer = Archive::memory()?;
@@ -1097,21 +1320,15 @@ fn repeated_conversions_keep_exact_offsets_quantities_and_costs() -> Result<()> 
 fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<()> {
     use naome_protocol::evaluation::Status;
     let (mut s, quantity, unit) = Study::with_unit([1, 100])?;
-    let series = s.define(
-        json!({"type":"sequence"}),
-        vec![link("item-type", quantity)],
-    )?;
+    let series = s.sequence(quantity)?;
     let mut endpoint = |shift: i64| {
-        s.define(
-            json!({"type":"method","parameters":["x"],"steps":[
+        s.program(
+            &[("x", quantity)],
+            json!({"type":"method","steps":[
                 {"op":"input","name":"x"},{"op":"constant","value":shift},
                 {"op":"add","left":0,"right":1}
             ]}),
-            vec![
-                named("parameter", "x", quantity),
-                named("unit", "1", unit),
-                link("result-type", quantity),
-            ],
+            vec![named("unit", "1", unit), link("result-type", quantity)],
         )
     };
     let low = endpoint(-2)?;
@@ -1154,16 +1371,12 @@ fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<(
             json!({"predicate":"margin","score_only":score_only,"unit":"m"}),
             vec![link("evidence-rule", rule)],
         )?;
-        let argument = s.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", target),
-                link("science-rule", rule),
-                link("sample", a),
-                link("sample", other),
-            ],
-        )?;
+        let argument = s.rule_argument(vec![
+            link("claim", target),
+            link("science-rule", rule),
+            link("sample", a),
+            link("sample", other),
+        ])?;
         budgeted_query(target, policy, &[argument], 512)
     };
     let ordinary = query(b, false)?;
@@ -1176,7 +1389,7 @@ fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<(
             json!({"predicate":"margin","unit":"m"}),
             ids.iter()
                 .enumerate()
-                .map(|(i, &id)| named("sample", &i.to_string(), id))
+                .map(|(i, &id)| named("sample", i.to_string(), id))
                 .collect(),
             policy,
         )
@@ -1253,16 +1466,11 @@ fn an_extra_binding_never_removes_the_source_of_a_checked_operand() -> Result<()
     s.db.blob(bytes, s.access)?;
     let complete = s.db.snapshot("source recovered", [missing.id()?].into())?;
     checked(&s.db, complete.id()?, &queries[0], Standing::Supported)?;
-    let withdrawal = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"source was mistranscribed"}),
-        vec![link("target", source)],
-    )?;
+    let withdrawal = s.withdraw(source, "source was mistranscribed")?;
     crate::support::fixture::sign(&s.db, withdrawal, SCOPE, "notice", 10)?;
     let revoked =
         s.db.snapshot("signed withdrawal", [complete.id()?].into())?;
-    let impact =
-        s.db.impact_with_policy(&revoked, withdrawal, 1000, Some(policy))?;
+    let impact = s.db.impact(&revoked, withdrawal, 1000, Some(policy))?;
     for q in &queries {
         let current = naome_protocol::evaluation::assess(&s.db, &revoked, q)?;
         assert_eq!(current.result, Some(Standing::Unresolved));
@@ -1313,7 +1521,7 @@ fn scoped_impact_recovers_operands_above_the_default_arity() -> Result<()> {
         let value = study.put(
             Kind::Occurrence,
             json!({"valid":true,"event":event}),
-            vec![],
+            vec![naome_protocol::profile::measurement_profile()],
         )?;
         study.bound_query(
             rule,
@@ -1333,7 +1541,7 @@ fn scoped_impact_recovers_operands_above_the_default_arity() -> Result<()> {
     let head = study.db.snapshot_id("wide rule", Default::default())?;
     checked(&study.db, head, &current, Standing::Supported)?;
     checked(&study.db, head, &affected, Standing::Unresolved)?;
-    let impact = study.db.impact_head(head, notice, 1000, Some(policy))?;
+    let impact = study.db.impact(head, notice, 1000, Some(policy))?;
     assert!(impact.by_kind["argument"].contains(&affected.arguments[0]));
     assert!(!impact.by_kind["argument"].contains(&current.arguments[0]));
     Ok(())
@@ -1353,7 +1561,8 @@ fn scoped_withdrawals_follow_all_observations_regardless_of_operand_name() -> Re
         )?;
         let policy = s.notice_policy(None)?;
         let source = s.db.blob(b"original", s.access)?.id;
-        let make = |event, inputs| {
+        let make = |event, mut inputs: Vec<_>| {
+            inputs.push(naome_protocol::profile::measurement_profile());
             s.put(
                 Kind::Occurrence,
                 json!({"valid":true,"mode":"axis","event":event}),
@@ -1382,7 +1591,7 @@ fn scoped_withdrawals_follow_all_observations_regardless_of_operand_name() -> Re
         )?;
         crate::support::fixture::sign(&s.db, notice, SCOPE, "notice", 10)?;
         let after = s.db.snapshot_id("scoped withdrawal", [before].into())?;
-        let impact = s.db.impact_head(after, notice, 1000, Some(policy))?;
+        let impact = s.db.impact(after, notice, 1000, Some(policy))?;
         assert!(impact.by_kind["argument"].contains(&mixed.arguments[0]));
         assert!(!impact.by_kind["argument"].contains(&disjoint.arguments[0]));
         checked(&s.db, after, &mixed, Standing::Unresolved)?;
@@ -1553,7 +1762,7 @@ fn an_operand_cannot_hide_a_calibration_or_supply_an_unread_alias() -> Result<()
         if extra_role {
             edges.push(link("control", sample));
         }
-        let arg = s.put(Kind::Argument, json!({"method":"defined-rule"}), edges)?;
+        let arg = s.rule_argument(edges)?;
         let q = budgeted_query(target, policy, &[arg], 512)?;
         let head = s.db.snapshot_id("binding", Default::default())?;
         if has_calibration || extra_role {
@@ -1606,6 +1815,154 @@ fn copies_must_match_their_typed_original_after_unit_conversion() -> Result<()> 
 }
 
 #[test]
+fn a_registered_score_is_data_for_named_interpretations_and_never_a_vote() -> Result<()> {
+    use naome_protocol::science::Permissions;
+    let mut study = Study::new()?;
+    let labels = study.define(
+        json!({"type":"vocabulary","terms":["pass","fail","unknown","not_applicable"]}),
+        vec![],
+    )?;
+    let method = study.program(
+        &[("rating", labels)],
+        json!({"type":"method","steps":[{"op":"input","name":"rating"}]}),
+        vec![link("result-type", labels)],
+    )?;
+    let observed = json!({"op":"observe","test":"distinct","role":"sample","key":"station","compare":{"equal":"required"}});
+    let rated = study.observation_rule(json!([observed,{"op":"score","input":0}]), &[], vec![])?;
+    let plain = study.observation_rule(json!([observed]), &[], vec![])?;
+    for (station, required, rule, only, expected) in [
+        ("A", 1, rated, true, Some("pass")),
+        ("A", 0, rated, true, Some("fail")),
+        ("", 1, rated, true, Some("unknown")),
+        ("A", 1, plain, false, Some("not_applicable")),
+        ("A", 1, plain, true, None),
+    ] {
+        let sample = study.put(Kind::Occurrence, json!({"station":station}), vec![])?;
+        let mut query = study.bound_query(
+            rule,
+            json!({"predicate":"reports","required":required,"score_only":only}),
+            vec![link("sample", sample)],
+            study.policy(None)?,
+        )?;
+        let interpretation = study.put(
+            Kind::Derivation,
+            json!({"facts":{"rating":["score","field"]}}),
+            vec![
+                link("method", method),
+                named("argument", "field", query.arguments[0]),
+            ],
+        )?;
+        query.policy = study.grants(Permissions {
+            interpretations: vec![("replication".into(), interpretation)],
+            ..Default::default()
+        })?;
+        let primary = study.grants(Permissions {
+            judgment: Some(interpretation),
+            ..Default::default()
+        })?;
+        let head = study.db.snapshot_id("scores as data", Default::default())?;
+        let (id, receipt) = study.db.assess_and_deposit(head, &query)?;
+        assert_eq!(receipt.result, (!only).then_some(Standing::Supported));
+        assert_eq!(receipt.argument_evidence[0].result, receipt.result);
+        let reading = receipt.interpretations["replication"].issued();
+        assert_eq!(
+            reading.map(|s| s.facts["rating"].as_str()),
+            expected,
+            "{receipt:?}"
+        );
+        if let Some(s) = reading {
+            assert_eq!(json!(s.calculation.value)["term"], expected.unwrap());
+        } else {
+            support::assert_task(&receipt, |k| {
+                k.criterion.as_deref()
+                    == Some(Problem::UncheckedArgument(query.arguments[0]).code())
+            });
+        }
+        assert!(study.db.replay_local_assessment(id)?.matches);
+        if only {
+            query.policy = primary;
+            let (id, invalid) = study.db.assess_and_deposit(head, &query)?;
+            assert!(
+                !invalid.horizon_complete && invalid.judgment.as_ref().unwrap().issued().is_none()
+            );
+            assert!(study.db.replay_local_assessment(id)?.matches);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disputed_measurements_leave_a_projected_score_open_with_both_sources() -> Result<()> {
+    use crate::support::fixture::{bar, notice, seed};
+    use naome_protocol::evaluation::Status;
+    let mut study = Study::new()?;
+    let f = seed(&study.db)?;
+    let mut q = f.queries[0].clone();
+    let labels = study.define_for("*", json!({"type":"text","allow_empty":false}), vec![])?;
+    let method = study.define_for(
+        "*",
+        json!({"type":"method","parameters":["status"],"steps":[{"op":"input","name":"status"}]}),
+        vec![
+            named("parameter", "status", labels),
+            link("result-type", labels),
+        ],
+    )?;
+    let derived = bar(
+        &study.db,
+        Kind::Derivation,
+        json!({"facts":{"status":["score","field"]}}),
+        vec![
+            named("argument", "field", q.arguments[0]),
+            link("method", method),
+        ],
+    )?;
+    let mut policy = study.db.read(f.s0, f.policy, "read")?;
+    policy.inputs.extend([
+        link("synthesis", derived),
+        link("admit-definition", labels),
+        link("admit-definition", method),
+    ]);
+    q.policy = study.db.document(&policy, study.access)?;
+    let mut previous = f.published;
+    let mut ids = vec![];
+    for (correction, expected) in [
+        (None, "pass"),
+        (Some((80, 1)), "fail"),
+        (Some((0, 2)), "unknown"),
+    ] {
+        if let Some((bias, issuer)) = correction {
+            notice(&study.db, f.calibration, bias, issuer)?;
+        }
+        let head = study.db.snapshot_id("fieldwork", [previous].into())?;
+        let (id, r) = study.db.assess_and_deposit(head, &q)?;
+        assert!(r.result.is_none() && r.horizon_complete);
+        assert_eq!(
+            r.synthesis.as_ref().expect("checked score").facts["status"],
+            expected
+        );
+        if expected == "unknown" {
+            let mut rows = r
+                .branches
+                .iter()
+                .filter_map(|b| b.score())
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|s| s.as_str());
+            assert_eq!(rows, [Status::Fail, Status::Pass]);
+            assert_eq!(r.applicable_notices.len(), 2);
+        }
+        previous = head;
+        ids.push(id);
+    }
+    let peer = Archive::memory()?;
+    let bundle = study.db.snapshot_id("review", [previous].into())?;
+    peer.merge_head(&study.db, bundle)?;
+    for id in ids {
+        assert!(peer.replay_assessment(&peer.head(bundle)?, id)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
 fn recording_a_score_never_asserts_a_fact_or_fulfils_a_missing_condition() -> Result<()> {
     use naome_protocol::evaluation::Status;
     let mut study = Study::new()?;
@@ -1642,12 +1999,9 @@ fn recording_a_score_never_asserts_a_fact_or_fulfils_a_missing_condition() -> Re
         let invalid = study.observation_rule(steps, &requires, vec![])?;
         let report = study.reports(invalid, records.clone(), &[])?;
         assert_eq!(report.result, Some(Standing::Unresolved));
-        assert!(
-            report
-                .open_tasks
-                .keys()
-                .any(|k| k.code == Problem::InvalidDefinition(invalid).code())
-        );
+        support::assert_task(&report, |k| {
+            k.code == Problem::InvalidDefinition(invalid).code()
+        });
     }
     Ok(())
 }
@@ -1657,7 +2011,7 @@ fn interval_endpoints_are_integers_in_both_standalone_and_nested_values() -> Res
     use naome_protocol::evaluation::MeasurementInterval;
     let pair = json!([i128::MIN, i128::MAX]);
     let nested = |hull| json!({"mode":"axis","event":0,"hull":hull,"score":"pass"});
-    let branch = nested(pair.clone());
+    let branch = nested(pair);
     let read = serde_json::from_slice::<ReceiptBranch>(&serde_json::to_vec(&branch)?)?;
     assert_eq!(json!(read), branch);
     for value in [
@@ -1782,5 +2136,184 @@ fn grading_forecast_scores_keeps_the_open_alternatives() -> Result<()> {
         expected["sample"]["verdict"] = json!("unknown+pass");
         assert!(grade(&cases, &key(&expected)?, &reports).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn nonlinear_ranges_use_the_local_context_and_each_admitted_calibration() -> Result<()> {
+    use support::fixture::sign;
+
+    let mut s = Study::new()?;
+    let length = s.quantity()?;
+    let cm = s.define(
+        json!({"type":"unit","symbol":"cm","factor":[1,100]}),
+        vec![link("quantity", length)],
+    )?;
+    let square = s.define(
+        json!({"type":"dimension","powers":[2]}),
+        vec![named("factor", "0", s.definitions[0])],
+    )?;
+    let area = s.define(json!({"type":"quantity"}), vec![link("dimension", square)])?;
+    let sequence = s.sequence(length)?;
+    // The sensor returns a length. Model a quadratic response with a zero
+    // adjustment and uncertainty for each channel, sharing one calibrated span.
+    let mut endpoint = |op| {
+        s.program(
+            &[
+                ("raw", length),
+                ("zero", length),
+                ("radius", length),
+                ("span", length),
+            ],
+            json!({"type":"method","steps":[
+            {"op":"input","name":"raw"},{"op":"input","name":"zero"},
+            {"op":"add","left":0,"right":1},{"op":"multiply","left":2,"right":2},
+            {"op":"input","name":"span"},{"op":"divide","left":3,"right":4},
+            {"op":"input","name":"radius"},{"op":op,"left":5,"right":6}]}),
+            vec![
+                link("result-type", length),
+                named("result-kind", "3", area),
+                named("result-kind", "5", length),
+            ],
+        )
+    };
+    let low = endpoint("subtract")?;
+    let high = endpoint("add")?;
+    let mut model = |context| {
+        s.define(
+        json!({"type":"rule","predicate":"focus","parameters":[],"steps":[
+            {"op":"read","kind":"calibration","role":"calibration","field":"span"},
+            {"op":"ranges","role":"channel","field":"raw","context":context,"distinct":"name","minimum":2,"args":[0]},
+            {"op":"at","sequence":1,"index":0},{"op":"constant","value":150},
+            {"op":"greater","left":2,"right":3}]}),
+        vec![named("result-kind","0",cm),named("result-kind","1",sequence),
+            named("unit","3",cm),link("lower",low),link("upper",high),link("range-unit",cm)]
+    )
+    };
+    let rule = model(json!(["zero", "radius"]))?;
+    let swapped = model(json!(["radius", "zero"]))?;
+    let profile = s.signed_policy(None, "calibration", 4)?;
+    let denied = s.signed_policy(Some(high), "calibration", 4)?;
+    let cal = s.put(
+        Kind::Calibration,
+        json!({"unit":"cm","span":200,"mode":"fine","interval":[2,6]}),
+        vec![],
+    )?;
+    let channel = |name, raw, zero, radius, event, unit| {
+        s.put(Kind::Occurrence,
+        json!({"name":name,"raw":raw,"zero":zero,"radius":radius,"unit":unit,"mode":"fine","event":event}),
+        vec![link("calibration",cal)])
+    };
+    let a = channel("A", 200, json!(0), json!([3, 100]), 6, "cm")?;
+    let b = channel("B", 220, json!([-1, 5]), json!([1, 20]), 6, "cm")?;
+    let query = |rule, other, event, policy| {
+        let target = s.put(
+            Kind::Claim,
+            json!({"predicate":"focus","unit":"cm","event":event,"mode":"fine"}),
+            vec![link("evidence-rule", rule)],
+        )?;
+        let arg = s.put(
+            Kind::Argument,
+            json!({"method":"defined-rule","event":event}),
+            vec![
+                link("claim", target),
+                link("science-rule", rule),
+                link("calibration", cal),
+                link("channel", a),
+                link("channel", other),
+            ],
+        )?;
+        assessment(target, policy, &[arg])
+    };
+    let q = query(rule, b, 6, profile)?;
+    let invalid = [
+        query(swapped, b, 6, profile)?,
+        query(rule, b, 7, profile)?,
+        query(rule, b, 6, denied)?,
+        query(
+            rule,
+            channel("B", 220, json!(null), json!([1, 20]), 6, "cm")?,
+            6,
+            profile,
+        )?,
+        query(
+            rule,
+            channel("B", 220, json!([-1, 5]), json!([-1, 20]), 6, "cm")?,
+            6,
+            profile,
+        )?,
+        query(
+            rule,
+            channel("B", 220, json!([-1, 5]), json!([1, 1000]), 6, "cm")?,
+            6,
+            profile,
+        )?,
+        query(
+            rule,
+            channel("B", 220, json!([-1, 5]), json!([1, 20]), 5, "cm")?,
+            6,
+            profile,
+        )?,
+        query(
+            rule,
+            channel("B", 220, json!([-1, 5]), json!([1, 20]), 6, "m")?,
+            6,
+            profile,
+        )?,
+    ];
+    let initial =
+        s.db.snapshot_id("end of calibration window", Default::default())?;
+    for case in invalid {
+        checked(&s.db, initial, &case, Standing::Unresolved)?;
+    }
+    let (id, original) = s.db.assess_and_deposit(initial, &q)?;
+    assert_eq!(
+        original.result,
+        Some(Standing::Supported),
+        "{:?}",
+        original.open_tasks
+    );
+    // Independent integer calculation in cm, including instrument-specific offsets.
+    let expected = |span| {
+        [[200, 0, 3], [220, -20, 5]].map(|[raw, zero, error]| {
+            let center = (raw + zero) * (raw + zero) / span;
+            [center - error, center + error]
+        })
+    };
+    let row = json!(original.branches[0]);
+    assert_eq!(row["intervals"], json!(expected(200)));
+    assert_eq!(row["hull"], json!([195, 205]));
+    assert_eq!(row["joint"], json!([197, 203]));
+    let correct = |span| {
+        let fields = json!({"unit":"cm","mode":"fine","interval":[6,6],"span":span});
+        let lab = s.put(
+            Kind::Occurrence,
+            fields.clone(),
+            vec![link("calibration", cal)],
+        )?;
+        let notice = s.put(
+            Kind::Notice,
+            fields,
+            vec![link("calibration", cal), link("evidence", lab)],
+        )?;
+        sign(&s.db, notice, SCOPE, "calibration", 4)?;
+        Ok::<_, anyhow::Error>(notice)
+    };
+    let change = correct(400)?;
+    let new = s.db.snapshot_id("recalibrated", [initial].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, new)?;
+    let updated = peer.reassess(new, id, &[], None)?;
+    assert_eq!(updated.receipt.result, Some(Standing::Refuted));
+    let revised = json!(updated.receipt.branches[0]);
+    assert_eq!(revised["notice"], json!(change));
+    assert_eq!(revised["intervals"], json!(expected(400)));
+    assert_eq!(revised["hull"], json!([95, 105]));
+    assert_eq!(revised["joint"], json!([97, 103]));
+    assert!(peer.replay_assessment(&peer.head(new)?, id)?.matches);
+    assert!(peer.replay_local_assessment(updated.id)?.matches);
+    correct(0)?;
+    let broken = s.db.snapshot_id("unusable span", [new].into())?;
+    unresolved(&s.db, broken, &q, Problem::Arithmetic)?;
     Ok(())
 }

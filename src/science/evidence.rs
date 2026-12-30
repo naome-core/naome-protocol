@@ -1,15 +1,18 @@
 //! Evidence operands are read only inside an assessment at its checked horizon.
 //! Roles select records, never locators or policy grants as additional observations.
 use super::{
-    Bindings, Document, Engine, Fraction, Id, Kind, Members, Problem::*, Receipt, Type, Value,
+    Engine, Fraction,
+    Problem::*,
+    Receipt, Value, check_record, check_type,
+    definition::{Binder, Unit},
     label,
 };
-use crate::evaluation::{MeasurementInterval, ReceiptBranch, Standing, Status, check_operand};
-use crate::profile::audit_role;
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::evaluation::{
+    MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
+    correction::calibration_operand, usage::CoordinateInput,
+};
+use crate::prelude::*;
+use crate::profile::{audit_role, outcome_role};
 use std::rc::Rc;
 
 /// Bind the named imports once for the whole predicate. Individual reads
@@ -17,25 +20,9 @@ use std::rc::Rc;
 #[derive(Default)]
 pub(super) struct Predicate {
     pub name: String,
-    pub recorded: BTreeSet<String>,
     pub observations: ObservationRoles,
-    units: BTreeMap<String, Id>,
-    endpoints: Option<[Id; 3]>,
-}
-
-impl Predicate {
-    pub fn new(
-        name: String,
-        recorded: BTreeSet<String>,
-        observations: ObservationRoles,
-    ) -> Box<Self> {
-        Box::new(Self {
-            name,
-            recorded,
-            observations,
-            ..Self::default()
-        })
-    }
+    pub units: BTreeMap<String, Rc<Unit>>,
+    pub(super) endpoints: Option<([Rc<super::program::Program>; 2], Rc<Unit>)>,
 }
 
 /// Registration witnesses and tests of mere presence are not observations.
@@ -43,38 +30,43 @@ impl Predicate {
 #[derive(Default)]
 pub(crate) struct ObservationRoles {
     pub(super) records: BTreeSet<String>,
+    pub(crate) recorded: BTreeSet<String>,
     pub(super) ranges: BTreeSet<String>,
+    pub(super) unmeasured: BTreeSet<String>,
 }
 
 impl ObservationRoles {
     /// Concealment covers auxiliary observations even when only a certificate
     /// or the ranged readings determine the coordinates of a withdrawal.
-    pub(crate) fn auxiliary<'a>(&'a self, argument: &'a Document) -> impl Iterator<Item = Id> + 'a {
-        argument
-            .inputs
-            .iter()
-            .filter(|edge| self.records.contains(&edge.role) && !self.ranges.contains(&edge.role))
-            .map(|edge| edge.target)
+    pub(crate) fn auxiliary(&self, role: &str) -> bool {
+        self.records.contains(role) && !self.ranges.contains(role) && !outcome_role(role)
     }
 
-    pub(crate) fn inputs(&self, argument: &Document) -> Vec<(Id, Kind)> {
-        if argument.calibrated() && self.ranges.is_empty() {
-            return argument
-                .one("calibration")
-                .into_iter()
-                .map(|id| (id, Kind::Calibration))
-                .collect();
-        }
-        let roles = if argument.calibrated() {
-            &self.ranges
-        } else {
-            &self.records
+    /// Only a pinned rule can classify an auxiliary role as a signal.
+    /// A measurement or calibration on the record still takes precedence.
+    pub(crate) fn signal(&self, role: &str, doc: &Document) -> bool {
+        self.unmeasured.contains(role)
+            && doc.kind == Kind::Occurrence
+            && !doc.has_role("calibration")
+            && !doc.has_role(crate::profile::MEASUREMENT_PROFILE)
+    }
+
+    pub(crate) fn inputs(&self, argument: &Document) -> Vec<(Id, CoordinateInput)> {
+        let (roles, source) = match argument.calibrated() {
+            false => (&self.records, CoordinateInput::Reading),
+            true if !self.ranges.is_empty() => (&self.ranges, CoordinateInput::CalibratedReading),
+            true => {
+                return match argument.one("calibration") {
+                    Ok(id) => vec![(id, CoordinateInput::Calibration)],
+                    Err(_) => vec![],
+                };
+            }
         };
         argument
             .inputs
             .iter()
             .filter(|edge| roles.contains(&edge.role))
-            .map(|edge| (edge.target, Kind::Occurrence))
+            .map(|edge| (edge.target, source))
             .collect()
     }
 }
@@ -85,11 +77,10 @@ pub(super) struct Evidence<'a> {
     pub id: Id,
     pub receipt: &'a mut Receipt,
     pub correction: Option<Id>,
-    pub custody: bool,
     pub initial: bool,
     // The claim and argument are immutable across corrections. Only their
     // role membership is shared, never an observation or its standing.
-    pub roles: &'a mut BTreeMap<String, Rc<BTreeSet<Id>>>,
+    pub roles: &'a mut BTreeMap<String, Rc<IdSet>>,
     pub ranges: Option<Ranging>,
     pub score: Option<Status>,
 }
@@ -108,64 +99,49 @@ pub(super) struct RecordInput {
     #[serde(default)]
     links: Vec<String>,
     #[serde(default)]
-    convert: bool,
+    pub convert: bool,
     #[serde(default)]
     int64: bool,
 }
 
 impl RecordInput {
-    pub fn occurrence(&self) -> Option<&str> {
-        (self.kind == Kind::Occurrence).then_some(&self.role)
+    pub fn field_operand(&self, roles: &mut ObservationRoles) -> Result<Option<&String>> {
+        if self.kind == Kind::Occurrence {
+            if self.field.is_some() && self.links.is_empty() {
+                return Ok(Some(&self.role));
+            }
+            roles.records.insert(self.role.clone());
+        }
+        check_record(!roles.recorded.contains(&self.role))?;
+        Ok(None)
     }
 
-    pub fn field_operand(&self) -> Option<&str> {
-        (self.kind == Kind::Occurrence && self.field.is_some() && self.links.is_empty())
-            .then_some(&self.role)
-    }
-
-    pub fn bind(
-        &self,
-        links: &mut Bindings<'_>,
-        predicate: &mut Predicate,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<()> {
-        ensure!(
+    pub fn bind(&self, ctx: &mut Binder<'_, '_>, predicate: &mut Predicate) -> Result<()> {
+        check_record(
             self.field.as_deref().is_none_or(label)
                 && self.links.iter().all(|role| !audit_role(role))
                 && (self.field.is_some() || self.index.is_none() && !self.convert && !self.int64),
-            Invalid
-        );
+        )?;
         if self.convert {
             if predicate.units.is_empty() {
-                predicate.units = links
-                    .take("source-unit")
-                    .into_iter()
-                    .map(|(name, id)| (name.to_owned(), id))
-                    .collect();
-                ensure!(!predicate.units.is_empty(), Invalid);
-            }
-            for (symbol, &id) in &predicate.units {
-                ensure!(
-                    &engine.definition(id, depth)?.unit()?.symbol == symbol,
-                    Invalid
-                );
+                for (symbol, id) in ctx.links.take("source-unit") {
+                    let unit = ctx.definition(id)?.unit()?;
+                    check_record(unit.symbol == symbol)?;
+                    predicate.units.insert(symbol.to_owned(), unit);
+                }
+                check_record(!predicate.units.is_empty())?;
+            } else {
+                for unit in predicate.units.values() {
+                    ctx.engine.request_definition(unit.id, ctx.depth, false)?;
+                }
             }
         }
-        ensure!(
-            match self.kind {
-                Kind::Claim => self.role == "claim",
-                Kind::Calibration => self.role == "calibration" && self.field.is_some(),
-                Kind::Occurrence | Kind::Plan | Kind::Guarantee => operand(&self.role),
-                _ => false,
-            },
-            Invalid
-        );
-        ensure!(
-            !predicate.recorded.contains(&self.role) || self.field_operand().is_some(),
-            Invalid
-        );
-        Ok(())
+        check_record(match self.kind {
+            Kind::Claim => self.role == "claim",
+            Kind::Calibration => self.role == "calibration" && self.field.is_some(),
+            Kind::Occurrence | Kind::Plan | Kind::Guarantee => operand(&self.role),
+            _ => false,
+        })
     }
 }
 
@@ -177,7 +153,8 @@ vocabulary! {
         field: String,
         unit: String,
         matching: Vec<String>,
-        compare: Comparison,
+        #[serde(default, deserialize_with = "present_field")]
+        compare: Option<Comparison>,
     },
     "registration" => Registration { matching: Vec<String>, compare: Option<Comparison> },
     "distinct" => Distinct(Identities),
@@ -185,20 +162,12 @@ vocabulary! {
         role: String,
         count: Option<usize>,
         field: String,
-        #[serde(deserialize_with = "crate::profile::unique_json::buffered")]
+        #[serde(deserialize_with = "unique_json::buffered")]
         value: serde_json::Value,
     },
-    "present" => Present {
-        role: String,
-    },
-    "shared" => Shared {
-        role: String,
-        parent: String,
-    },
-    "related" => Related {
-        from: String,
-        to: String,
-    },
+    "present" => Present { role: String },
+    "shared" => Shared { role: String, parent: String },
+    "related" => Related { from: String, to: String },
     "embedding" => Embedding(EmbeddingTest),
 }
 
@@ -238,14 +207,16 @@ pub(super) enum Identities {
     },
     Operands {
         roles: Vec<String>,
-        #[serde(default, deserialize_with = "identity_field")]
+        #[serde(default, deserialize_with = "present_field")]
         key: Option<String>,
     },
 }
 
-// Only omission selects record identity. A malformed field must not weaken a guard.
-fn identity_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+// Only omission selects a default. A malformed field must not weaken a guard.
+fn present_field<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn operand(role: &str) -> bool {
@@ -257,64 +228,57 @@ fn operand(role: &str) -> bool {
 impl Test {
     /// Presence alone never supplies an occurrence. The identity guard must
     /// bind the records inspected elsewhere in the program, in any step order.
-    pub fn validate<'a>(
-        tests: impl Iterator<Item = &'a Self>,
-        arity: usize,
+    pub fn field_operand<'a>(
+        &'a self,
+        arity: &super::policy::Ceiling,
         recorded: &BTreeSet<String>,
-    ) -> Result<BTreeSet<&'a str>> {
+        required: &mut BTreeSet<&'a String>,
+    ) -> Result<Option<&'a String>> {
         use Identities::*;
         use Test::*;
-        let mut available = BTreeSet::new();
-        let mut required = BTreeSet::new();
         // A field projection cannot satisfy an instruction that follows
         // links, even if another instruction reads that operand's fields.
         let linked = |role: &str| !recorded.contains(role);
-        for test in tests {
-            let role = match test {
-                Difference { role, .. } | All { role, .. } | Distinct(Count { role, .. }) => {
-                    Some(role)
-                }
-                Embedding(spec) => {
-                    ensure!((2..=arity).contains(&spec.probe.len()), Invalid);
-                    ensure!(linked(&spec.source) && linked(&spec.target), Invalid);
-                    Some(&spec.samples)
-                }
-                Distinct(Operands { roles, key }) => {
-                    ensure!(
-                        (2..=arity).contains(&roles.len()) && key.as_deref().is_none_or(label),
-                        Invalid
-                    );
-                    let mut unique = BTreeSet::new();
-                    for role in roles {
-                        ensure!(operand(role) && unique.insert(role.as_str()), Invalid);
-                    }
-                    required.extend(unique);
-                    None
-                }
-                Related { from, to } => {
-                    ensure!(
-                        from != to && operand(from) && operand(to) && linked(from) && linked(to),
-                        Invalid
-                    );
-                    None
-                }
-                Registration { .. } => {
-                    ensure!(linked("plan") && linked("release"), Invalid);
-                    None
-                }
-                Shared { role, .. } => {
-                    ensure!(linked(role), Invalid);
-                    None
-                }
-                Present { .. } => None,
-            };
-            if let Some(role) = role {
-                ensure!(!recorded.contains(role) || operand(role), Invalid);
-                available.insert(role.as_str());
+        let role = match self {
+            Difference { role, .. } | All { role, .. } | Distinct(Count { role, .. }) => Some(role),
+            Embedding(spec) => {
+                check_record(spec.probe.len() >= 2 && arity.permits(spec.probe.len()))?;
+                check_record(linked(&spec.source) && linked(&spec.target))?;
+                Some(&spec.samples)
             }
+            Distinct(Operands { roles, key }) => {
+                check_record(
+                    roles.len() >= 2
+                        && arity.permits(roles.len())
+                        && key.as_deref().is_none_or(label),
+                )?;
+                let mut unique = BTreeSet::new();
+                for role in roles {
+                    check_record(operand(role) && unique.insert(role))?;
+                }
+                required.extend(unique);
+                None
+            }
+            Related { from, to } => {
+                check_record(
+                    from != to && operand(from) && operand(to) && linked(from) && linked(to),
+                )?;
+                None
+            }
+            Registration { .. } => {
+                check_record(linked("plan") && linked("release"))?;
+                None
+            }
+            Shared { role, .. } => {
+                check_record(linked(role))?;
+                None
+            }
+            Present { .. } => None,
+        };
+        if let Some(role) = role {
+            check_record(!recorded.contains(role) || operand(role))?;
         }
-        ensure!(required.is_subset(&available), Invalid);
-        Ok(available)
+        Ok(role)
     }
 }
 
@@ -355,16 +319,29 @@ impl IntervalTest {
 }
 
 impl Comparison {
+    pub(crate) fn field(&self) -> &str {
+        match self {
+            Self::Above(name) | Self::Within(name) | Self::Equal(name) => name,
+        }
+    }
+
     pub(crate) fn resolve(&self, claim: &Document) -> Result<IntervalTest> {
+        let field = self.field();
         Ok(match self {
-            Self::Above(name) => IntervalTest::Above(i128::from(claim.field::<i64>(name)?)),
-            Self::Within(name) => IntervalTest::band(claim, name)?,
-            Self::Equal(name) => IntervalTest::Within([i128::from(claim.field::<u64>(name)?); 2]),
+            Self::Above(_) => IntervalTest::Above(i128::from(claim.field::<i64>(field)?)),
+            Self::Within(_) => IntervalTest::band(claim, field)?,
+            Self::Equal(_) => IntervalTest::Within([i128::from(claim.field::<u64>(field)?); 2]),
         })
     }
 }
 
 impl Document {
+    /// Preserve the first appearance of each target in the signed record.
+    fn distinct_targets<'a>(&'a self, role: &'a str) -> impl Iterator<Item = Id> + 'a {
+        let mut seen = BTreeSet::new();
+        self.roles(role).filter(move |id| seen.insert(*id))
+    }
+
     pub(crate) fn recorded_change(&self, field: &str) -> Result<i128> {
         let pair: [i64; 2] = self.field(field)?;
         Projection([Position::First, Position::Last]).apply(&pair)
@@ -382,28 +359,27 @@ impl<'a> Engine<'a> {
         self.linked_source(record, id)?.context(Unavailable(id))
     }
 
-    fn occurrence(&mut self, record: Id, id: Id) -> Result<&'a Document> {
+    // Identity and calibration operands may name another subject in this
+    // scope. Ordinary measurements also bind the subject of the claim.
+    fn source_in_scope(&mut self, record: Id, id: Id, kind: Kind) -> Result<&'a Document> {
         let doc = self.source(record, id)?;
         ensure!(
-            doc.kind == Kind::Occurrence && doc.scope == self.target.scope,
+            doc.kind == kind && doc.scope == self.target.scope,
             OutsideScope
         );
         Ok(doc)
     }
 
     fn scoped_source(&mut self, record: Id, id: Id, kind: Kind) -> Result<&'a Document> {
-        let doc = self.source(record, id)?;
-        ensure!(
-            doc.kind == kind && doc.same_context(self.target),
-            OutsideScope
-        );
+        let doc = self.source_in_scope(record, id, kind)?;
+        ensure!(doc.subject == self.target.subject, OutsideScope);
         Ok(doc)
     }
 
     /// Follow raw copies, not transformations. A count can use a mapped
     /// identity without taking the mapping itself as another observation.
     fn check_quotes(&mut self, record: &Document) -> Result<()> {
-        if record.kind != Kind::Occurrence || record.roles("source-input").next().is_none() {
+        if record.kind != Kind::Occurrence || !record.has_role("source-input") {
             return Ok(());
         }
         let mut pending = vec![record];
@@ -452,7 +428,7 @@ impl<'a> Engine<'a> {
 impl Evidence<'_> {
     // Validate the complete (target, qualifier) set before a particular
     // instruction selects a single link, a set, or an ordered series.
-    fn bind_role(&mut self, claim: &Document, role: &str) -> Result<Rc<BTreeSet<Id>>> {
+    fn bind_role(&mut self, claim: &Document, role: &str) -> Result<Rc<IdSet>> {
         if let Some(ids) = self.roles.get(role) {
             return Ok(ids.clone());
         }
@@ -467,6 +443,7 @@ impl Evidence<'_> {
         engine: &mut Engine<'_>,
         input: &RecordInput,
         schema: Id,
+        declared: Option<&Unit>,
     ) -> Result<Value> {
         let role = &input.role;
         let claim = engine.target;
@@ -475,25 +452,15 @@ impl Evidence<'_> {
         } else {
             let id = single(self.bind_role(claim, role)?)?;
             if input.kind == Kind::Calibration {
-                let original = engine.source(self.id, id)?;
-                ensure!(
-                    original.kind == Kind::Calibration && original.scope == claim.scope,
-                    OutsideScope
-                );
+                let original = engine.source_in_scope(self.id, id, Kind::Calibration)?;
                 let field = input.field.as_deref().context(Invalid)?;
-                ensure!(
-                    original.fields.contains_key(field)
-                        && !matches!(field, "mode" | "interval" | "action" | "unit" | "reason"),
-                    Invalid
-                );
+                check_record(original.fields.contains_key(field) && calibration_operand(field))?;
                 match self.correction {
                     Some(notice) => engine.observation(notice)?,
                     None => original,
                 }
             } else {
-                let doc = engine.scoped_source(self.id, id, input.kind)?;
-                self.check_origin(engine, doc, role)?;
-                doc
+                self.operand(engine, id, role, input.kind)?
             }
         };
         for key in &input.links {
@@ -514,27 +481,36 @@ impl Evidence<'_> {
             Some(i) => raw.get(i).context(Invalid)?,
             None => raw,
         };
-        ensure!(!input.int64 || raw.as_i64().is_some(), Invalid);
-        if input.convert || matches!(engine.types[&schema], Type::Unit(_)) {
-            let actual = source.text_field("unit").context(Invalid)?;
-            let unit = if input.convert {
-                *self.predicate.units.get(actual).context(UnsupportedUnit)?
-            } else {
-                ensure!(
-                    actual == engine.types[&schema].unit()?.symbol,
-                    UnsupportedUnit
-                );
-                schema
-            };
-            let value = engine.normalize(unit, Fraction::deserialize(raw).context(Invalid)?, 1)?;
-            ensure!(!input.convert || value.kind() == Some(schema), Incompatible);
-            return Ok(value);
+        check_record(!input.int64 || raw.as_i64().is_some())?;
+        if declared.is_none() && !input.convert {
+            return engine.reported(schema, raw, 1);
         }
-        engine.reported(schema, raw, 1)
+        let symbol = source.text_field("unit").context(Invalid)?;
+        let unit = if let Some(unit) = declared {
+            ensure!(symbol == unit.symbol, UnsupportedUnit);
+            unit
+        } else {
+            self.predicate.units.get(symbol).context(UnsupportedUnit)?
+        };
+        let value = unit.apply(engine, Fraction::deserialize(raw).context(Invalid)?, 1)?;
+        check_type(!input.convert || value.kind() == Some(schema))?;
+        Ok(value)
+    }
+
+    fn operand<'a>(
+        &self,
+        engine: &mut Engine<'a>,
+        id: Id,
+        role: &str,
+        kind: Kind,
+    ) -> Result<&'a Document> {
+        let source = engine.scoped_source(self.id, id, kind)?;
+        self.check_origin(engine, source, role)?;
+        Ok(source)
     }
 
     fn check_origin(&self, engine: &mut Engine<'_>, source: &Document, role: &str) -> Result<()> {
-        if self.predicate.recorded.contains(role) {
+        if self.predicate.observations.recorded.contains(role) {
             return Ok(());
         }
         // A field on a summary does not verify its underlying observations.
@@ -561,22 +537,22 @@ impl Evidence<'_> {
         test: &Test,
         reference: Option<Id>,
         engine: &mut Engine<'_>,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Value> {
         use Identities::*;
         use Test::*;
         let claim = engine.target;
         let argument = self.argument;
         let argument_id = self.id;
-        let recorded = &self.predicate.recorded;
+        let recorded = &self.predicate.observations.recorded;
         let mut records = |role: &str| {
-            ensure!(operand(role), Invalid);
+            check_record(operand(role))?;
             self.bind_role(claim, role)
         };
         let mut single = |role: &str| single(records(role)?);
         let value = match test {
             Registration { matching, compare } => {
                 if let Some(expected) = compare {
-                    ensure!(claim.field::<Comparison>("compare")? == *expected, Invalid);
+                    check_record(claim.field::<Comparison>("compare")? == *expected)?;
                     expected.resolve(claim)?;
                 }
                 let (plan, release) = (single("plan")?, single("release")?);
@@ -584,17 +560,13 @@ impl Evidence<'_> {
                 let witness = engine.scoped_source(self.id, release, Kind::Occurrence)?;
                 engine.check_quotes(witness)?;
                 ensure!(
-                    claim.agrees_on(registered, matching)
-                        && witness.one("plan")? == plan
-                        && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?
-                        && witness.field::<bool>("concealed")?,
+                    claim.agrees_on(registered, matching) && witness.released(plan)?,
                     "plan or controlled release mismatch"
                 );
-                ensure!(self.custody, "no acquisition trust basis");
+                ensure!(engine.grants.custody, "no acquisition trust basis");
                 if self.initial {
-                    self.receipt.check(
+                    self.receipt.pass(
                         "acquisition policy",
-                        Status::Pass,
                         "accepted local custody provenance under the pinned policy",
                         &[release],
                     );
@@ -621,11 +593,10 @@ impl Evidence<'_> {
                 compare,
             } => {
                 let id = single(role)?;
-                let d = engine.scoped_source(self.id, id, Kind::Occurrence)?;
-                self.check_origin(engine, d, role)?;
+                let d = self.operand(engine, id, role, Kind::Occurrence)?;
+                let symbol = d.field::<&str>(unit)?;
                 ensure!(
-                    d.field::<&str>(unit)? == claim.field::<&str>(unit)?
-                        && claim.agrees_on(d, matching),
+                    symbol == claim.field::<&str>(unit)? && claim.agrees_on(d, matching),
                     OutsideScope
                 );
                 let delta = if let Some(projection) = projection {
@@ -635,13 +606,21 @@ impl Evidence<'_> {
                     d.recorded_change(field)?
                 };
                 self.report(json!({"difference":delta}));
-                return Ok(compare.resolve(claim)?.test([delta, delta], true));
+                if let Some(test) = compare {
+                    return Ok(Value::decision(test.resolve(claim)?.test([delta; 2], true)));
+                }
+                // A free program can use the same checked change as a quantity.
+                // A point unit would add its offset to a displacement.
+                let scale = engine.definition(reference.context(Invalid)?, 1)?.unit()?;
+                ensure!(scale.symbol == symbol, UnsupportedUnit);
+                check_type(engine.types[&scale.quantity].scalar()?.1.is_none())?;
+                return scale.normalize(Fraction::integer(delta));
             }
             Present { role } => {
                 // Checking membership never witnesses a read under this role.
-                ensure!(operand(role), Invalid);
+                check_record(operand(role))?;
                 check_operand(claim, argument, role).context(Invalid)?;
-                argument.roles(role).next().is_some()
+                argument.has_role(role)
             }
             All {
                 role,
@@ -650,13 +629,10 @@ impl Evidence<'_> {
                 count,
             } => {
                 let items = records(role)?;
-                ensure!(
-                    !items.is_empty() && count.is_none_or(|n| n == items.len()),
-                    Invalid
-                );
+                check_record(!items.is_empty() && count.is_none_or(|n| n == items.len()))?;
                 let mut all = true;
                 for &id in items.iter() {
-                    let d = engine.occurrence(self.id, id)?;
+                    let d = engine.source_in_scope(self.id, id, Kind::Occurrence)?;
                     self.check_origin(engine, d, role)?;
                     all &= d.fields.get(field) == Some(value);
                 }
@@ -686,11 +662,11 @@ impl Evidence<'_> {
                         )
                     }
                 };
-                ensure!(!items.is_empty(), Invalid);
+                check_record(!items.is_empty())?;
                 let mut known = BTreeSet::new();
                 let mut missing = Vec::new();
                 for &id in items.iter() {
-                    let d = engine.occurrence(self.id, id)?;
+                    let d = engine.source_in_scope(self.id, id, Kind::Occurrence)?;
                     if check_all || originals.contains(&id) {
                         engine.check_quotes(d)?;
                     }
@@ -724,66 +700,65 @@ impl Evidence<'_> {
                 self.report(report);
                 let bounds = [distinct as i128, (distinct + missing.len()) as i128];
                 let (test, closed) = match selection {
-                    Count { compare: None, .. } => return Ok(Some(true)),
+                    Count { compare: None, .. } => return Ok(Value::decision(Some(true))),
                     Count {
                         role,
                         compare: Some(test),
                         ..
-                    } => (test.resolve(claim)?, claim.roles(role).next().is_some()),
+                    } => (test.resolve(claim)?, claim.has_role(role)),
                     Operands { roles, .. } => {
                         (IntervalTest::Within([roles.len() as i128; 2]), true)
                     }
                 };
-                return Ok(test.test(bounds, closed));
+                return Ok(Value::decision(test.test(bounds, closed)));
             }
             Shared { role, parent } => {
-                ensure!(!audit_role(parent), Invalid);
+                check_record(!audit_role(parent))?;
                 let roots = records(role)?;
                 ensure!(roots.len() >= 2, "need more witnesses");
-                let mut owners: BTreeMap<_, _> = roots.iter().map(|&id| (id, id)).collect();
+                // Reaching another root also counts, even before its own traversal.
+                let mut other_lineages = roots.as_ref().clone();
                 let mut direct = BTreeSet::new();
                 let mut shared = None;
+                let mut complete = true;
                 for &root in roots.iter() {
-                    let mut child = root;
-                    let mut doc = engine.scoped_source(self.id, root, Kind::Derivation)?;
-                    loop {
-                        let mut parents = doc.roles(parent);
-                        let Some(id) = parents.next() else {
-                            if child == root {
-                                self.receipt.unknown(parent, "missing parent", &[child]);
-                            }
-                            break;
-                        };
-                        if parents.any(|next| next != id) {
-                            self.receipt.unknown(parent, "ambiguous parent", &[child]);
-                            break;
-                        }
-                        let Some(next) = engine
-                            .linked_source(child, id)?
-                            .filter(|d| matches!(d.kind, Kind::Occurrence | Kind::Derivation))
-                        else {
-                            self.receipt.unknown(parent, "invalid parent", &[child, id]);
-                            break;
-                        };
-                        doc = next;
-                        if child == root {
-                            direct.insert(id);
-                        }
-                        if let Some(owner) = owners.get(&id) {
-                            if *owner != root {
-                                shared.get_or_insert(id);
-                            }
-                            break;
-                        }
-                        owners.insert(id, root);
-                        child = id;
+                    let first = engine.scoped_source(self.id, root, Kind::Derivation)?;
+                    if !first.has_role(parent) {
+                        self.receipt.unknown(parent, "missing parent", &[root]);
+                        complete = false;
                     }
+                    // The queue deduplicates diamonds within this lineage.
+                    // Only a different lineage establishes shared ancestry.
+                    let mut lineage = crate::store::BreadthFirst::new([root]);
+                    while let Some((child, _)) = lineage.pop() {
+                        let doc = engine.document(child)?;
+                        for id in doc.distinct_targets(parent) {
+                            if !engine.linked_source(child, id)?.is_some_and(|d| {
+                                matches!(d.kind, Kind::Occurrence | Kind::Derivation)
+                            }) {
+                                self.receipt.unknown(parent, "invalid parent", &[child, id]);
+                                complete = false;
+                                continue;
+                            };
+                            if child == root {
+                                direct.insert(id);
+                            }
+                            if id != root && other_lineages.contains(&id) {
+                                shared.get_or_insert(id);
+                            } else {
+                                lineage.extend([id]);
+                            }
+                        }
+                    }
+                    other_lineages.extend(lineage.seen);
                 }
                 self.report(json!({"records":roots.len(),"parents":direct.len(),"shared":shared}));
-                shared.is_some()
+                return Ok(Value::decision(
+                    shared.map(|_| true).or(complete.then_some(false)),
+                ));
             }
             Embedding(spec) => {
-                ensure!(!audit_role(&spec.unit), Invalid);
+                check_record(!audit_role(&spec.unit))?;
                 let mut profile = |role: &str| -> Result<_> {
                     engine.scoped_source(argument_id, single(role)?, Kind::Profile)
                 };
@@ -795,36 +770,27 @@ impl Evidence<'_> {
                 );
                 let f: Projection = a.field(&spec.projection)?;
                 let g: Projection = b.field(&spec.projection)?;
-                let m: u64 = a.field(&spec.limit)?;
-                let n: u64 = b.field(&spec.limit)?;
+                // Differences of signed positions span the full unsigned grid.
+                // Compare in the projection's exact domain, including negative targets.
+                let m = i128::from(a.field::<u64>(&spec.limit)?);
+                let n = i128::from(b.field::<u64>(&spec.limit)?);
                 let units = [a.one(&spec.unit)?, b.one(&spec.unit)?];
                 let scale = engine.linear_ratio(units)?;
                 let [ticks, denominator] = scale.into();
                 let (factor, places) = if let Some(required) = spec.ratio {
-                    ensure!(required == scale, Incompatible);
+                    check_type(required == scale)?;
                     (json!(scale), None)
                 } else {
                     let p = ticks.checked_ilog10().context(Incompatible)?;
-                    ensure!(
-                        p <= 18 && denominator == 1 && ticks == 10_i128.pow(p),
-                        Incompatible
-                    );
+                    check_type(p <= 18 && denominator == 1 && ticks == 10_i128.pow(p))?;
                     (json!(ticks), Some(p))
                 };
-                let project = |trace: &[i64]| -> Result<(u64, i128)> {
-                    let x =
-                        u64::try_from(f.apply(trace)?).context("trace outside source domain")?;
-                    ensure!(x <= m, "trace outside source domain");
-                    Ok((
-                        x,
-                        if f == g {
-                            i128::from(x)
-                        } else {
-                            g.apply(trace)?
-                        },
-                    ))
+                let project = |trace: &[i64]| -> Result<_> {
+                    let x = f.apply(trace)?;
+                    ensure!((0..=m).contains(&x), "trace outside source domain");
+                    Ok((x, if f == g { x } else { g.apply(trace)? }))
                 };
-                let witness = |trace: &[i64], x: u64, y: i128| json!({"trace":trace,"source_ticks":x,"target_ticks":y});
+                let witness = |trace: &[i64], x: i128, y: i128| json!({"trace":trace,"source_ticks":x,"target_ticks":y});
                 let mut cases = Vec::new();
                 let mut counter = None;
                 for &id in records(&spec.samples)?.iter() {
@@ -834,12 +800,12 @@ impl Evidence<'_> {
                     }
                     let trace = engine.trace(doc, &spec.field)?;
                     let (x, y) = project(&trace)?;
-                    let inside = (0..=i128::from(n)).contains(&y);
+                    let inside = (0..=n).contains(&y);
                     let target = places.map_or_else(|| scale.in_units(y), |p| decimal(y, p));
                     cases.push(
                         json!({"source_ticks":x,"target":target,"within_target_grid":inside}),
                     );
-                    if f != g && (i128::from(x) != y || !inside) {
+                    if f != g && (x != y || !inside) {
                         counter = Some(witness(&trace, x, y));
                     }
                 }
@@ -850,11 +816,11 @@ impl Evidence<'_> {
                     } else {
                         json!({"mapping":"partial","domain_ticks":[0,n],"first_excluded_tick":n+1})
                     });
-                    return Ok(Some(m <= n));
+                    return Ok(Value::decision(Some(m <= n)));
                 }
                 // Validate the boundary witness with the same selectors as the samples.
                 if counter.is_none() && n < m {
-                    let span = i128::from(n) + 1;
+                    let span = n + 1;
                     let high = span.min(i128::from(i64::MAX));
                     let trace: Vec<_> = spec
                         .probe
@@ -875,18 +841,18 @@ impl Evidence<'_> {
                 let Some(witness) = counter else {
                     self.receipt
                         .open_named("definition-equivalence", &[], "different projections");
-                    return Ok(None);
+                    return Ok(Value::Unknown);
                 };
                 self.report(json!({"mapping":"counterexample","witness":witness}));
                 false
             }
         };
-        Ok(Some(value))
+        Ok(Value::decision(Some(value)))
     }
 }
 
-fn single(ids: Rc<BTreeSet<Id>>) -> Result<Id> {
-    ensure!(ids.len() == 1, Invalid);
+fn single(ids: Rc<IdSet>) -> Result<Id> {
+    check_record(ids.len() == 1)?;
     ids.first().copied().context(Invalid)
 }
 
@@ -944,41 +910,51 @@ pub(super) struct Ranges {
     field: String,
     #[serde(default)]
     difference: bool,
-    #[serde(default, deserialize_with = "identity_field")]
+    /// Per-observation parameters in both endpoint signatures, before shared arguments.
+    #[serde(default)]
+    context: Vec<String>,
+    #[serde(default, deserialize_with = "present_field")]
     distinct: Option<String>,
     minimum: usize,
     pub args: Vec<usize>,
 }
 
 impl Ranges {
-    pub fn bind(
-        &self,
-        links: &mut Bindings<'_>,
-        predicate: &mut Predicate,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<()> {
-        ensure!(
+    pub fn bind(&self, ctx: &mut Binder<'_, '_>, predicate: &mut Predicate) -> Result<()> {
+        let width = 1 + self.args.len() + self.context.len();
+        check_record(
             operand(&self.role)
-                && !predicate.recorded.contains(&self.role)
+                && !predicate.observations.recorded.contains(&self.role)
                 && label(&self.field)
                 && self.distinct.as_deref().is_none_or(label)
                 && self.minimum > 0
-                && self.args.len() < engine.grants.limits.arity,
-            Invalid
-        );
-        let [lower, upper, unit] = match predicate.endpoints {
-            Some(ids) => ids,
-            None => *predicate.endpoints.insert([
-                links.one("lower")?,
-                links.one("upper")?,
-                links.one("range-unit")?,
-            ]),
+                && !self.context.contains(&self.field)
+                && ctx.engine.meter.arity.permits(width),
+        )?;
+        let [lower, upper, unit] = match &predicate.endpoints {
+            Some(([a, b], unit)) => [a.id, b.id, unit.id],
+            None => [
+                ctx.links.one("lower")?,
+                ctx.links.one("upper")?,
+                ctx.links.one("range-unit")?,
+            ],
         };
-        for id in [lower, upper] {
-            engine.function(id, depth)?;
-        }
-        engine.definition(unit, depth)?.unit()?;
+        let mut endpoint = |id| -> Result<_> {
+            let program = ctx.definition(id)?.function()?;
+            if !self.context.is_empty() {
+                let parameters = &program.signature.parameters;
+                check_type(
+                    parameters.len() == width
+                        && parameters[1..=self.context.len()]
+                            .iter()
+                            .map(|(name, _)| name)
+                            .eq(&self.context),
+                )?;
+            }
+            Ok(program)
+        };
+        let programs = [endpoint(lower)?, endpoint(upper)?];
+        predicate.endpoints = Some((programs, ctx.definition(unit)?.unit()?));
         Ok(())
     }
 }
@@ -1001,13 +977,11 @@ impl Evidence<'_> {
         let argument = self.argument;
         self.bind_role(claim, &spec.role)?;
         let quantity = engine.types[&schema].item()?;
-        let [lower, upper, unit] = self.predicate.endpoints.context(Invalid)?;
-        let unit = engine.types[&unit].unit()?.clone();
-        ensure!(
+        let ([lower, upper], unit) = self.predicate.endpoints.as_ref().context(Invalid)?;
+        check_type(
             unit.quantity == quantity
                 && (!spec.difference || engine.types[&quantity].scalar()?.1.is_none()),
-            Incompatible
-        );
+        )?;
         ensure!(
             claim.text_field("unit") == Some(&unit.symbol),
             UnsupportedUnit
@@ -1015,7 +989,7 @@ impl Evidence<'_> {
         let source = argument.optional("calibration")?;
         let coordinates = source
             .map(|id| {
-                crate::evaluation::correction::MeasurementUse::calibration_use(
+                crate::evaluation::usage::MeasurementUse::calibration_use(
                     argument,
                     Some(engine.document(id)?),
                 )
@@ -1024,16 +998,14 @@ impl Evidence<'_> {
             .transpose()?;
         let mut distinct = BTreeSet::new();
         let mut intervals = Vec::new();
-        args.insert(0, Value::Unknown);
-        let mut seen = BTreeSet::new();
-        let ids = argument
-            .roles(&spec.role)
-            .filter(|id| seen.insert(*id))
-            .collect::<Vec<_>>();
+        args.splice(
+            ..0,
+            std::iter::repeat_n(Value::Unknown, 1 + spec.context.len()),
+        );
+        let ids: Vec<_> = argument.distinct_targets(&spec.role).collect();
         ensure!(ids.len() >= spec.minimum, Prerequisite);
         for &id in &ids {
-            let doc = engine.scoped_source(self.id, id, Kind::Occurrence)?;
-            self.check_origin(engine, doc, &spec.role)?;
+            let doc = self.operand(engine, id, &spec.role, Kind::Occurrence)?;
             ensure!(
                 doc.optional("calibration")? == source
                     && coordinates.is_none_or(|(mode, event)| doc.text_field("mode") == Some(mode)
@@ -1051,13 +1023,20 @@ impl Evidence<'_> {
                 doc.field(&spec.field)?
             };
             args[0] = unit.normalize(value)?;
-            let mut endpoint = |id| -> Result<i128> {
-                let [n, d] = unit.express(engine.call(id, &args, 1)?.number()?)?.into();
-                ensure!(d == 1, Incompatible);
+            for (index, field) in spec.context.iter().enumerate() {
+                let schema = lower.signature.parameters[index + 1].1;
+                args[index + 1] =
+                    engine.reported(schema, doc.raw_field(field).context(Invalid)?, 1)?;
+            }
+            let mut endpoint = |program: &Rc<_>| -> Result<i128> {
+                let [n, d] = unit
+                    .express(engine.invoke(program, &args, 1)?.number()?)?
+                    .into();
+                check_type(d == 1)?;
                 Ok(n)
             };
             let pair = [endpoint(lower)?, endpoint(upper)?];
-            ensure!(pair[0] <= pair[1], Invalid);
+            check_record(pair[0] <= pair[1])?;
             intervals.push(MeasurementInterval(pair));
         }
         let mut hull = intervals[0].0;
@@ -1066,9 +1045,8 @@ impl Evidence<'_> {
             hull = [hull[0].min(low), hull[1].max(high)];
             joint = [joint[0].max(low), joint[1].min(high)];
         }
-        self.receipt.check(
+        self.receipt.pass(
             "arithmetic replay",
-            Status::Pass,
             "evaluated both interval endpoints for each observation",
             &ids,
         );
@@ -1086,7 +1064,7 @@ impl Evidence<'_> {
         // transient sequence by its contents so later calls cannot replace
         // an earlier register. Only the observations are cited as evidence.
         let sequence = Id::blob(&serde_json::to_vec(&values)?);
-        Ok(engine.group_value(schema, sequence, Members::Items(values.into())))
+        Ok(engine.group_value(schema, sequence, values))
     }
 
     pub fn score(&mut self, outcome: Option<bool>) {

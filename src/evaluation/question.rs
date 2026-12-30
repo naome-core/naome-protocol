@@ -1,17 +1,13 @@
-use super::{AssessmentScope, OpenTasks, Receipt, Standing, default_byte_limit};
+use super::{AssessmentScope, OpenTasks, Standing, default_byte_limit};
+use crate::prelude::*;
+use crate::store::BreadthFirst;
 use crate::{
     execution::ReadbackAttestation,
     payload::CAPTURED_EVIDENCE_SCOPE,
-    profile::{Document, Kind, Link, PublicKey},
-    science::{self, RelationMatch, Relations},
-    store::{
-        Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReader, ReadBudget, Snapshot,
-    },
-    wire::Id,
+    profile::PublicKey,
+    science::{self, ProblemCode, RelationMatch, Relations},
+    store::{Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReader, ReadBudget},
 };
-use anyhow::{Result, ensure};
-use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Causes that prevented a complete view at the selected snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -33,6 +29,8 @@ pub enum QuestionCoverageReason {
     RelationUnknown,
 }
 
+use QuestionCoverageReason::*;
+
 #[derive(Serialize)]
 pub struct QuestionView {
     pub head: Id,
@@ -41,14 +39,67 @@ pub struct QuestionView {
     pub policy: Option<Id>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub relations: BTreeSet<RelationMatch>,
+    /// Interpreter work charged across the whole view, including failed attempts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation_operations: Option<usize>,
+    /// Distinct causes of relation_unknown. Never include a candidate or input ID.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub relation_problems: BTreeSet<ProblemCode>,
     pub records: Vec<QuestionRecord>,
-    pub unavailable_inputs: BTreeSet<Id>,
+    pub unavailable_inputs: IdSet,
     pub limited_coverage: bool,
     pub coverage_reasons: BTreeSet<QuestionCoverageReason>,
     pub unscanned_records_from: Option<Id>,
 }
 
 impl QuestionView {
+    pub const BUDGET: std::ops::RangeInclusive<usize> = 1..=100_000;
+
+    /// Reusing an already counted dependency is free even at the limit.
+    fn dependency<'d>(
+        &mut self,
+        known: &'d mut BTreeMap<Id, Dependency>,
+        budget: usize,
+        id: Id,
+    ) -> Option<&'d mut Dependency> {
+        if known.len() < budget {
+            return Some(known.entry(id).or_insert(Dependency::Counted));
+        }
+        let cached = known.get_mut(&id);
+        if cached.is_none() {
+            self.coverage_reasons.insert(DependencyBudget);
+        }
+        cached
+    }
+
+    // A scan can supersede an incomplete index pass. Reapply the byte limit
+    // even on cached inputs if it still affects this view.
+    fn track_limit(&mut self, status: ReadStatus) -> ReadStatus {
+        if status == ReadStatus::Unexamined {
+            self.coverage_reasons.insert(ByteBudget);
+        }
+        status
+    }
+
+    fn report_relation(&mut self, result: Result<RelationMatch>) -> bool {
+        match result {
+            Ok(relation) => {
+                self.relations.insert(relation);
+                true
+            }
+            Err(error) => {
+                self.coverage_reasons.insert(RelationUnknown);
+                if error.is::<InventoryBudgetExceeded>() {
+                    self.coverage_reasons.insert(ByteBudget);
+                }
+                if let Some(problem) = error.downcast_ref::<science::Problem>() {
+                    self.relation_problems.insert(problem.kind());
+                }
+                false
+            }
+        }
+    }
+
     /// Apply the recipient's readback signer policy to the signatures verified in this view.
     pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<PublicKey>) {
         for signature in self
@@ -115,6 +166,20 @@ pub struct QuestionRecord {
     pub carried_open_tasks: Option<OpenTasks>,
 }
 
+/// Structural navigation follows study links even before a recipient has
+/// chosen whether to admit the method, checker or its inputs.
+fn study_participant(document: &Document) -> bool {
+    match document.kind {
+        Kind::Occurrence => document
+            .inputs
+            .iter()
+            .any(|e| matches!(e.role.as_str(), "unit" | "type" | "interpret")),
+        Kind::Derivation | Kind::Mapping => document.has_role("method"),
+        Kind::Argument => document.uses_program(),
+        _ => false,
+    }
+}
+
 fn anchors(document: &Document, role: &str) -> bool {
     match document.kind {
         Kind::Plan => role == "question",
@@ -125,8 +190,7 @@ fn anchors(document: &Document, role: &str) -> bool {
         }
         Kind::Argument => {
             matches!(role, "claim" | "plan")
-                || (document.text_field("method") == Some(crate::science::METHOD)
-                    && crate::science::STUDY_ROLES.contains(&role))
+                || (science::STUDY_ROLES.contains(&role) && study_participant(document))
         }
         Kind::Assessment => matches!(role, "claim" | "argument"),
         Kind::Notice => crate::profile::notice_endpoint(role),
@@ -134,7 +198,7 @@ fn anchors(document: &Document, role: &str) -> bool {
         Kind::Attestation => {
             role == "signed-original"
                 && matches!(
-                    attestation_role(document),
+                    document.text_field("role"),
                     Some("readback" | "calibration" | "outcome")
                 )
         }
@@ -146,7 +210,7 @@ fn is_support(document: &Document, link: &Link) -> bool {
     if link.role == "chunk" {
         return document.is_chunk_descriptor() && !link.target.is_record();
     }
-    document.is_premise(link)
+    document.is_premise(&link.role)
         && !matches!(
             link.role.as_str(),
             "question"
@@ -160,14 +224,6 @@ fn is_support(document: &Document, link: &Link) -> bool {
         )
 }
 
-enum QuestionBacklinks {
-    Indexed {
-        index: BacklinkIndex,
-        candidates_left: usize,
-    },
-    Scanned(BTreeMap<Id, BTreeSet<Id>>),
-}
-
 /// A known missing input takes precedence over inputs that the budget did not reach.
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -177,11 +233,14 @@ pub enum ReadStatus {
     Unavailable,
 }
 
-fn attestation_role(document: &Document) -> Option<&str> {
-    if document.kind != Kind::Attestation {
-        return None;
+impl ReadStatus {
+    fn of<T>(read: Result<T>) -> Self {
+        match read {
+            Ok(_) => Self::Readable,
+            Err(error) if error.is::<InventoryBudgetExceeded>() => Self::Unexamined,
+            Err(_) => Self::Unavailable,
+        }
     }
-    document.text_field("role")
 }
 
 fn follows_signed_original(
@@ -191,274 +250,229 @@ fn follows_signed_original(
     original: &Document,
     readbacks: &mut BTreeMap<Id, ReadbackAttestation>,
 ) -> bool {
-    match original.kind {
-        Kind::Occurrence if attestation_role(signature) == Some("outcome") => {
-            original.one("type").is_ok()
-                && original.fields.contains_key("values")
-                && signature
-                    .attested_by(target, &original.scope, "outcome", None)
-                    .is_ok()
-        }
-        Kind::Occurrence if attestation_role(signature) == Some("readback") => {
-            let Ok(proof) =
+    let Some(role) = signature.text_field("role") else {
+        return false;
+    };
+    let eligible = match (original.kind, role) {
+        (Kind::Occurrence, "readback") => {
+            return check_once(readbacks.entry(id), || {
                 ReadbackAttestation::verify(id, signature, target, &original.scope, None)
-            else {
-                return false;
-            };
-            readbacks.insert(id, proof);
-            true
+            })
+            .is_ok();
         }
-        Kind::Notice
-            if !super::DependencyCorrection::is_correction(original)
-                && original.one("calibration").is_ok() =>
-        {
-            signature
-                .attested_by(target, &original.scope, "calibration", None)
-                .is_ok()
+        (Kind::Occurrence, "outcome") => {
+            original.one("type").is_ok() && original.fields.contains_key("values")
+        }
+        (Kind::Notice, "calibration") => {
+            !super::DependencyCorrection::is_correction(original)
+                && original.one("calibration").is_ok()
         }
         _ => false,
-    }
+    };
+    eligible
+        && signature
+            .attested_by(target, &original.scope, role, None)
+            .is_ok()
 }
 
 #[derive(Default)]
-struct Dependency {
-    status: Option<ReadStatus>,
-    verified_source: bool,
+struct RelatedRecords {
+    readbacks: Vec<ReadbackAttestation>,
+    reassessments: Vec<Id>,
+    reported: bool,
+}
+
+enum Dependency {
+    Counted,
+    // A readable chunk may later be cited directly. Only the source read
+    // verifies its bytes, and only that successful check exposes a link.
+    Chunk,
+    Checked(ReadStatus),
 }
 
 struct QuestionWalk<'a, 'db> {
     inventory: &'a InventoryReader<'db>,
-    interpretation: Option<(Id, Relations<'a>)>,
-    relations: BTreeSet<RelationMatch>,
-    backlinks: QuestionBacklinks,
-    documents: BTreeMap<Id, Document>,
+    interpretation: Option<Relations<'a>>,
+    view: QuestionView,
+    index: Option<BacklinkIndex<'a, 'db>>,
+    candidates_left: usize,
+    documents: Documents,
     readbacks: BTreeMap<Id, ReadbackAttestation>,
-    unavailable: BTreeSet<Id>,
+    unavailable: IdSet,
     records_left: usize,
     dependency_limit: usize,
     dependencies: BTreeMap<Id, Dependency>,
     read_budget: ReadBudget,
-    reasons: BTreeSet<QuestionCoverageReason>,
-    unscanned_from: Option<Id>,
 }
 
 impl QuestionWalk<'_, '_> {
-    fn examine(&mut self, id: Id) -> Result<ReadStatus> {
-        if self.records_left == 0 {
-            self.reasons.insert(QuestionCoverageReason::RecordBudget);
-            return Ok(ReadStatus::Unexamined);
-        }
-        self.records_left -= 1;
-        match self.inventory.read_bounded(id, &mut self.read_budget) {
-            Ok(document) => {
-                self.documents.insert(id, document);
-                Ok(ReadStatus::Readable)
-            }
-            Err(error) if error.is::<InventoryBudgetExceeded>() => {
-                self.reasons.insert(QuestionCoverageReason::ByteBudget);
-                Ok(ReadStatus::Unexamined)
-            }
-            Err(_) => {
-                self.unavailable.insert(id);
-                Ok(ReadStatus::Unavailable)
-            }
-        }
-    }
-
     fn load(&mut self, id: Id) -> Result<ReadStatus> {
+        use ReadStatus::*;
         if self.documents.contains_key(&id) {
-            return Ok(ReadStatus::Readable);
+            return Ok(Readable);
         }
         if self.unavailable.contains(&id) {
-            return Ok(ReadStatus::Unavailable);
+            return Ok(Unavailable);
         }
-        match self.backlinks {
-            QuestionBacklinks::Indexed { .. } => self.examine(id),
-            QuestionBacklinks::Scanned(_) => {
-                if self.unscanned_from.is_some_and(|start| id >= start)
-                    && self.inventory.contains(id)?
-                {
-                    Ok(ReadStatus::Unexamined)
+        if matches!(self.index, Some(BacklinkIndex::Scanned(_))) {
+            let later = self
+                .view
+                .unscanned_records_from
+                .is_some_and(|start| id >= start);
+            return Ok(if later && self.inventory.contains(id)? {
+                Unexamined
+            } else {
+                Unavailable
+            });
+        }
+        if self.records_left == 0 {
+            self.view.coverage_reasons.insert(RecordBudget);
+            return Ok(Unexamined);
+        }
+        self.records_left -= 1;
+        let result = self.inventory.read_bounded(id, &mut self.read_budget);
+        let status = ReadStatus::of(result.map(|document| self.documents.insert(id, document)));
+        if status == Unavailable {
+            self.unavailable.insert(id);
+        }
+        Ok(self.view.track_limit(status))
+    }
+
+    /// One dependency allowance covers both uses. A verified blob also
+    /// satisfies a chunk, but a chunk grant does not establish a blob read.
+    fn input(&mut self, id: Id, chunk: bool) -> Result<Option<ReadStatus>> {
+        use Dependency::*;
+        use ReadStatus::*;
+        let Some(usage) = self
+            .view
+            .dependency(&mut self.dependencies, self.dependency_limit, id)
+        else {
+            return Ok(None);
+        };
+        let status = match (id.is_record(), &*usage) {
+            (true, _) if chunk => Unavailable,
+            (true, _) => self.load(id)?,
+            (_, Checked(status)) => self.view.track_limit(*status),
+            (_, Chunk) if chunk => Readable,
+            _ => {
+                let status = if chunk {
+                    ReadStatus::of(self.inventory.readable_bounded(id, &mut self.read_budget))
                 } else {
-                    Ok(ReadStatus::Unavailable)
-                }
+                    ReadStatus::of(self.inventory.resolve_bounded(id, &mut self.read_budget))
+                };
+                *usage = if chunk && status == Readable {
+                    Chunk
+                } else {
+                    Checked(status)
+                };
+                self.view.track_limit(status)
             }
+        };
+        if status == Unavailable {
+            self.view.unavailable_inputs.insert(id);
         }
+        Ok(Some(status))
     }
 
     fn scan_remaining(&mut self) -> Result<()> {
         // The scan supersedes the partial index pass. Only limits still affecting
         // this scan and the subsequent walk should qualify the final report.
-        self.reasons.clear();
-        self.unscanned_from = self
+        self.view.coverage_reasons.clear();
+        self.view.unavailable_inputs.clear();
+        self.view.unscanned_records_from = self
             .inventory
             .scan_records(None, usize::MAX, |id| {
-                Ok(self.documents.contains_key(&id)
-                    || self.unavailable.contains(&id)
-                    || self.examine(id)? != ReadStatus::Unexamined)
+                Ok(self.load(id)? != ReadStatus::Unexamined)
             })?
             .map(|suffix| suffix.next);
-        let mut backlinks: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
-        for (&id, document) in &self.documents {
-            for edge in document.inputs.iter().filter(|edge| {
-                anchors(document, &edge.role)
+        self.index = Some(BacklinkIndex::from_documents(
+            &self.documents,
+            |doc, edge| {
+                anchors(doc, &edge.role)
                     || self
                         .interpretation
                         .as_ref()
-                        .is_some_and(|(_, rules)| rules.follows(&edge.role))
-            }) {
-                backlinks.entry(edge.target).or_default().insert(id);
-            }
-        }
-        self.backlinks = QuestionBacklinks::Scanned(backlinks);
+                        .is_some_and(|rules| rules.follows(&edge.role))
+            },
+        ));
         Ok(())
     }
 
     fn inbound(&mut self, target: Id, filter: impl Fn(&Document) -> bool) -> Result<Vec<Id>> {
-        let candidates = match &mut self.backlinks {
-            QuestionBacklinks::Indexed {
-                index,
-                candidates_left,
-            } => {
-                let mut candidates =
-                    index.candidates(self.inventory, target, None, *candidates_left + 1)?;
-                if candidates.len() > *candidates_left {
-                    self.reasons.insert(QuestionCoverageReason::CandidateBudget);
-                    candidates.pop();
-                }
-                *candidates_left -= candidates.len();
-                candidates
-            }
-            QuestionBacklinks::Scanned(backlinks) => backlinks
-                .remove(&target)
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-        };
+        let page = self
+            .index
+            .as_mut()
+            .context("missing reverse links")?
+            .take(target, &mut self.candidates_left)?;
+        if page.more {
+            self.view.coverage_reasons.insert(CandidateBudget);
+        }
         let mut related = Vec::new();
-        for id in candidates.into_iter().filter(|id| id.is_record()) {
-            if self.load(id)? == ReadStatus::Readable {
-                let document = &self.documents[&id];
-                let anchor = filter(document)
-                    && document
-                        .inputs
-                        .iter()
-                        .any(|edge| edge.target == target && anchors(document, &edge.role))
-                    && (document.kind != Kind::Attestation
-                        || self.documents.get(&target).is_some_and(|doc| {
-                            follows_signed_original(id, document, target, doc, &mut self.readbacks)
-                        }));
-                let mut matched = false;
-                if let Some((_, rules)) = &mut self.interpretation
-                    && let Some(to) = self.documents.get(&target)
-                {
-                    for edge in document.inputs.iter().filter(|e| e.target == target) {
-                        let result = rules.interpret(
-                            id,
-                            document,
-                            edge,
-                            to,
-                            |unit, budget| {
-                                science::load_inputs(
-                                    self.inventory,
-                                    &[unit],
-                                    budget,
-                                    &mut self.read_budget,
-                                )
-                            },
-                            |relation| {
-                                self.relations.insert(relation);
-                                matched = true;
-                            },
-                        );
-                        if result.is_err() {
-                            self.reasons.insert(QuestionCoverageReason::RelationUnknown);
-                        }
-                    }
+        for id in page.ids.into_iter().filter(|id| id.is_record()) {
+            if self.load(id)? != ReadStatus::Readable {
+                continue;
+            }
+            let document = &self.documents[&id];
+            let anchor = filter(document)
+                && document
+                    .inputs
+                    .iter()
+                    .any(|edge| edge.target == target && anchors(document, &edge.role))
+                && (document.kind != Kind::Attestation
+                    || self.documents.get(&target).is_some_and(|doc| {
+                        follows_signed_original(id, document, target, doc, &mut self.readbacks)
+                    }));
+            let mut matched = false;
+            if let Some(rules) = &mut self.interpretation
+                && let Some(to) = self.documents.get(&target)
+            {
+                for edge in document.inputs.iter().filter(|e| e.target == target) {
+                    rules.interpret(
+                        id,
+                        document,
+                        edge,
+                        to,
+                        (self.inventory, &mut self.read_budget),
+                        |result| matched |= self.view.report_relation(result),
+                    );
                 }
-                if anchor || matched {
-                    related.push(id);
-                }
+            }
+            if anchor || matched {
+                related.push(id);
             }
         }
         Ok(related)
     }
 
-    fn consider_dependency(&mut self, target: Id) -> bool {
-        if self.dependencies.len() == self.dependency_limit
-            && !self.dependencies.contains_key(&target)
-        {
-            self.reasons
-                .insert(QuestionCoverageReason::DependencyBudget);
-            return false;
-        }
-        self.dependencies.entry(target).or_default();
-        true
-    }
-
-    fn claim_dependencies(&mut self, id: Id) -> impl Iterator<Item = Id> + '_ {
-        let claims: Vec<_> = self.documents[&id]
-            .roles("claim")
-            .filter(|id| id.is_record())
-            .collect();
-        claims
-            .into_iter()
-            .take_while(|&id| self.consider_dependency(id))
-    }
-
-    fn blob_dependency(&mut self, id: Id, chunk: bool) -> ReadStatus {
-        let usage = self
-            .dependencies
-            .get_mut(&id)
-            .expect("dependency was counted");
-        // Upgrade a chunk grant exactly once when the same bytes are cited as a source.
-        if !chunk && usage.status == Some(ReadStatus::Readable) && !usage.verified_source {
-            usage.status = None;
-        }
-        let status = *usage.status.get_or_insert_with(|| {
-            let checked = if chunk {
-                self.inventory.readable_bounded(id, &mut self.read_budget)
-            } else {
-                self.inventory
-                    .resolve_bounded(id, &mut self.read_budget)
-                    .map(|_| usage.verified_source = true)
-            };
-            match checked {
-                Ok(()) => ReadStatus::Readable,
-                Err(error) if error.is::<InventoryBudgetExceeded>() => ReadStatus::Unexamined,
-                Err(_) => ReadStatus::Unavailable,
-            }
-        });
-        if status == ReadStatus::Unexamined {
-            self.reasons.insert(QuestionCoverageReason::ByteBudget);
-        }
-        status
-    }
-
-    fn related(&mut self, question: Id) -> Result<(BTreeSet<Id>, BTreeSet<Id>)> {
-        let mut related = BTreeSet::new();
-        let mut queue = VecDeque::from([question]);
-        queue.extend(self.claim_dependencies(question));
-        while let Some(id) = queue.pop_front() {
-            if self.load(id)? == ReadStatus::Readable && related.insert(id) {
-                if self.documents[&id].kind == Kind::Argument {
-                    queue.extend(self.claim_dependencies(id));
+    fn related(&mut self) -> Result<IdSet> {
+        let question = self.view.question;
+        let mut anchors = BreadthFirst::new([question]);
+        while let Some((id, _)) = anchors.pop() {
+            if self.load(id)? == ReadStatus::Readable {
+                if id == question || self.documents[&id].kind == Kind::Argument {
+                    let claims = self.documents[&id]
+                        .roles("claim")
+                        .filter(|id| id.is_record());
+                    anchors.extend(claims.map_while(|id| {
+                        self.view
+                            .dependency(&mut self.dependencies, self.dependency_limit, id)?;
+                        Some(id)
+                    }));
                 }
-                queue.extend(self.inbound(id, |_| true)?);
+                anchors.extend(self.inbound(id, |_| true)?);
             }
         }
 
-        let mut unavailable_inputs = BTreeSet::new();
-        let mut blob_sources = BTreeSet::new();
-        // The first pass already inspected incoming links for every anchor.
-        let mut evidence: VecDeque<_> = related.iter().map(|&id| (id, false)).collect();
-        while let Some((id, inspect_followups)) = evidence.pop_front() {
-            if inspect_followups {
-                for child in self.inbound(id, is_evidence_followup)? {
-                    if related.insert(child) {
-                        evidence.push_back((child, true));
-                    }
-                }
+        // All readable anchors have already been checked for incoming links.
+        let mut evidence = BreadthFirst::new(
+            anchors
+                .seen
+                .into_iter()
+                .filter(|id| self.documents.contains_key(id)),
+        );
+        while let Some((id, depth)) = evidence.pop() {
+            if depth > 0 {
+                evidence.extend(self.inbound(id, is_evidence_followup)?);
             }
             // Blobs have no document to expand, but notices can cite their exact version.
             if !id.is_record() {
@@ -467,15 +481,7 @@ impl QuestionWalk<'_, '_> {
             // A typed input can carry its own study notes. Anchors already
             // reached in the first pass do not consume the evidence budget.
             let document = &self.documents[&id];
-            let typed = match document.kind {
-                Kind::Occurrence => document
-                    .inputs
-                    .iter()
-                    .any(|e| matches!(e.role.as_str(), "unit" | "type" | "interpret")),
-                Kind::Derivation | Kind::Mapping => document.roles("method").next().is_some(),
-                Kind::Argument => document.text_field("method") == Some(crate::science::METHOD),
-                _ => false,
-            };
+            let typed = study_participant(document);
             let inputs: Vec<_> = document
                 .inputs
                 .iter()
@@ -484,134 +490,110 @@ impl QuestionWalk<'_, '_> {
                         || (typed
                             && edge.target.is_record()
                             && crate::science::STUDY_ROLES.contains(&edge.role.as_str())
-                            && !related.contains(&edge.target))
+                            && !evidence.seen.contains(&edge.target))
                 })
                 .map(|edge| (edge.target, edge.role == "chunk"))
                 .collect();
             for (target, chunk) in inputs {
-                if !self.consider_dependency(target) {
+                let Some(status) = self.input(target, chunk)? else {
                     break;
-                }
-                let record = target.is_record();
-                let status = if record {
-                    self.load(target)?
-                } else {
-                    self.blob_dependency(target, chunk)
                 };
-                if status == ReadStatus::Unavailable {
-                    unavailable_inputs.insert(target);
-                }
-                // A readable record still identifies the source after its bytes are withdrawn.
-                let follow = if record {
-                    status == ReadStatus::Readable && related.insert(target)
-                } else {
-                    status != ReadStatus::Unexamined && blob_sources.insert(target)
-                };
+                // A citation remains a notice target after the blob is withdrawn.
+                let follow = status == ReadStatus::Readable
+                    || (!target.is_record() && status == ReadStatus::Unavailable);
                 if follow {
-                    evidence.push_back((target, true));
+                    evidence.extend([target]);
                 }
             }
         }
-        Ok((related, unavailable_inputs))
+        // Blob targets were visited for incoming notices, never as records.
+        evidence.seen.retain(|id| id.is_record());
+        Ok(evidence.seen)
     }
 
-    fn chunk_availability(
-        &mut self,
-        targets: impl Iterator<Item = Id>,
-        unavailable_inputs: &mut BTreeSet<Id>,
-    ) -> ReadStatus {
-        let mut status = ReadStatus::Readable;
-        for target in targets {
-            if !self.consider_dependency(target) {
-                status = status.max(ReadStatus::Unexamined);
-                continue;
+    fn report(mut self) -> Result<QuestionView> {
+        if !self.index.as_ref().is_some_and(BacklinkIndex::complete) {
+            if self.index.is_some() && self.interpretation.is_none() {
+                self.related()?;
             }
-            let state = if target.is_record() {
-                ReadStatus::Unavailable
-            } else {
-                self.blob_dependency(target, true)
-            };
-            if state == ReadStatus::Unavailable {
-                unavailable_inputs.insert(target);
-            }
-            status = status.max(state);
+            self.scan_remaining()?;
         }
-        status
-    }
-
-    fn report(mut self, head: Id, question: Id) -> Result<QuestionView> {
-        match &self.backlinks {
-            QuestionBacklinks::Indexed { index, .. } if index.complete => {}
-            QuestionBacklinks::Indexed { .. } => {
-                if self.interpretation.is_none() {
-                    self.related(question)?;
-                }
-                self.scan_remaining()?;
-            }
-            QuestionBacklinks::Scanned(_) => self.scan_remaining()?,
-        }
-        let (related, mut unavailable_inputs) = self.related(question)?;
-        let mut signatures: BTreeMap<Id, Vec<ReadbackAttestation>> = BTreeMap::new();
-        let mut successors: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        let related = self.related()?;
+        let mut details = BTreeMap::<Id, RelatedRecords>::new();
         for &id in &related {
             let document = &self.documents[&id];
+            let linked = |role, kind| {
+                let target = document.one(role).ok()?;
+                let to = self.documents.get(&target)?;
+                (to.kind == kind && related.contains(&target)).then_some((target, to))
+            };
             if document.kind == Kind::Assessment
                 && let Ok(previous) = document.one("reassessed-from")
             {
-                successors.entry(previous).or_default().push(id);
+                details.entry(previous).or_default().reassessments.push(id);
             }
-            if attestation_role(document) == Some("readback")
-                && let Ok(target) = document.one("signed-original")
-                && related.contains(&target)
-                && let Some(occurrence) = self.documents.get(&target)
-                && occurrence.kind == Kind::Occurrence
+            if document.argument_method() == Some(super::Method::DefinedRule)
+                && let Some((_, claim)) = linked("claim", Kind::Claim)
+                && claim.same_context(document)
+                && let Ok(validator) = claim.one(science::REPORT_ROLE)
+                && document.one(science::RULE_ROLE).ok() == Some(validator)
+            {
+                for outcome in document.roles("outcome") {
+                    if self
+                        .documents
+                        .get(&outcome)
+                        .is_some_and(|doc| doc.same_context(claim))
+                    {
+                        details.entry(outcome).or_default().reported = true;
+                    }
+                }
+            }
+            if document.kind == Kind::Attestation
+                && document.text_field("role") == Some("readback")
+                && let Some((target, occurrence)) = linked("signed-original", Kind::Occurrence)
                 // A proof can also be reached directly as a premise.
                 && let Some(attestation) = self.readbacks.remove(&id).or_else(||
                     ReadbackAttestation::verify(id, document, target, &occurrence.scope, None).ok())
             {
-                signatures.entry(target).or_default().push(attestation);
+                details
+                    .entry(target)
+                    .or_default()
+                    .readbacks
+                    .push(attestation);
             }
         }
-        let records = related
-            .iter()
-            .map(|id| {
-                let document = self
-                    .documents
-                    .remove(id)
-                    .expect("related documents were read");
-                let chunk_availability = document.is_chunk_descriptor().then(|| {
-                    self.chunk_availability(document.roles("chunk"), &mut unavailable_inputs)
-                });
-                question_record(
-                    *id,
-                    document,
-                    &related,
-                    &self.dependencies,
-                    signatures.remove(id).unwrap_or_default(),
-                    successors.remove(id).unwrap_or_default(),
-                    chunk_availability,
-                )
-            })
-            .collect();
+        for &id in &related {
+            let document = self
+                .documents
+                .remove(&id)
+                .expect("related documents were read");
+            let mut chunks = document
+                .is_chunk_descriptor()
+                .then_some(ReadStatus::Readable);
+            if let Some(status) = &mut chunks {
+                for id in document.roles("chunk") {
+                    let current = self.input(id, true)?;
+                    *status = (*status).max(current.unwrap_or(ReadStatus::Unexamined));
+                }
+            }
+            self.view.records.push(question_record(
+                id,
+                document,
+                &related,
+                &self.dependencies,
+                details.remove(&id).unwrap_or_default(),
+                chunks,
+            ));
+        }
         if !self.unavailable.is_empty() {
-            self.reasons
-                .insert(QuestionCoverageReason::UnavailableRecord);
+            self.view.coverage_reasons.insert(UnavailableRecord);
         }
-        if !unavailable_inputs.is_empty() {
-            self.reasons
-                .insert(QuestionCoverageReason::UnavailableInput);
+        if !self.view.unavailable_inputs.is_empty() {
+            self.view.coverage_reasons.insert(UnavailableInput);
         }
-        Ok(QuestionView {
-            head,
-            question,
-            policy: self.interpretation.map(|(policy, _)| policy),
-            relations: self.relations,
-            records,
-            limited_coverage: !self.reasons.is_empty(),
-            coverage_reasons: self.reasons,
-            unavailable_inputs,
-            unscanned_records_from: self.unscanned_from,
-        })
+        self.view.limited_coverage = !self.view.coverage_reasons.is_empty();
+        self.view.relation_operations = self.interpretation.as_ref().map(Relations::operations);
+        Ok(self.view)
     }
 }
 
@@ -623,19 +605,30 @@ fn is_evidence_followup(document: &Document) -> bool {
 const CLAIM_WORDING: [&str; 3] = ["proposition", "statement", "title"];
 
 /// Keep the author's gloss separate from the actual operands.
-fn structured_claim(doc: &Document) -> Option<String> {
+fn proposition(doc: &Document, reported: bool) -> Option<String> {
+    if doc.kind == Kind::Claim && doc.report_rule()
+        || (reported && doc.kind == Kind::Occurrence && doc.one("type").is_ok())
+    {
+        return match doc.fields.get("values") {
+            Some(values) => Some(format!("Reported values {values}")),
+            None if doc.kind == Kind::Claim => {
+                Some("A source reports values under the declared rule.".into())
+            }
+            None => None,
+        };
+    }
     if doc.kind != Kind::Claim {
         return None;
     }
     let predicate = doc.text_field("predicate")?;
-    if doc.has_science_rule() || doc.roles(science::GOAL_TYPE_ROLE).next().is_some() {
+    if doc.builtin_predicate().is_none() || doc.has_role(science::GOAL_TYPE_ROLE) {
         return Some(match doc.formal_goal() {
             Ok(Some(goal)) => goal.value.to_string(),
             _ => predicate.into(),
         });
     }
-    if doc.report_rule() || doc.fields.contains_key("compare") {
-        return None;
+    if doc.measures() && doc.fields.contains_key("compare") {
+        return Some(super::IntervalTest::display_claim(doc));
     }
     let fields: BTreeMap<_, _> = doc
         .fields
@@ -648,10 +641,9 @@ fn structured_claim(doc: &Document) -> Option<String> {
 fn question_record(
     id: Id,
     mut document: Document,
-    related: &BTreeSet<Id>,
+    related: &IdSet,
     dependencies: &BTreeMap<Id, Dependency>,
-    readback_attestations: Vec<ReadbackAttestation>,
-    visible_reassessments: Vec<Id>,
+    details: RelatedRecords,
     chunk_availability: Option<ReadStatus>,
 ) -> QuestionRecord {
     let (assessment_status, report) = if document.kind == Kind::Assessment {
@@ -663,59 +655,43 @@ fn question_record(
     } else {
         (None, None)
     };
-    let (mut record, assessment_scope, carried_open_tasks) = match report {
-        Some(report) => (Some(report.receipt), Some(report.scope), report.carried),
-        None => (None, None, None),
-    };
-    let proposition = structured_claim(&document);
+    let (record, assessment_scope, carried_open_tasks) = report
+        .map(|r| (r.receipt, Some(r.scope), r.carried))
+        .unwrap_or_default();
+    let proposition = proposition(&document, details.reported);
     let authored_text = proposition.as_ref().and_then(|_| {
         CLAIM_WORDING
             .iter()
             .find_map(|key| document.text_field(key))
             .map(str::to_owned)
     });
-    let text = proposition
-        .or_else(|| match document.kind {
-            Kind::Claim if document.report_rule() => Some(document.report_statement()),
-            Kind::Claim if document.fields.contains_key("compare") => {
-                Some(super::IntervalTest::display_claim(&document))
-            }
-            Kind::Occurrence
-                if document.one("type").is_ok() && document.fields.contains_key("values") =>
-            {
-                Some(document.report_statement())
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            (document.kind == Kind::Claim)
-                .then_some("proposition")
-                .into_iter()
-                .chain(["title", "statement", "note", "predicate", "reason"])
-                .chain(match document.kind {
-                    Kind::Question => Some("question"),
-                    Kind::Occurrence => Some("detail"),
-                    _ => None,
-                })
-                .find_map(|key| document.text_field(key))
-                .map(str::to_owned)
-        });
+    let text = proposition.or_else(|| {
+        (document.kind == Kind::Claim)
+            .then_some("proposition")
+            .into_iter()
+            .chain(["title", "statement", "note", "predicate", "reason"])
+            .chain(match document.kind {
+                Kind::Question => Some("question"),
+                Kind::Occurrence => Some("detail"),
+                _ => None,
+            })
+            .find_map(|key| document.text_field(key))
+            .map(str::to_owned)
+    });
+    let execution_status = document.execution_status();
     let mut links = std::mem::take(&mut document.inputs);
     links.retain(|link| {
         related.contains(&link.target)
             || (link.role != "chunk"
                 && is_support(&document, link)
-                && dependencies
-                    .get(&link.target)
-                    .is_some_and(|input| input.verified_source))
+                && matches!(
+                    dependencies.get(&link.target),
+                    Some(Dependency::Checked(ReadStatus::Readable))
+                ))
     });
     QuestionRecord {
-        execution_status: if document.kind == Kind::Occurrence {
-            document.field("execution").ok()
-        } else {
-            None
-        },
-        readback_attestations,
+        execution_status,
+        readback_attestations: details.readbacks,
         chunk_availability,
         id,
         authored_text,
@@ -725,113 +701,86 @@ fn question_record(
         text,
         links,
         assessment_status,
-        reported_standing: record.as_ref().and_then(|r| r.result),
-        judgment: record.as_mut().and_then(|r| r.judgment.take()),
-        synthesis: record.as_mut().and_then(|r| r.synthesis.take()),
-        interpretations: record
-            .as_mut()
-            .map(|r| std::mem::take(&mut r.interpretations))
-            .unwrap_or_default(),
-        open_checks: record
-            .as_ref()
-            .map(Receipt::obligations)
-            .unwrap_or_default(),
-        visible_reassessments,
+        reported_standing: record.result,
+        open_checks: record.obligations(),
+        judgment: record.judgment,
+        synthesis: record.synthesis,
+        interpretations: record.interpretations,
+        visible_reassessments: details.reassessments,
         carried_open_tasks,
-        open_tasks: record.map(|r| r.open_tasks),
+        open_tasks: assessment_scope.is_some().then_some(record.open_tasks),
         assessment_scope,
     }
 }
 
 impl Archive {
-    /// Inspect a question in the selected snapshot or the default archive view.
-    pub fn question_at(
-        &self,
-        head: Option<Id>,
-        question: Id,
-        budget: usize,
-    ) -> Result<QuestionView> {
-        self.question_with_policy(head, question, budget, None)
-    }
-
-    /// Follow additional incoming edges under exact relation definitions
-    /// selected by the recipient. This view makes no scientific assessment.
-    pub fn question_with_policy(
-        &self,
-        head: Option<Id>,
+    /// Inspect a question at a pinned inventory. An optional recipient policy
+    /// selects additional relations. This view makes no scientific assessment.
+    pub fn question<'a>(
+        &'a self,
+        pin: impl Into<crate::store::Inventory<'a>>,
         question: Id,
         budget: usize,
         policy: Option<Id>,
     ) -> Result<QuestionView> {
-        self.with_read_view(|| {
-            let inventory = self.inventory_reader(self.question_head(head)?)?;
-            self.inspect_question(inventory, question, budget, default_byte_limit(), policy)
+        self.with_inventory(pin, |view| {
+            view.inspect_question(question, budget, default_byte_limit(), policy)
         })
     }
+}
 
-    /// Find the declared research around a question within a readable, bounded snapshot.
-    pub fn question_view(
-        &self,
-        snapshot: &Snapshot,
-        question: Id,
-        budget: usize,
-    ) -> Result<QuestionView> {
-        self.with_read_view(|| {
-            self.inspect_question(
-                InventoryReader::materialized(self, snapshot),
-                question,
-                budget,
-                default_byte_limit(),
-                None,
-            )
-        })
-    }
-
+impl InventoryReader<'_> {
     fn inspect_question(
         &self,
-        inventory: InventoryReader<'_>,
         question: Id,
         budget: usize,
         bytes: usize,
         policy: Option<Id>,
     ) -> Result<QuestionView> {
-        ensure!(
-            (1..=100_000).contains(&budget),
-            "question scan budget must be between 1 and 100000"
-        );
-        let head = inventory.id()?;
+        crate::store::InvalidScanBudget::check(budget, QuestionView::BUDGET)?;
+        let head = self.id();
         let mut read_budget = ReadBudget::new(bytes);
-        let root = inventory.read_bounded(question, &mut read_budget)?;
-        ensure!(root.kind == Kind::Question, "expected a question record");
+        let root = self.read_bounded(question, &mut read_budget)?;
+        ensure!(
+            root.kind == Kind::Question,
+            crate::store::ArchiveError::ExpectedQuestion
+        );
         let definitions;
         let target;
-        let selected_policy;
         let interpretation = if let Some(id) = policy {
-            selected_policy = inventory.read_bounded(id, &mut read_budget)?;
+            let selected_policy = self.read_bounded(id, &mut read_budget)?;
             let roots = selected_policy
                 .roles(science::RELATION_ROLE)
                 .collect::<Vec<_>>();
-            definitions = science::load_inputs(&inventory, &roots, budget, &mut read_budget)?;
+            definitions = science::load_inputs(self, &roots, budget, &mut read_budget)?;
             target = root.clone();
-            Some((
-                id,
-                Relations::new(&definitions, &selected_policy, &target, budget)?,
-            ))
+            Some(Relations::new(
+                &definitions,
+                &selected_policy,
+                &target,
+                budget,
+            )?)
         } else {
             None
         };
-        let backlinks = match self.backlink_index(head)? {
-            Some(index) => QuestionBacklinks::Indexed {
-                index,
-                candidates_left: budget,
-            },
-            None => QuestionBacklinks::Scanned(BTreeMap::new()),
-        };
         QuestionWalk {
-            inventory: &inventory,
+            inventory: self,
             interpretation,
-            relations: BTreeSet::new(),
-            backlinks,
+            view: QuestionView {
+                question,
+                head,
+                policy,
+                relations: BTreeSet::new(),
+                relation_operations: None,
+                relation_problems: BTreeSet::new(),
+                records: Vec::new(),
+                unavailable_inputs: BTreeSet::new(),
+                limited_coverage: false,
+                coverage_reasons: BTreeSet::new(),
+                unscanned_records_from: None,
+            },
+            index: self.backlink_index()?,
+            candidates_left: budget,
             documents: BTreeMap::from([(question, root)]),
             readbacks: BTreeMap::new(),
             unavailable: BTreeSet::new(),
@@ -839,10 +788,8 @@ impl Archive {
             dependency_limit: budget,
             dependencies: BTreeMap::new(),
             read_budget,
-            reasons: BTreeSet::new(),
-            unscanned_from: None,
         }
-        .report(head, question)
+        .report()
     }
 }
 

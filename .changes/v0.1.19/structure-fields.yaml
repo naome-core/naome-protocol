@@ -1,0 +1,4 @@
+kind: change
+body: Typed structures accept declared members named value, values, byte_range and chunk_bytes. These members cannot narrow a source audit, select a report or change the reader's partition.
+custom:
+  area: Scientific data

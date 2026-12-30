@@ -1,28 +1,33 @@
 //! Snapshot commitment and authenticated inventory traversal.
-use crate::wire::Id;
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use super::ArchiveError::{InvalidSnapshotParent, InvalidSourceName, TooManyParents};
+use crate::prelude::*;
 
 pub const MAX_MANIFEST_PARENTS: usize = 64;
+/// UTF-8 bytes in the source label of a custody lineage or snapshot.
+pub const MAX_SOURCE_BYTES: usize = 256;
 
-pub(super) fn validate_parents(parents: &BTreeSet<Id>) -> Result<()> {
+pub(super) fn validate_source(source: &str) -> Result<()> {
     ensure!(
-        parents.len() <= MAX_MANIFEST_PARENTS,
-        "too many snapshot parents"
+        (1..=MAX_SOURCE_BYTES).contains(&source.len()),
+        InvalidSourceName
     );
+    Ok(())
+}
+
+pub(super) fn validate_parents(parents: &IdSet) -> Result<()> {
+    ensure!(parents.len() <= MAX_MANIFEST_PARENTS, TooManyParents);
     ensure!(
         parents.iter().all(|id| id.blob_digest().is_some()),
-        super::ArchiveError::InvalidSnapshotParent
+        InvalidSnapshotParent
     );
     Ok(())
 }
 
 /// Seal groups of declared parents until they fit in one manifest.
 pub(super) fn bound_parents(
-    mut parents: BTreeSet<Id>,
-    mut seal_group: impl FnMut(BTreeSet<Id>) -> Result<Id>,
-) -> Result<BTreeSet<Id>> {
+    mut parents: IdSet,
+    mut seal_group: impl FnMut(IdSet) -> Result<Id>,
+) -> Result<IdSet> {
     while parents.len() > MAX_MANIFEST_PARENTS {
         let layer: Vec<_> = parents.into_iter().collect();
         parents = BTreeSet::new();
@@ -41,7 +46,7 @@ pub(super) fn bound_parents(
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub source: String,
-    pub parents: BTreeSet<Id>,
+    pub parents: IdSet,
     pub inventory: Id,
     pub count: u64,
     pub custody: Id,
@@ -66,10 +71,9 @@ impl Manifest {
     }
     pub fn verify(&self, id: Id) -> Result<()> {
         validate_parents(&self.parents)?;
+        validate_source(&self.source)?;
         ensure!(
-            !self.source.is_empty()
-                && self.source.len() <= 256
-                && self.inventory.blob_digest().is_some()
+            self.inventory.blob_digest().is_some()
                 && self.custody.blob_digest().is_some()
                 && self.id()? == id,
             "invalid snapshot commitment"
@@ -83,18 +87,23 @@ use super::custody::tree::{self, Tree};
 
 use rusqlite::Connection;
 
-#[derive(thiserror::Error, Debug)]
-#[error("{0}")]
-pub(super) struct InvalidInventory(&'static str);
+use tree::InvalidInventory;
 
-fn check_leaf(page: &Page) -> Result<()> {
-    if let Page::Leaf(rows) = page {
+impl Tree<'_> {
+    /// Inventory keys are complete IDs and must name the same member as the value.
+    pub(super) fn contains_member(&mut self, root: Id, member: Id) -> Result<bool> {
+        Ok(self.get(root, &member.to_string())? == Some(member))
+    }
+}
+
+fn check_leaf<P: std::borrow::Borrow<Page>>(page: P) -> Result<P> {
+    if let Page::Leaf(rows) = page.borrow() {
         ensure!(
             rows.iter().all(|(key, value)| key == &value.to_string()),
             InvalidInventory("invalid or repeated inventory member")
         );
     }
-    Ok(())
+    Ok(page)
 }
 
 pub(super) fn prove(
@@ -102,58 +111,9 @@ pub(super) fn prove(
     member: Id,
     mut load: impl FnMut(Id) -> Result<std::rc::Rc<Page>>,
 ) -> Result<Id> {
-    super::point::path(root, &member.to_string(), |id| {
-        let page = load(id)?;
-        check_leaf(&page)?;
-        Ok(page)
-    })
+    super::point::path(root, &member.to_string(), |id| check_leaf(load(id)?))
 }
 
-fn visit(
-    id: Id,
-    depth: usize,
-    upper: Option<&str>,
-    lower: Option<&str>,
-    after: Option<&str>,
-    page: &mut impl FnMut(Id) -> Result<Page>,
-    member: &mut impl FnMut(Id) -> Result<bool>,
-) -> Result<bool> {
-    ensure!(
-        depth <= tree::MAX_DEPTH,
-        InvalidInventory("inventory depth limit")
-    );
-    let node = page(id)?;
-    let leaf = matches!(node, Page::Leaf(_));
-    let entries = node.entries();
-    ensure!(
-        entries.len() <= tree::FANOUT && (!entries.is_empty() || leaf && depth == 0),
-        InvalidInventory("invalid inventory page size")
-    );
-    ensure!(
-        node.keys_in_interval(lower, upper),
-        InvalidInventory("invalid inventory key bounds")
-    );
-    check_leaf(&node)?;
-    for (i, (key, value)) in entries.iter().enumerate() {
-        if leaf {
-            if after.is_none_or(|cursor| key.as_str() > cursor) && !member(*value)? {
-                return Ok(false);
-            }
-        } else {
-            let end = entries.get(i + 1).map(|e| e.0.as_str()).or(upper);
-            if after
-                .zip(end)
-                .is_some_and(|(cursor, limit)| cursor >= limit)
-            {
-                continue;
-            }
-            if !visit(*value, depth + 1, end, Some(key), after, page, member)? {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
 impl Manifest {
     pub(in crate::store) fn scan_with(
         &self,
@@ -161,16 +121,21 @@ impl Manifest {
         mut page: impl FnMut(Id) -> Result<Page>,
         mut member: impl FnMut(Id) -> Result<bool>,
     ) -> Result<bool> {
-        let cursor = after.map(|id| id.to_string());
-        visit(
+        let lower = after.map_or_else(String::new, |id| format!("{id}\0"));
+        tree::Scan::Range(&lower, &|_| true).visit(
             self.inventory,
-            0,
-            None,
-            None,
-            cursor.as_deref(),
-            &mut page,
-            &mut member,
+            |id| check_leaf(page(id)?),
+            |(_, id)| member(*id),
         )
+    }
+
+    /// Visit every authenticated member and verify the declared count.
+    pub(super) fn members(
+        &self,
+        db: &Connection,
+        member: impl FnMut(Id) -> Result<()>,
+    ) -> Result<()> {
+        self.pages(db, |_, _| Ok(()), member)
     }
 
     /// Tree::read authenticates the canonical bytes before either visitor sees a page.

@@ -1,0 +1,4 @@
+kind: change
+body: An agent can require a consistency check and specific relations on every instance of a structure. A derivation can construct the object from linked fields. Consumers verify all slots and constraints before reading any field.
+custom:
+  area: Scientific data

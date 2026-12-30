@@ -9,17 +9,19 @@ use std::io::ErrorKind;
 
 const LOCK: &str = ".nao-project.lock";
 
-#[derive(thiserror::Error, Debug, Serialize)]
-pub(super) enum ProjectionError {
-    #[serde(rename = "projection_output_busy")]
-    #[error("projection output directory is busy; retry the request")]
-    OutputBusy,
-    #[serde(rename = "projection_output_exists")]
-    #[error("projection destination already exists")]
-    OutputExists,
-    #[serde(rename = "projection_publication_pending")]
-    #[error("mapping committed; retry projection publication")]
-    PublicationPending,
+failures! {
+    #[derive(thiserror::Error, Debug, Serialize)]
+    pub(super) enum ProjectionError {
+        #[failure(RetryRequest, "projection output directory is busy; retry the request")]
+        #[serde(rename = "projection_output_busy")]
+        OutputBusy,
+        #[failure(ChooseNewOutput, "projection destination already exists")]
+        #[serde(rename = "projection_output_exists")]
+        OutputExists,
+        #[failure(RetryPublication, "mapping committed; retry projection publication")]
+        #[serde(rename = "projection_publication_pending")]
+        PublicationPending,
+    }
 }
 
 struct Destination<'a> {
@@ -37,11 +39,8 @@ impl<'a> Destination<'a> {
                 .eq_ignore_ascii_case(LOCK.as_bytes()),
             "reserved projection lock filename"
         );
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let directory = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+        let directory =
+            Dir::open_ambient_dir(output_directory(output), cap_std::ambient_authority())?;
         let mut options = OpenOptions::new();
         options.read(true).nonblock(true).follow(FollowSymlinks::No);
         // Create the lock atomically. Writers sharing a directory can reuse it read-only.
@@ -157,6 +156,7 @@ pub(super) fn project(
     key: &SigningKey,
     output: &Path,
     access: Id,
+    selection: Option<&crate::projection::DisclosureSelection>,
 ) -> Result<crate::projection::Projection> {
     ensure!(
         output.extension().is_some_and(|ext| ext == "nao"),
@@ -164,7 +164,7 @@ pub(super) fn project(
     );
     let transaction =
         rusqlite::Transaction::new_unchecked(&db.db, rusqlite::TransactionBehavior::Exclusive)?;
-    let mut disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, key, access)?;
+    let mut disclosure = db.prepare_projection(&db.head(head)?, receipt, key, access, selection)?;
     let bytes = disclosure.archive.db.serialize(rusqlite::MAIN_DB)?;
     let destination = Destination::lock(output)?;
     Archive::check_destination(output)?;

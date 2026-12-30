@@ -28,7 +28,7 @@ fn paired_measurement(
 ) -> Result<Query> {
     let record = scoped(db, subject, scope);
     let policy = fixture::policy(db)?;
-    let rule = fixture::measurement_rules(db)?.1[2];
+    let rule = fixture::measurement_rules(db, &[])?.1[2];
     let plan = record(Kind::Plan, json!({"unit":"um","threshold":100}), vec![])?;
     let release = record(
         Kind::Occurrence,
@@ -253,7 +253,7 @@ fn phonetic_pitch_claims_display_and_verify_the_checked_direction() -> Result<()
             assess_on_both(&db, &head, &fixture::query(claim, policy, &[arg])?)?;
         assert_eq!(receipt.result, Some(expected), "{statement:?}");
         let assessed = peer.snapshot("assessed", [head.id()?].into())?;
-        let view = peer.question_view(&assessed, question, 1000)?;
+        let view = peer.question(&assessed, question, 1000, None)?;
         assert!(!view.limited_coverage);
         let shown = view.records.iter().find(|r| r.id == claim).unwrap();
         assert_eq!(
@@ -292,19 +292,14 @@ fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
         .blob(b"Reconstruction: step left on count 7.", Id::blob(PUBLIC))?
         .id;
     let profile = support::Reports::readings(&db)?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         subject,
-        "research-policy",
         json!({"keys":{"outcome":[fixture::public_key(8)],"data-origin":[fixture::public_key(7)]}}),
         profile.grants(),
     )?;
     let target = |text| json!({"mark":["reading",text,"count 7"]});
-    let source = |id| profile::Link {
-        qualifier: "mark".into(),
-        ..link("source-input", id)
-    };
+    let source = |id| profile::qualified_link("source-input", "mark", id);
     for (bound, claimed, observed, reported, expected) in [
         (Some(original), "step left", later, "step left", Unresolved),
         (
@@ -562,14 +557,11 @@ fn yarn_extension_excludes_required_corrections_outside_the_load_cycle() -> Resu
             );
             if expected == Supported {
                 assert_eq!(json!(receipt.branches[0])["joint"], json!([129, 137]));
-                assert!(
-                    receipt
-                        .checks
-                        .iter()
-                        .any(|c| c.test == "notice applicability"
-                            && c.inputs.contains(&notice)
-                            && c.status == Status::NotApplicable)
-                );
+                support::assert_check(&receipt, |c| {
+                    c.test == "notice applicability"
+                        && c.inputs.contains(&notice)
+                        && c.status == Status::NotApplicable
+                });
             } else {
                 assert_eq!(json!(receipt.branches[0])["joint"], json!([79, 87]));
             }
@@ -605,12 +597,7 @@ fn the_rule_budget_covers_all_replacements_and_is_replayed_on_both_archives() ->
         bounded.budget -= 1;
         let (_, _, below) = assess_on_both(&db, view, &bounded)?;
         assert_eq!(below.result, Some(Standing::Unresolved));
-        assert!(
-            below
-                .open_tasks
-                .keys()
-                .any(|k| k.code == "science_budget_exhausted")
-        );
+        support::assert_task(&below, |k| k.code == "science_budget_exhausted");
         assert!(below.branches.is_empty());
     }
     Ok(())

@@ -3,15 +3,11 @@ use naome_protocol::science::Permissions;
 
 impl Study {
     pub(super) fn application(&self, claim: Id, rule: Id, x: Id) -> Result<Id> {
-        self.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", claim),
-                link("science-rule", rule),
-                named("input", "x", x),
-            ],
-        )
+        self.rule_argument(vec![
+            link("claim", claim),
+            link("science-rule", rule),
+            named("input", "x", x),
+        ])
     }
 
     pub(super) fn grants(&self, permissions: Permissions) -> Result<Id> {
@@ -21,18 +17,26 @@ impl Study {
         )
     }
 
+    pub(super) fn require_sources(&self) -> Result<Id> {
+        self.grants(Permissions {
+            require_source_bytes: true,
+            ..Default::default()
+        })
+    }
+
     pub(super) fn undecided(&mut self, qty: Id) -> Result<Id> {
-        self.define(
-            json!({"type":"method","parameters":["x"],"steps":[
+        self.program(
+            &[("x", qty)],
+            json!({"type":"method","steps":[
                  {"op":"input","name":"x"},{"op":"equal","left":0,"right":0},
                  {"op":"decide","when":1,"support":1,"refute":1},
                  {"op":"choose","condition":2,"yes":0,"no":0}
             ]}),
-            vec![named("parameter", "x", qty), link("result-type", qty)],
+            vec![link("result-type", qty)],
         )
     }
 
-    fn interpreter(&mut self, kind: Id, identity: Id, step: Id, stop: Id) -> Result<Id> {
+    pub(super) fn interpreter(&mut self, kind: Id, identity: Id, step: Id, stop: Id) -> Result<Id> {
         self.define(
             json!({"type":"machine","parameters":["x"]}),
             vec![
@@ -46,22 +50,20 @@ impl Study {
         )
     }
 
-    fn counter(&mut self, qty: Id, unit: Id, threshold: i64) -> Result<(Id, Id, Id)> {
+    pub(super) fn counter(&mut self, qty: Id, unit: Id, threshold: i64) -> Result<(Id, Id, Id)> {
         let stop = self.above(qty, unit, threshold)?;
-        let step = self.define(
-            json!({"type":"method","parameters":["x"],"steps":[
+        let step = self.program(
+            &[("x", qty)],
+            json!({"type":"method","steps":[
                 {"op":"input","name":"x"},{"op":"constant","value":[1,1]},
                 {"op":"add","left":0,"right":1}
             ]}),
-            vec![
-                named("parameter", "x", qty),
-                named("unit", "1", unit),
-                link("result-type", qty),
-            ],
+            vec![named("unit", "1", unit), link("result-type", qty)],
         )?;
-        let identity = self.define(
-            json!({"type":"method","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
-            vec![named("parameter", "x", qty), link("result-type", qty)],
+        let identity = self.program(
+            &[("x", qty)],
+            json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
+            vec![link("result-type", qty)],
         )?;
         Ok((identity, step, stop))
     }
@@ -128,7 +130,7 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
         .collect();
     let mut params: Vec<_> = args
         .iter()
-        .map(|name| named("parameter", name, labels))
+        .map(|&name| named("parameter", name, labels))
         .collect();
     params.push(link("result-type", labels));
     let interpret = study.define(
@@ -170,22 +172,21 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
             "revisit-threshold"
         );
         assert!(r.dependencies.contains(&interpret));
-        assert!(r.open_tasks.keys().any(|k| k.code == "adjudicate-conflict"));
+        support::assert_task(&r, |k| k.code == "adjudicate-conflict");
     }
     for ids in [vec![a], vec![a, replacement]] {
         let q = query(claim, &ids, policy)?;
         let r = checked(&study.db, head, &q, Standing::Supported)?;
         assert!(r.synthesis.is_none());
-        assert!(r.open_tasks.keys().any(|k| k.code == "synthesis"
-            && k.criterion.as_deref() == Some("synthesis_argument_mismatch")));
+        support::assert_task(&r, |k| {
+            k.code == "synthesis" && k.criterion.as_deref() == Some("synthesis_argument_mismatch")
+        });
     }
     let q = query(claim, &[a], none)?;
     let r = checked(&study.db, head, &q, Standing::Unresolved)?;
-    assert!(
-        r.open_tasks
-            .keys()
-            .any(|k| k.code == "unadmitted_argument" && k.argument == Some(a))
-    );
+    support::assert_task(&r, |k| {
+        k.code == "unadmitted_argument" && k.argument == Some(a)
+    });
     assert!(
         study
             .db
@@ -200,12 +201,12 @@ fn an_unknown_argument_still_charges_the_equation_call_signature() -> Result<()>
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let (identity, _, _) = s.counter(qty, unit, 2)?;
     let undecided = s.undecided(qty)?;
-    let evaluator = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let evaluator = s.program(
+        &[("x", qty)],
+        json!({"type":"evaluator","cases":[
             {"when":["n"], "then":{"call":"outer","args":[{"call":"inner","args":["n"]}]}}
         ]}),
         vec![
-            named("parameter", "x", qty),
             named("function", "outer", identity),
             named("function", "inner", undecided),
             link("result-type", qty),
@@ -223,43 +224,204 @@ fn an_unknown_argument_still_charges_the_equation_call_signature() -> Result<()>
     Ok(())
 }
 
+impl Study {
+    fn fold_method(&mut self, seq: Id, qty: Id, step: Id, init: Option<Id>) -> Result<Id> {
+        let mut steps = vec![
+            json!({"op":"input","name":"xs"}),
+            json!({"op":"input","name":"y"}),
+        ];
+        let mut imports = vec![link("result-type", qty)];
+        if let Some(init) = init {
+            steps.push(json!({"op":"call","args":[1]}));
+            imports.push(named("function", "2", init));
+        }
+        imports.push(named("function", steps.len().to_string(), step));
+        steps.push(json!({"op":"fold","sequence":0,"initial":steps.len()-1}));
+        self.program(
+            &[("xs", seq), ("y", qty)],
+            json!({"type":"method","steps":steps}),
+            imports,
+        )
+    }
+}
+
+#[test]
+fn empty_and_pending_folds_check_the_step_without_executing_it() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let seq = s.sequence(qty)?;
+    let step = s.binary("add", qty, qty, qty)?;
+    let unknown = s.undecided(qty)?;
+    let known = s.fold_method(seq, qty, step, None)?;
+    let deferred = s.fold_method(seq, qty, step, Some(unknown))?;
+    let x = s.number(unit, 1)?;
+    let inspect = s.policy(Some(step))?;
+    let execute = s.policy(None)?;
+    for (method, items, operations, expected) in [
+        (known, json!([]), 19, Some(1)),
+        (deferred, json!([]), 29, None),
+        (deferred, json!([2]), 30, None),
+        (known, json!([2, 3]), 29, Some(6)),
+    ] {
+        let data = s.typed_reading(seq, s.source, json!({"value":items}))?;
+        let id = s.derive(method, &[("xs", data), ("y", x)])?;
+        let head = s.db.snapshot_id("fold use", Default::default())?;
+        let compute = |policy, budget| s.db.compute(head, policy, id, None, budget);
+        let result = compute(execute, operations)?;
+        assert_eq!(result.operations, operations);
+        assert_eq!(
+            json!(result.value),
+            match expected {
+                Some(n) => json!({"type":"number","quantity":qty,"value":[n,1]}),
+                None => json!({"type":"unknown"}),
+            }
+        );
+        if method == known && items != json!([]) {
+            rejects(compute(inspect, operations), Problem::Unadmitted(step))?;
+        } else {
+            let checked = compute(inspect, operations)?;
+            assert_eq!(checked.unadmitted_imports, [step].into());
+            assert_eq!(checked.value, result.value);
+            assert_eq!(checked.operations, operations);
+        }
+        rejects(compute(execute, operations - 1), Problem::Budget)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unexecuted_step_keeps_its_signature_without_charging_the_body() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let seq = s.sequence(qty)?;
+    // The accumulator signature fits. Its body tries to conjoin two numbers.
+    let step = s.binary("and", qty, qty, qty)?;
+    let fold = s.fold_method(seq, qty, step, None)?;
+    let initial = s.number(unit, 1)?;
+    let inspect = s.policy(Some(step))?;
+    let execute = s.policy(None)?;
+    for (items, empty) in [(json!([]), true), (json!([2]), false)] {
+        let data = s.typed_reading(seq, s.source, json!({"value":items}))?;
+        let id = s.derive(fold, &[("xs", data), ("y", initial)])?;
+        let head = s.db.snapshot_id("fold use", Default::default())?;
+        let compute = |policy, budget| s.db.compute(head, policy, id, None, budget);
+        if empty {
+            let result = compute(inspect, 19)?;
+            assert_eq!(json!(result.value)["value"], json!([1, 1]));
+            assert_eq!(result.unadmitted_imports, [step].into());
+            assert_eq!(result.operations, 19);
+        } else {
+            // One element read, the call, two inputs and the invalid operation.
+            rejects(compute(inspect, 24), Problem::Unadmitted(step))?;
+            rejects(compute(execute, 23), Problem::Budget)?;
+            rejects(compute(execute, 24), Problem::Incompatible)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn aligned_folds_keep_fixed_operands_in_order_even_with_a_pending_parameter() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let seq = s.sequence(qty)?;
+    let unknown = s.undecided(qty)?;
+    let step = s.program(
+        &[
+            ("state", qty),
+            ("left", qty),
+            ("right", qty),
+            ("offset", qty),
+        ],
+        json!({"type":"method","steps":[
+            {"op":"input","name":"state"},{"op":"input","name":"left"},
+            {"op":"input","name":"right"},{"op":"input","name":"offset"},
+            {"op":"subtract","left":0,"right":1},{"op":"add","left":4,"right":2},
+            {"op":"subtract","left":5,"right":3}
+        ]}),
+        vec![link("result-type", qty)],
+    )?;
+    let initial = s.number(unit, 9)?;
+    let offset = s.number(unit, 7)?;
+    for pending in [false, true] {
+        let mut steps = vec![
+            json!({"op":"input","name":"a"}),
+            json!({"op":"input","name":"b"}),
+            json!({"op":"input","name":"start"}),
+            json!({"op":"input","name":"extra"}),
+        ];
+        let mut links = vec![link("result-type", qty)];
+        if pending {
+            steps.push(json!({"op":"call","args":[3]}));
+            links.push(named("function", "4", unknown));
+        }
+        links.push(named("function", steps.len().to_string(), step));
+        steps.push(
+            json!({"op":"fold","sequence":0,"aligned":[1],"initial":2,"args":[steps.len()-1]}),
+        );
+        let method = s.program(
+            &[("a", seq), ("b", seq), ("start", qty), ("extra", qty)],
+            json!({"type":"method","steps":steps}),
+            links,
+        )?;
+        let approved = s.policy(None)?;
+        let inspect = s.policy(Some(step))?;
+        for (left, right) in [
+            (vec![2, 3], vec![4, 8]),
+            (vec![], vec![]),
+            (vec![2], vec![4, 8]),
+        ] {
+            let a = s.typed_reading(seq, s.source, json!({"value":left}))?;
+            let b = s.typed_reading(seq, s.source, json!({"value":right}))?;
+            let id = s.derive(
+                method,
+                &[("a", a), ("b", b), ("start", initial), ("extra", offset)],
+            )?;
+            let head = s.db.snapshot_id("paired series", Default::default())?;
+            let compute = |policy, budget| s.db.compute(head, policy, id, None, budget);
+            if left.len() != right.len() {
+                rejects(compute(approved, 1000), Problem::Incompatible)?;
+                continue;
+            }
+            let result = compute(approved, 1000)?;
+            let expected = left
+                .iter()
+                .zip(&right)
+                .fold(9, |state, (x, y)| state - x + y - 7);
+            assert_eq!(
+                json!(result.value),
+                if pending {
+                    json!({"type":"unknown"})
+                } else {
+                    json!({"type":"number","quantity":qty,"value":[expected,1]})
+                }
+            );
+            rejects(compute(approved, result.operations - 1), Problem::Budget)?;
+            if pending || left.is_empty() {
+                assert_eq!(compute(inspect, result.operations)?.value, result.value);
+            } else {
+                rejects(compute(inspect, 1000), Problem::Unadmitted(step))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn unknown_guards_do_not_choose_a_fallback_or_advance_a_machine_or_fold() -> Result<()> {
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let (identity, step, _) = s.counter(qty, unit, 2)?;
     let unknown = s.returning(&[("x", qty)], None, &[2], "")?;
     let machine = s.interpreter(qty, identity, step, unknown)?;
-    let seq = s.define(json!({"type":"sequence"}), vec![link("item-type", qty)])?;
-    let accumulate = s.define(
-        json!({"type":"evaluator","parameters":["s","x"],"cases":[
+    let seq = s.sequence(qty)?;
+    let accumulate = s.program(
+        &[("s", qty), ("x", qty)],
+        json!({"type":"evaluator","cases":[
             {"when":["a","b"],"guard":{"call":"test","args":["a"]},"then":"a"},
             {"when":["_","b"],"then":"b"}
         ]}),
-        vec![
-            named("parameter", "s", qty),
-            named("parameter", "x", qty),
-            named("function", "test", unknown),
-            link("result-type", qty),
-        ],
+        vec![named("function", "test", unknown), link("result-type", qty)],
     )?;
-    let fold = s.define(
-        json!({"type":"method","parameters":["xs","y"],"steps":[
-            {"op":"input","name":"xs"},{"op":"input","name":"y"},
-            {"op":"fold","sequence":0,"initial":1}
-        ]}),
-        vec![
-            named("parameter", "xs", seq),
-            named("parameter", "y", qty),
-            named("function", "2", accumulate),
-            link("result-type", qty),
-        ],
-    )?;
+    let fold = s.fold_method(seq, qty, accumulate, None)?;
     let x = s.number(unit, 1)?;
-    let items = s.put(
-        Kind::Occurrence,
-        json!({"value":[2,3]}),
-        vec![link("type", seq), link("source-input", s.source)],
-    )?;
+    let items = s.typed_reading(seq, s.source, json!({"value":[2,3]}))?;
     let reduced = s.derive(fold, &[("xs", items), ("y", x)])?;
     let stopped = s.derive(machine, &[("x", x)])?;
     let other = s.count()?;
@@ -290,13 +452,13 @@ fn the_recipient_caps_total_transitions_across_calls_and_can_retry() -> Result<(
     let (identity, step, stop) = s.counter(qty, unit, 2)?;
     let machine = s.interpreter(qty, identity, step, stop)?;
     let bad = s.interpreter(qty, identity, stop, step)?;
-    let repeated = s.define(
-        json!({"type":"method","parameters":["x"],"steps":[
+    let repeated = s.program(
+        &[("x", qty)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"x"},{"op":"call","args":[0]},
             {"op":"call","args":[0]},{"op":"add","left":1,"right":2}
         ]}),
         vec![
-            named("parameter", "x", qty),
             named("function", "1", machine),
             named("function", "2", machine),
             link("result-type", qty),
@@ -366,16 +528,13 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
         vec![link("question", q)],
     )?;
     let phrase = s.datatype(json!({"imperative":[]}))?;
-    let first = s.put(
-        Kind::Occurrence,
-        json!({"value":["imperative"]}),
-        vec![link("type", phrase), link("source-input", text)],
-    )?;
-    let rule = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let first = s.typed_reading(phrase, text, json!({"value":["imperative"]}))?;
+    let rule = s.program(
+        &[("x", phrase)],
+        json!({"type":"evaluator","cases":[
             {"when":[["imperative"]],"then":true}
         ]}),
-        vec![named("parameter", "x", phrase)],
+        vec![],
     )?;
     let pro = s.application(claim, rule, first)?;
     let profile = s.db.document(
@@ -415,16 +574,13 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
     let vocabulary = s.datatype(json!({
         "supported":[],"refuted":[],"unresolved":[],"check-exception":[],"defer":[]
     }))?;
-    let reader = s.define(
-        json!({"type":"evaluator","parameters":["literal","critique"],"cases":[
+    let reader = s.program(
+        &[("literal", vocabulary), ("critique", vocabulary)],
+        json!({"type":"evaluator","cases":[
             {"when":[["supported"],["refuted"]],"then":["check-exception"]},
             {"when":["_","_"],"then":["defer"]}
         ]}),
-        vec![
-            named("parameter", "literal", vocabulary),
-            named("parameter", "critique", vocabulary),
-            link("result-type", vocabulary),
-        ],
+        vec![link("result-type", vocabulary)],
     )?;
     let synthesis = s.put(
         Kind::Derivation,
@@ -453,11 +609,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
     assert_eq!(r.result, Some(Standing::Contested));
     assert_eq!(r.argument_evidence[1].reviews[0].review, review);
     assert_eq!(r.synthesis.as_ref().unwrap().facts["critique"], "refuted");
-    let notice = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Interpretation needs revision."}),
-        vec![link("target", reader)],
-    )?;
+    let notice = s.withdraw(reader, "Interpretation needs revision.")?;
     sign(&s.db, notice, SCOPE, "notice", 10)?;
     let next = s.db.snapshot("after", [before].into())?;
     let update = s.db.reassess(next.id()?, id, &[], None)?;
@@ -471,7 +623,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
             .any(|k| k.code == "synthesis"
                 && k.criterion.as_deref() == Some("synthesis_premise_challenged"))
     );
-    let view = s.db.question_view(&next, q, 1000)?;
+    let view = s.db.question(&next, q, 1000, None)?;
     let record = view.records.iter().find(|r| r.id == id).unwrap();
     assert_eq!(record.synthesis, r.synthesis);
     assert!(s.db.replay_local_assessment(id)?.matches);
@@ -486,12 +638,12 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let (identity, step, stop) = study.counter(qty, unit, 99)?;
     let machine = study.interpreter(qty, identity, step, stop)?;
-    let rule = study.define(
-        json!({"type":"rule","parameters":["x"],"steps":[
+    let rule = study.program(
+        &[("x", qty)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"x"},{"op":"call","args":[0]},{"op":"call","args":[1]}
         ]}),
         vec![
-            named("parameter", "x", qty),
             named("function", "1", machine),
             named("function", "2", stop),
         ],
@@ -563,11 +715,9 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
             };
             assert_eq!(proof.result, Some(expected));
         }
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|task| task.code == "machine_transition_limit" && task.argument == Some(a))
-        );
+        support::assert_task(&r, |task| {
+            task.code == "machine_transition_limit" && task.argument == Some(a)
+        });
     }
     for (selected, budget, expected) in [
         (full, total, None),
@@ -580,7 +730,7 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
         let (id, r) = study.db.assess_and_deposit(next, &q)?;
         if let Some(code) = expected {
             assert_eq!(r.result, Some(Standing::Unresolved), "{r:?}");
-            assert!(r.open_tasks.keys().any(|k| k.code == code), "{r:?}");
+            support::assert_task(&r, |k| k.code == code);
         } else {
             assert_eq!(r.result, Some(Standing::Supported), "{r:?}");
             assert_eq!(r.argument_evidence[0].sources.len(), 2);
@@ -603,13 +753,12 @@ fn an_interpretation_cannot_borrow_future_data_or_change_the_evidence_standing()
     let labels = study.datatype(json!({"supported":[]}))?;
     let (identity, step, stop) = study.counter(count, unit, 99)?;
     let machine = study.interpreter(count, identity, step, stop)?;
-    let interpretation = study.define(
-        json!({"type":"evaluator","parameters":["status","sample"],"cases":[
+    let interpretation = study.program(
+        &[("status", labels), ("sample", count)],
+        json!({"type":"evaluator","cases":[
             {"when":[["supported"],"n"],"then":{"call":"complete","args":["n"]}}
         ]}),
         vec![
-            named("parameter", "status", labels),
-            named("parameter", "sample", count),
             named("function", "complete", machine),
             link("result-type", count),
         ],
@@ -645,22 +794,20 @@ fn an_interpretation_cannot_borrow_future_data_or_change_the_evidence_standing()
         assess_with_coverage(&study.db, &before, &query(claim, &[a], rejected)?)?;
     assert_eq!(unsupported.result, Some(Standing::Supported));
     assert!(unsupported.synthesis.is_none());
-    assert!(
-        unsupported
-            .open_tasks
-            .keys()
-            .any(|key| key.code == "synthesis"
-                && key.criterion.as_deref() == Some("invalid_science_record"))
-    );
+    support::assert_task(&unsupported, |key| {
+        key.code == "synthesis" && key.criterion.as_deref() == Some("invalid_science_record")
+    });
     let mut q = query(claim, &[a], policy)?;
     let (pending, reasons) = assess_with_coverage(&study.db, &before, &q)?;
     assert_eq!(pending.result, Some(Standing::Supported));
     assert!(pending.synthesis.is_none());
     assert!(pending.frontier.contains(&source));
     assert!(reasons.unavailable_input.contains(&source));
-    assert!(pending.open_tasks.keys().any(|key| key.code == "synthesis"
-        && key.criterion.as_deref() == Some("science_input_unavailable")
-        && key.inputs.contains(&source)));
+    support::assert_task(&pending, |key| {
+        key.code == "synthesis"
+            && key.criterion.as_deref() == Some("science_input_unavailable")
+            && key.inputs.contains(&source)
+    });
     assert_eq!(
         study.db.blob(b"available later", Id::blob(PUBLIC))?.id,
         source
@@ -742,16 +889,18 @@ fn an_explicit_non_score_claim_keeps_the_ordinary_result() -> Result<()> {
         let saved = s.db.snapshot_id("receipts", Default::default())?;
         assert!(
             !s.db
-                .read_head(saved, receipt, "read")?
+                .read(saved, receipt, "read")?
                 .fields
                 .contains_key("score_only")
         );
     }
     unresolved(&s.db, head, &extra, Problem::Invalid)?;
     let invalid = checked(&s.db, head, &malformed, Standing::Unresolved)?;
-    assert!(invalid.checks.iter().any(|c| c.test == "query completeness"
-        && c.basis == "invalid score request"
-        && c.status == naome_protocol::evaluation::Status::Unknown));
+    support::assert_check(&invalid, |c| {
+        c.test == "query completeness"
+            && c.basis == "invalid score request"
+            && c.status == naome_protocol::evaluation::Status::Unknown
+    });
     let (_, refused) = s.db.assess_and_deposit(head, &score)?;
     assert!(refused.result.is_none());
     assert!(!refused.open_tasks.is_empty());

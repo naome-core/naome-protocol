@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -27,7 +28,7 @@ def admit_file(run, head, name, receiver, *selection, sender=None):
     report = run(*origin, "extract", head, name, *selection)
     point = selection if "--member" in selection else ()
     opened = run("--db", name, "open", head, *point)
-    merge = ["--db", receiver, "merge", name, "--expected-head", head, *point]
+    merge = ["--db", receiver, "merge", "--source", name, head, *point]
     accepted, = run(*merge)
     if (opened != accepted or accepted != run(*merge)[0] or report["head"] != head
             or accepted["head"] != head or accepted["supplied"] != report["supplied"]):
@@ -39,10 +40,9 @@ def verify_research_handoff(run, invoke, inputs):
     study = generate(inputs)
     suite = inputs / "conformance"
     with blind_inputs(suite) as blind:
-        submissions = run("suite", blind)
-    check_transcripts(submissions)
-    score = json.loads(invoke("grade", suite, "-", input=json.dumps(submissions).encode(),
-                              stdout=subprocess.PIPE, check=True).stdout)
+        submission = invoke("suite", blind, "--raw", stdout=subprocess.PIPE, check=True).stdout
+    check_transcripts(json.loads(submission))
+    score = run("grade", suite, "-", data=submission)
     if score["total"] != 37 or score["correct"] != 37:
         raise ValueError("packaged grader disagrees with the external reference key")
     fixture = study["fixture"]
@@ -61,7 +61,18 @@ def verify_research_handoff(run, invoke, inputs):
     admit_file(run, corrected, "first-correction.nao", receiver, sender=inputs / "west.nao")
     current = run("--db", origin, "snapshot", "release correction review")
     admit_file(run, current, "corrected-research.nao", receiver, sender=origin)
-    impact = run("--db", receiver, "impact", current, study["N"])
+    run("--db", receiver, "index", "--head", current)
+    criteria = {"all": [
+        {"kind": "notice"},
+        {"link": {"direction": "out", "role": "calibration", "filter": {"id": fixture["calibration"]}}},
+    ]}
+    page = run("--db", receiver, "search", "-", "--head", current,
+               data=json.dumps({"filter": criteria, "since": initial}).encode())
+    notices = {hit["id"] for hit in page["hits"]}
+    if (page["index"] != "ready" or page["limited"] or page["stop"] is not None
+            or notices != {study["N"], study["M"]}):
+        raise ValueError("packaged search did not identify both new calibration notices")
+    impact = run("--db", receiver, "impact", page["head"], study["N"])
     affected = {item for ids in impact["by_kind"].values() for item in ids}
     if not set(fixture["receipts"]) <= affected or fixture["control"] in affected:
         raise ValueError("received correction did not route original assessments")
@@ -69,9 +80,7 @@ def verify_research_handoff(run, invoke, inputs):
         raise ValueError("received correction changed historical replay")
 
     query = fixture["queries"][2]
-    measurement = invoke("--db", receiver, "assess", corrected, "-", input=json.dumps(study["native_queries"][2]).encode(),
-                         stdout=subprocess.PIPE, check=True)
-    revised = json.loads(measurement.stdout)
+    revised = run("--db", receiver, "assess", corrected, "-", data=json.dumps(study["native_queries"][2]).encode())
     if (revised["id"] != study["corrected_receipts"][2] or revised["receipt"]["result"] != "refuted"
             or revised["receipt"]["applicable_notices"] != [study["N"]]):
         raise ValueError("the first correction did not reverse the measurement")
@@ -79,9 +88,9 @@ def verify_research_handoff(run, invoke, inputs):
     if checked["head"] != corrected or checked["replayed"] != revised["receipt"]:
         raise ValueError("a later competing correction changed the prior assessment")
     requests = "".join(json.dumps({"head": head, "query": query}) + "\n" for head in (initial, current))
-    result = invoke("--db", receiver, "assess-session", input=requests, text=True,
+    result = invoke("--full-ids", "--db", receiver, "assess-session", input=requests, text=True,
                     stdout=subprocess.PIPE, check=True)
-    first, second = [json.loads(line)["ok"] for line in result.stdout.splitlines()]
+    first, second = [json.loads(line)["data"] for line in result.stdout.splitlines()]
     if (first["receipt"]["result"] != "supported"
             or second["receipt"]["result"] != "contested"
             or set(second["receipt"]["applicable_notices"]) != {study["N"], study["M"]}
@@ -122,7 +131,7 @@ def verify_readme_targets(read_packaged, cli=None):
             raise ValueError(f"missing release documentation: {path}") from error
         if actual != (ROOT / path).read_bytes():
             raise ValueError(f"altered release documentation: {path}")
-        if cli and path in selectors and cli(*selectors[path]) != actual:
+        if cli and path in selectors and cli("--raw", *selectors[path]) != actual:
             raise ValueError(f"embedded bytes differ: {path}")
         packaged[path] = actual
     for name in [*names, None]:
@@ -149,7 +158,7 @@ def verify_readme_targets(read_packaged, cli=None):
             if name == "archive" and set(loaded) != {"encoding", "archive"}:
                 raise ValueError("archive requires unrelated modules")
             options = ["--module", name] if name else []
-            if cli and read(cli("--resolve", *options)) != document:
+            if cli and read(cli("--resolve", *options))["data"] != document:
                 raise ValueError(f"offline resolution differs for {name or 'full edition'}")
     if resources.keys() != spec["resources"].keys():
         raise ValueError("unreferenced specification resource")
@@ -163,8 +172,11 @@ def verify(nao, directory, version):
     def invoke(*args, **options):
         return subprocess.run([nao, *args], cwd=directory, env=environment, timeout=60, **options)
 
-    def run(*args):
-        return json.loads(invoke(*args, stdout=subprocess.PIPE, check=True).stdout)
+    def frame(*args, data=None):
+        return json.loads(invoke("--full-ids", *args, input=data, stdout=subprocess.PIPE, check=True).stdout)
+
+    def run(*args, data=None):
+        return frame(*args, data=data)["data"]
 
     def specification(*args):
         return invoke("specification", *args, stdout=subprocess.PIPE, check=True).stdout
@@ -177,20 +189,24 @@ def verify(nao, directory, version):
     if version_line.strip() != f"nao {version}" or not usage.startswith("Usage: nao "):
         raise ValueError(f"unexpected packaged version or help: {version_line.strip()!r}, {usage!r}")
 
-    capabilities = run("capabilities")
+    capabilities = run(*spec["generated"]["capabilities"]["cli"]["runtime"])
+    interface = capabilities["cli"]
+    extract, = run(*interface["discovery"], "extract")["commands"]
+    if (extract["path"] != ["extract"] or extract["operation"]["output"] not in spec["schema"]["$defs"]
+            or interface["report"]["result"] not in spec["schema"]["$defs"]):
+        raise ValueError("packaged command discovery does not describe archive extraction")
     failure = invoke("trial", "retired", capture_output=True)
     if (failure.returncode != 2 or failure.stdout or json.loads(failure.stderr)["code"] != "invalid_arguments"
             or (directory / "retired").exists() or (directory / "evidence.nao").exists() or re.search(r"(?m)^ +trial\b", help_text)
             or "trial" in json.dumps(capabilities).split('"')):
         raise ValueError("packaged CLI exposes the retired study generator")
     reject_study_code(nao.read_bytes())
-    encoded = specification()
+    encoded = specification(interface["report"]["raw"])
     expected = spec["generated"]["capabilities"]
     expected["version"] = spec["version"]
     expected["specification"] = {
         "path": "spec/protocol.json", "id": identifier(encoded),
     }
-    expected["science"]["specification"] = "spec/protocol.json"
     if encoded != (directory / "spec/protocol.json").read_bytes() or capabilities != expected:
         raise ValueError("packaged CLI and technical specification differ")
     if capabilities["version"] != version:
@@ -210,52 +226,68 @@ def verify(nao, directory, version):
     (directory / "Messung µ.txt").write_bytes(reading)
     object_id = run("blob", "Messung µ.txt")["id"]
     head = run("snapshot", "release smoke", "--root", object_id)
+    if run("status")["archive"]["full_snapshot"] is not None:
+        raise ValueError("packaged CLI treated a root selection as a full working snapshot")
+    working = run("snapshot", "release workspace")
+    local = json.loads(invoke("status", stdout=subprocess.PIPE, check=True).stdout)
+    latest = local["data"]["archive"]["full_snapshot"]
+    if not latest or latest["id"] == working or run("refs", "--snapshots", latest["id"]) != [working]:
+        raise ValueError("packaged CLI failed to resolve its working snapshot")
     for label, selection in [("study", ()), ("point", ("--member", object_id))]:
         receiver = f"{label} receiver.nao"
         checked = admit_file(run, head, f"{label}.nao", receiver, *selection)
         if checked["point_read"] != bool(selection) or checked["complete"] == bool(selection):
             raise ValueError("wrong archive scope")
+        framed = frame("--db", f"{label}.nao", "open", head, *selection)
+        if (framed["data"] != checked or framed["effect"] != "none"
+                or framed["status"] != ("partial" if selection else "complete")
+                or framed["next_action"] != checked["next_action"]):
+            raise ValueError("packaged archive report disagrees with verified admission")
         resolved = f"{label} reading.txt"
-        invoke("--db", receiver, "resolve", head, object_id, resolved, check=True)
+        run("--db", receiver, "show", head, object_id, "--output", resolved)
         if (directory / resolved).read_bytes() != reading:
             raise ValueError("different reading after admission")
 
     retired = run("blob", "README.md")["id"]
     cut = run("snapshot", "selective release", "--root", object_id, "--root", retired)
-    invoke("withdraw", retired, check=True)
+    run("withdraw", retired)
     view = admit_file(run, cut, "partial.nao", "reader.nao")
     if view["omitted"] != 1 or view["complete"] or retired not in view["gaps"]:
         raise ValueError("wrong accounting for a withdrawn member")
-    invoke("--db", "reader.nao", "resolve", cut, object_id, "visible.txt", check=True)
+    run("--db", "reader.nao", "show", cut, object_id, "--output", "visible.txt")
     if (directory / "visible.txt").read_bytes() != reading:
         raise ValueError("selection changed the available payload")
-    unavailable = invoke("--db", "reader.nao", "resolve", cut, retired, "withdrawn.txt", capture_output=True)
+    unavailable = invoke("--db", "reader.nao", "show", cut, retired, "--output", "withdrawn.txt", capture_output=True)
     if unavailable.returncode == 0 or (directory / "withdrawn.txt").exists():
         raise ValueError("withdrawn evidence became available")
 
     with tempfile.TemporaryDirectory() as external:
         verify_research_handoff(run, invoke, Path(external))
 
+    subprocess.run([sys.executable, ROOT / "tools/examples/investigation.py", nao],
+                   env=environment, check=True, stdout=subprocess.PIPE, timeout=180)
+    print("Verified short investigation references, missing evidence and replay after exchange")
+
     (directory / "stream.txt").write_bytes(b"instrument capture stream")
     stream = run("blob", "stream.txt")["id"]
     manifest = [{"id": stream, "access": capabilities["public"], "file": "stream.txt"}]
     (directory / "members.json").write_text(json.dumps(manifest), encoding="utf-8")
-    origin = ["--db", "origin.nao", "custody"]
-    receiver = ["--db", "receiver.nao", "custody"]
-    first = run(*origin, "append", "lab", "members.json")["head"]
-    captured = run(*origin, "capture", "lab", stream, "Messung µ.txt", "--parent", first)
+    origin = ["--db", "origin.nao"]
+    receiver = ["--db", "receiver.nao"]
+    first = run(*origin, "custody", "append", "lab", "members.json")["head"]
+    captured = run(*origin, "capture", "stream", "lab", stream, "Messung µ.txt", "--parent", first)
     tip = captured["head"]
     merged = admit_file(run, tip, "measurement.nao", "receiver.nao", sender="origin.nao")
-    if not merged["complete"] or run(*receiver, "head", tip)["parent"] != first:
+    if not merged["complete"] or run(*receiver, "custody", "head", tip)["parent"] != first:
         raise ValueError("failed to reconstruct the laboratory history")
-    invoke(*receiver, "range", tip, stream, "0", str(len(reading)), "range.bin", check=True)
+    run(*receiver, "recover", "stream", tip, stream, "0", str(len(reading)), "range.bin")
     if (directory / "range.bin").read_bytes() != reading:
         raise ValueError("custody transfer changed the captured bytes")
     (directory / "sources.json").write_text(json.dumps([{"head": tip, "db": "receiver.nao"}]))
-    result = run(*receiver, "review", "sources.json", object_id, "--corrections", "--receipt")
+    result = run(*receiver, "custody", "trace", "sources.json", object_id, "--corrections", "--receipt")
     if result["report"]["standing"] != "outside":
         raise ValueError("custody review reported the wrong standing")
-    receipt = run(*receiver, "receipt", result["receipt"])
+    receipt = run(*receiver, "custody", "receipt", result["receipt"])
     if receipt["heads"] != [tip]:
         raise ValueError("custody receipt names a different head")
 
@@ -312,14 +344,15 @@ def check_source_package(package, name, version):
         root = Path(temporary)
         package.extractall(root, filter="data")
         source = root / name
-        subprocess.run(["cargo", "build", "--locked", "--no-default-features", "--lib",
-                        "--manifest-path", source / "Cargo.toml", "--target-dir", cargo_target_directory()],
-                       cwd=ROOT, check=True)
-        subprocess.run(["cargo", "test", "--lib", "--locked",
-                        "--manifest-path", source / "Cargo.toml", "--target-dir", cargo_target_directory()],
-                       cwd=ROOT, check=True)
-        subprocess.run(["cargo", "install", "--locked", "--path", source, "--root", root,
-                        "--target-dir", cargo_target_directory()], cwd=ROOT, check=True)
+        # Packed sources have normalized timestamps. A shared target can reuse
+        # an executable or tests from a different crate with the same version.
+        manifest = ["--manifest-path", source / "Cargo.toml"]
+        for args in (
+            ["build", "--no-default-features", "--lib", *manifest],
+            ["test", "--lib", *manifest],
+            ["install", "--path", source, "--root", root],
+        ):
+            subprocess.run(["cargo", *args, "--locked", "--target-dir", root / "target"], cwd=ROOT, check=True)
         verify(root / "bin" / ("nao.exe" if os.name == "nt" else "nao"), source, version)
 
 

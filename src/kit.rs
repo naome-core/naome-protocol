@@ -1,8 +1,6 @@
-use crate::wire::{Id, MAX_BYTES, Record, Term};
-use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use crate::prelude::*;
+use crate::wire::{DecodeLimit, MAX_BYTES, Record, Term};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
 
 pub fn bytes() -> &'static [u8] {
     include_bytes!("../spec/kits/A.json")
@@ -25,10 +23,14 @@ type Kit = (
     Vec<[String; 6]>,
     Vec<[String; 2]>,
 );
+#[derive(thiserror::Error, Debug)]
+#[error("bootstrap digest mismatch")]
+pub struct DigestMismatch;
+
 pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
     ensure!(
         input.len() <= MAX_BYTES && hex::encode(Sha256::digest(input)) == pin,
-        "bootstrap digest mismatch"
+        DigestMismatch
     );
     let k: Kit = serde_json::from_slice(input)?;
     ensure!(
@@ -127,9 +129,7 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
         })();
         let (status, output) = match outcome {
             Ok(v) => v,
-            Err(e) if e.to_string().contains("budget exhausted") => {
-                ("unknown", b"decoder-limit".to_vec())
-            }
+            Err(e) if e.is::<DecodeLimit>() => ("unknown", b"decoder-limit".to_vec()),
             Err(_) => ("fail", b"invalid".to_vec()),
         };
         result.push(VectorResult {

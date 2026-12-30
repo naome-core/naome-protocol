@@ -1,4 +1,5 @@
 #![cfg(feature = "cli")]
+use naome_protocol::store::search::Filter;
 pub mod support;
 
 use anyhow::Result;
@@ -31,14 +32,14 @@ fn a_full_parent_seals_only_new_catalog_rows_and_withdrawal_starts_a_new_cut() -
     assert_eq!(descriptor.delta.len(), 1);
     assert_eq!(descriptor.delta[0].id, added);
     assert_eq!(a.snapshot_id("lab", [continued].into())?, child);
-    assert!(a.resolve_head(base, added, "read").is_err());
-    assert_eq!(a.resolve_head(child, retained, "read")?, b"before");
+    assert!(a.resolve(base, added, "read").is_err());
+    assert_eq!(a.resolve(child, retained, "read")?, b"before");
     a.withdraw(added)?;
     let next = a.snapshot_id("lab", [child].into())?;
     assert_ne!(a.custody_head(next)?.parent, Some(child));
     assert!(!a.head(next)?.objects.contains(&added));
     assert!(a.head(child)?.objects.contains(&added));
-    assert!(a.resolve_head(child, added, "read").is_err());
+    assert!(a.resolve(child, added, "read").is_err());
 
     a.withdraw(a.blob(b"second withdrawal before sealing", public)?.id)?;
     let settled = a.continue_snapshot("lab")?;
@@ -69,7 +70,7 @@ fn cli_admits_and_transfers_a_large_single_logical_payload() -> Result<()> {
     let source = Archive::open(origin)?;
     let receiver = Archive::memory()?;
     receiver.merge_head(&source, head)?;
-    assert_eq!(receiver.resolve_head(head, id, "read")?, data);
+    assert_eq!(receiver.resolve(head, id, "read")?, data);
     Ok(())
 }
 
@@ -81,7 +82,7 @@ fn continuation_reuses_a_unique_full_tip_and_refuses_ambiguity() -> Result<()> {
     let raw = a.blob(b"second", Id::blob(PUBLIC))?.id;
     let second = a.continue_snapshot("local")?;
     assert_eq!(a.custody_head(second)?.parent, Some(first));
-    assert_eq!(a.resolve_head(second, raw, "read")?, b"second");
+    assert_eq!(a.resolve(second, raw, "read")?, b"second");
     assert_eq!(a.continue_snapshot("local")?, second);
     a.custody_append(
         "local",
@@ -124,8 +125,8 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
     let captured = run(
         "a.nao",
         &[
-            "custody",
             "capture",
+            "stream",
             "lab",
             &stream.to_string(),
             "blocks",
@@ -166,8 +167,8 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         "b.nao",
         &[
             "merge",
+            "--source",
             "proof.nao",
-            "--expected-head",
             head,
             "--member",
             &stream_id,
@@ -177,15 +178,12 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
     )?;
     assert_eq!(received[0], sent);
     let b = Archive::open_for_read(dir.path().join("b.nao"))?;
-    let merged = run("c.nao", &["merge", "a.nao", "--expected-head", head])?;
+    let merged = run("c.nao", &["merge", "--source", "a.nao", head])?;
     assert_eq!(merged[0]["complete"], true);
-    assert_eq!(
-        run("c.nao", &["merge", "a.nao", "--expected-head", head])?,
-        merged
-    );
+    assert_eq!(run("c.nao", &["merge", "--source", "a.nao", head])?, merged);
     let c = Archive::open_for_read(dir.path().join("c.nao"))?;
     assert_eq!(c.custody_range(head.parse()?, stream, 0, data.len())?, data);
-    assert_eq!(b.resolve_head(head.parse()?, stream, "read")?, payload);
+    assert_eq!(b.resolve(head.parse::<Id>()?, stream, "read")?, payload);
     assert!(b.head(head.parse()?).is_err());
     Ok(())
 }
@@ -206,16 +204,23 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
     let allowed = db.document(&claim(1)?, support::audit_grant(&db)?)?;
     let denied = db.document(&claim(2)?, Id::blob(PUBLIC))?;
     let view = db.snapshot("discovery", Default::default())?;
+    db.index_search(view.id()?, false)?;
+    let local = Filter::Not(Box::new(Filter::Id(allowed)));
+    let denied_only = db.search_records(&view, &local, "audit", 7, None)?;
+    assert!(denied_only.ids.is_empty());
+    assert_eq!((denied_only.examined, denied_only.excluded), (2, 1));
+    let other = db.search_records(view.id()?, &local, "read", 7, None)?;
+    assert_eq!(other.ids, [denied]);
     let head = view.id()?;
     for (purpose, expected) in [("audit", vec![allowed]), ("other", vec![])] {
-        assert!(db.read_head(head, denied, purpose).is_err());
+        assert!(db.read(head, denied, purpose).is_err());
         assert_eq!(
-            db.read_head(head, allowed, purpose).is_ok(),
+            db.read(head, allowed, purpose).is_ok(),
             !expected.is_empty()
         );
-        let full = db.discover(&view, None, None, None, purpose, 7, None)?;
+        let full = db.search_records(&view, &Filter::All(vec![]), purpose, 7, None)?;
         assert_eq!(full.ids, expected);
-        let page = db.discover_head(head, None, None, None, purpose, 7, None)?;
+        let page = db.search_records(head, &Filter::All(vec![]), purpose, 7, None)?;
         assert_eq!(serde_json::to_value(page)?, serde_json::to_value(full)?);
     }
     let dir = tempfile::tempdir()?;
@@ -227,9 +232,9 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
         Default::default(),
     )?;
     let peer = Archive::open_for_read(&file)?;
-    assert!(peer.read_head(head, allowed, "audit").is_err());
+    assert!(peer.read(head, allowed, "audit").is_err());
     assert_eq!(
-        peer.discover_head(head, None, None, None, "audit", 7, None)?
+        peer.search_records(head, &Filter::All(vec![]), "audit", 7, None)?
             .excluded,
         2
     );
@@ -256,12 +261,16 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
     let mut records_examined = 0;
     let mut pages = 0;
     loop {
-        let full = db.discover(&snapshot, None, Some("point page"), None, "read", 7, cursor)?;
-        let page = db.discover_head(
+        let full = db.search_records(
+            &snapshot,
+            &Filter::Subject("point page".into()),
+            "read",
+            7,
+            cursor,
+        )?;
+        let page = db.search_records(
             snapshot.id()?,
-            None,
-            Some("point page"),
-            None,
+            &Filter::Subject("point page".into()),
             "read",
             7,
             cursor,
@@ -284,7 +293,7 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
         .rfind(|id| id.is_record())
         .unwrap();
     let cursor = naome_protocol::store::RecordCursor { head, record: last };
-    let page = db.discover_head(head, None, None, None, "read", 1, Some(cursor))?;
+    let page = db.search_records(head, &Filter::All(vec![]), "read", 1, Some(cursor))?;
     assert_eq!((page.examined, page.after), (0, None));
     for invalid in [
         naome_protocol::store::RecordCursor {
@@ -301,11 +310,11 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
         },
     ] {
         for error in [
-            db.discover_head(head, None, None, None, "read", 1, Some(invalid))
+            db.search_records(head, &Filter::All(vec![]), "read", 1, Some(invalid))
                 .unwrap_err(),
-            db.discover(&snapshot, None, None, None, "read", 1, Some(invalid))
+            db.search_records(&snapshot, &Filter::All(vec![]), "read", 1, Some(invalid))
                 .unwrap_err(),
-            db.argument_graph_page(&snapshot, last, "read", 1, 4, Some(invalid))
+            db.argument_graph(&snapshot, last, "read", 1, 4, Some(invalid))
                 .unwrap_err(),
         ] {
             assert_eq!(
@@ -336,7 +345,7 @@ fn continuation_follows_a_rebuilt_full_seal_but_rejects_a_real_fork() -> Result<
     let added = a.blob(b"next", public)?.id;
     let next = a.continue_snapshot("local")?;
     assert_eq!(a.custody_head(next)?.parent, Some(rebuilt));
-    assert_eq!(a.resolve_head(next, added, "read")?, b"next");
+    assert_eq!(a.resolve(next, added, "read")?, b"next");
     a.snapshot_id("local", [old].into())?;
     assert!(a.continue_snapshot("local").is_err());
     Ok(())
@@ -359,18 +368,10 @@ fn old_layouts_are_rejected_without_modifying_the_archive() -> Result<()> {
 
 #[test]
 fn rejected_files_neither_create_nor_consume_neighboring_journals() -> Result<()> {
-    use std::process::Command;
+    use support::cli::{explicit, failure};
     let dir = tempfile::tempdir()?;
-    let run = |db: &str, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_nao"))
-            .current_dir(dir.path())
-            .args(["--db", db])
-            .args(args)
-            .output()?;
-        assert!(!out.status.success());
-        let reply: serde_json::Value = serde_json::from_slice(&out.stderr)?;
-        assert!(reply["next_action"].is_string());
-        Ok::<_, anyhow::Error>(reply["code"].clone())
+    let run = |db: &str, args: &[&str]| -> Result<_> {
+        Ok(failure(&explicit(dir.path(), db, args).output()?)?["code"].take())
     };
     let wal = dir.path().join("log.nao");
     let a = Archive::open(&wal)?;
@@ -415,5 +416,122 @@ fn rejected_files_neither_create_nor_consume_neighboring_journals() -> Result<()
         }
         fs::remove_file(neighbor)?;
     }
+    Ok(())
+}
+
+#[test]
+fn binary_catalog_and_embedded_ids_recover_exact_bytes_and_full_exchange_costs() -> Result<()> {
+    use naome_protocol::{
+        profile::{Document, Kind, link},
+        store::{ArchiveFailure, ArchiveLimits, Selection},
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.nao");
+    let archive = Archive::open(&path)?;
+    let policy = Id::blob(PUBLIC);
+    let literal = format!(
+        "{}{}",
+        Id::record(b"notation"),
+        Id::from_blob_digest([255; 32])
+    );
+    let raw = [b"\x00\xff\xff".as_slice(), literal.as_bytes(), b"\x00\xff"].concat();
+    let blob = archive.blob(&raw, policy)?.id;
+    let doc = Document::new(
+        Kind::Claim,
+        &literal,
+        "catalog",
+        json!({literal.clone(): [literal, blob]}),
+        vec![link("original", blob)],
+    )?;
+    let record = archive.document(&doc, policy)?;
+    let head = archive.snapshot_id(&literal, Default::default())?;
+    let db = Connection::open(&path)?;
+    let expected_key = |id: Id| -> Result<Vec<u8>> {
+        let text = id.to_string();
+        Ok([vec![text[2..3].parse()?], hex::decode(&text[4..])?].concat())
+    };
+    for (id, original) in [(blob, raw.clone()), (record, doc.encode(policy)?.encode())] {
+        let (key, access, stored, logical): (Vec<u8>, Vec<u8>, Vec<u8>, i64) = db.query_row(
+            "SELECT id,access,data,unpacked FROM objects WHERE id=?",
+            [id],
+            |row| row.try_into(),
+        )?;
+        assert_eq!(key, expected_key(id)?);
+        assert_eq!(access, expected_key(policy)?);
+        assert_eq!(logical, original.len() as i64);
+        assert!(stored.len() < original.len());
+        assert!(!stored.windows(68).any(|s| s == &literal.as_bytes()[..68]));
+        assert_eq!(archive.resolve(head, id, "read")?, original);
+    }
+    assert_eq!(archive.read(head, record, "read")?, doc);
+    let exported = dir.path().join("cut.nao");
+    archive.extract(head, &exported, &Selection::All, Default::default())?;
+    let (other, receipt) = Archive::open_verified(&exported, head, Default::default())?;
+    assert_eq!(other.read(head, record, "read")?, doc);
+    assert_eq!(other.resolve(head, blob, "read")?, raw);
+    // A producer can also store verbatim binary. It commits and charges the same bytes.
+    Connection::open(&exported)?.execute(
+        "UPDATE objects SET data=?,unpacked=NULL WHERE id=?",
+        rusqlite::params![raw, blob],
+    )?;
+    let (_, plain) = Archive::open_verified(&exported, head, receipt.used)?;
+    assert_eq!(
+        serde_json::to_value(&plain)?,
+        serde_json::to_value(&receipt)?
+    );
+    let limit = ArchiveLimits {
+        bytes: receipt.used.bytes - 1,
+        ..receipt.used
+    };
+    assert!(matches!(
+        Archive::open_verified(&exported, head, limit)
+            .err()
+            .unwrap()
+            .downcast_ref(),
+        Some(ArchiveFailure::ByteLimit)
+    ));
+    assert_eq!(Archive::open(&exported)?.blob(&raw, policy)?.id, blob);
+    for (data, size) in [
+        (vec![255], 68),
+        (vec![255, 2, 0], 68),
+        (vec![255, 0, 1], 68),
+        ([vec![255, 0], vec![0; 32]].concat(), 67),
+        ([vec![255, 1], vec![0; 32]].concat(), 69),
+        (raw.clone(), 1),
+        (raw.clone(), (1 << 24) + 1),
+    ] {
+        db.execute(
+            "UPDATE objects SET data=?,unpacked=? WHERE id=?",
+            rusqlite::params![data, size, blob],
+        )?;
+        assert!(archive.resolve(head, blob, "read").is_err());
+    }
+    archive.withdraw(blob)?;
+    assert!(db.query_row(
+        "SELECT data IS NULL AND unpacked IS NULL FROM objects WHERE id=?",
+        [blob],
+        |r| r.get::<_, bool>(0)
+    )?);
+    Ok(())
+}
+
+#[test]
+fn a_checked_descriptor_never_hides_a_changed_header_or_level() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("local.nao");
+    let a = Archive::open(&path)?;
+    let id = a.blob(b"data", Id::blob(PUBLIC))?.id;
+    let h = a.snapshot_id("data", Default::default())?;
+    let db = Connection::open(path)?;
+    assert_eq!(a.resolve(h, id, "read")?, b"data");
+    db.execute("UPDATE custody_heads SET rebuilt=-1 WHERE id=?", [h])?;
+    assert!(a.custody_head(h).is_err());
+    assert!(a.resolve(h, id, "read").is_err());
+    db.execute("UPDATE custody_heads SET rebuilt=1 WHERE id=?", [h])?;
+    assert_eq!(a.resolve(h, id, "read")?, b"data");
+    db.execute("UPDATE custody_heads SET data=x'ff' WHERE id=?", [h])?;
+    assert!(a.custody_head(h).is_err());
+    assert!(a.resolve(h, id, "read").is_err());
     Ok(())
 }

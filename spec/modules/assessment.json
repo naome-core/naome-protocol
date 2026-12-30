@@ -2,6 +2,7 @@
   "generated": {
     "assessment_errors": [
       "a disclosed forecast requires direct verification",
+      "a forecast requires a complete native computation",
       "a pinned rule or formal goal requires a checked computation",
       "admitted input correction requires reassessment",
       "alternatives require a reviewed-alternatives profile",
@@ -17,6 +18,7 @@
       "calibration out of scope",
       "certified measurement event or mode differs from the claim",
       "claim policy requires a source for this argument",
+      "comparison cannot be primary",
       "correction and original units disagree",
       "criterion checks exceed the argument budget",
       "delegated aggregate lacks case attribution",
@@ -38,6 +40,7 @@
       "inapplicable warrant policy",
       "incomplete signed report",
       "inconsistent primary judgment",
+      "inconsistent reading comparison",
       "inconsistent scientific interpretation",
       "inconsistent secondary frontier",
       "invalid argument branch range",
@@ -76,7 +79,6 @@
       "notice search budget exhausted",
       "overlapping argument branch ranges",
       "plan or controlled release mismatch",
-      "positive page budget required",
       "previous receipt covers another target",
       "projection scope or scoring rule mismatch",
       "query target is not a claim",
@@ -105,6 +107,7 @@
       "source witness unavailable",
       "supplied receipt differs from the evaluated evidence",
       "trace outside source domain",
+      "typed judgment has no delegated standing",
       "typed judgments require their own evaluation",
       "unattributed scientific branch",
       "unavailable premise",
@@ -129,7 +132,8 @@
         "evaluator",
         "assessment-session",
         "custody-stream-tail-extension",
-        "defined-study"
+        "defined-study",
+        "evidence-comparison"
       ],
       "receipt_evaluator": "rep-rust-rules"
     }
@@ -146,28 +150,43 @@
       "rights": "To deposit, start another FIFO traversal from every Assessment input except snapshot in receipt link order. Reset visited. Use the walk depth ceiling and max_steps, independent of the requested steps. For each distinct visited object resolve its access at the horizon, not from a point disclosure. Charge the access descriptor bytes once per distinct descriptor in this traversal. Require a blob bound to the public grant and intersect under rules.access. Additionally charge each visited record once by exact encoded length even on a scan cache hit. Do not charge blob payloads. These are new charges in addition to the scan. Use the public descriptor for a complete readable closure. On an unresolved frontier with only unavailable zero-length inventory records retry using read only and stop at classification signatures of the missing records after their profile and access. Reapply the same charges. Otherwise an incomplete closure yields the no-purpose grant. A byte overrun in a required rights check fails with byte_budget_exhausted before deposit.",
       "scan": "Start at the smallest record ID. Each examined ID costs one step. If no step or byte remains, set unscanned_records_from to the first unexamined ID, insert that ID alone for the remaining suffix in frontier and record each exhausted limit. Charge the exact stored record length in octets, zero for absent bytes, without separately charging the profile or access here. If the record does not fit, spend no bytes for it, put it in byte_budget and frontier and continue. Include every readable Notice in visible_notices regardless of applicability. A failed research decode leaves a candidate hidden if the envelope is unavailable, has unknown profile, or is a Notice. Apply rules.query.classification only to unavailable records and only after a scan without budget gaps. Emit notice_search only with an active nonempty classification key set, including classified_records even when {}, sorted unresolved_records equal to frontier union remaining hidden IDs and complete exactly when that union is empty. Add remaining hidden IDs to frontier. Abort with query error 'notice horizon contains inaccessible or opaque records' if hidden IDs remain, else 'notice search budget exhausted' if frontier is nonempty.",
       "steps": "For assessment the inventory entries counted by the profile are record IDs only (class 0). Never charge a step for a blob during notice discovery. Start separate counters at budget for the scan, each argument premise walk, each argument calculation and each selected interpretation. A lower policy ceiling still applies to its particular resource. Before work reject limits over generated.capabilities.assessment_limits.",
-      "walk": "Start a FIFO queue of (argument,0). At dequeue skip IDs already visited or in the frontier. If the step allowance is exhausted or depth exceeds assessment_limits.dependency_depth, add to frontier without charging a step. Else charge one step even for a missing object or a blob. Add each successfully resolved ID to visited. A record enqueues its profile, access, then edge targets in wire order at depth + 1. Blobs do not enqueue anything. Resolution failure adds the ID to frontier. This walk does not debit byte_limit. For scientific file inputs apply the deferred content checks in rules.sources.files. For a completed scientific or delegated walk, omit the unqualified previous-version of a scientific definition and the comparison history of a native Assessment from active premises. Follow any other current path to the same target. Keep the full graph for access checks. Use the stated independent counters for program costs in rules.resources. Apply rules.observation_binding.recorded to the visited graph per incoming use. Keep the provenance walk for dependencies and input corrections. A missing input on an active path stays in the frontier. The active walk cannot introduce unread objects or exceed the dependency depth limit. Recompute depths along active paths when a shorter historical path disappears. Carry binding costs into execution once per calculation."
+      "walk": "Start a FIFO queue of (argument,0). At dequeue skip IDs already visited or in the frontier. If the step allowance is exhausted or depth exceeds assessment_limits.dependency_depth, add to frontier without charging a step. Else charge one step even for a missing object or a blob. Add each successfully resolved ID to visited. A record enqueues its profile, access, then edge targets in wire order at depth + 1. Blobs do not enqueue anything. Resolution failure adds the ID to frontier. Apply the contextual relation privacy rule in science.rules.relations when reporting unavailable premises. This walk does not debit byte_limit. For scientific file inputs apply the deferred content checks in rules.sources.files. For a completed scientific or delegated walk, omit the unqualified previous-version of a scientific definition and the comparison history of a native Assessment from active premises. Follow any other current path to the same target. Keep the full graph for access checks. Use the stated independent counters for program costs in rules.resources. Apply rules.observation_binding.recorded to the visited graph per incoming use. Keep the provenance walk for dependencies and input corrections. A missing input on an active path stays in the frontier. The active walk cannot introduce unread objects or exceed the dependency depth limit. Recompute depths along active paths when a shorter historical path disappears. Carry binding costs into execution once per calculation."
     },
+    "checkers": [
+      "Require the exact checker ID under both admit-checker and admit-definition in the receiving policy. A Claim can pin that ID by one unqualified checker link. Otherwise require admit-argument for this application as well. A pinned checker excludes other warrant families. Its predicate is a local label even when spelled derivable or calibration-event-identity. A label alone cannot bind a formal goal or certify a calibration. Require a matching method and predicate and exclude formal goals, native computation bindings, unbound calibration-event-identity and score requests. The checker definition follows rules.definitions.checker.",
+      "Bind checker on the Argument, one witness link qualified by every declared witness name and the remaining parameters by input or claim-input as in rules.claims. Reject extra, overlapping and missing bindings. Match any Claim bindings for those roles exactly. Apply the same study, relation, source, execution, access, history and correction checks as for an ordinary function. Resolve the profile and method, charge for additional argument fields including result, then one operation per witness in UTF-8 name order. Bind actual parameter values in signature order.",
+      "For controlled release treat each witness edge on a checker Argument as an outcome, regardless of its qualifier. Before binding study links charge one operation for an optional unqualified release and require an Occurrence in the same context naming the exact plan of the Argument. This binding does not establish timely release or concealment. Require independent commitment and review under rules.review.",
+      "For a direct witness evaluate the linked typed datum. For a signed witness require an Assessment for the same Claim and context, with that exact unqualified checker, criterion equal to the parameter name and one source-input pointing to the typed Occurrence to consume. Require observation, reason and limits as nonblank strings, assumptions as an array of nonblank strings and a surviving signature under the named role and recipient keys. Emit criterion witness with [argument,checker,assessment,signature,occurrence]. It authenticates the submitted reading under that role. The signature cannot by itself establish independence or scientific correctness.",
+      "Run the admitted function. Decode the Argument result field as a closed reported value of the result type at depth zero. Require a closed matching computation by typed equality and at least one cited source outside the computation’s definitions or a used assumption. On success retain the full Calculation and its sources, set basis computed and argument result null, and emit checker with [argument,checker]. Only a separately selected interpretation can use this contribution for a typed conclusion. Reproduction alone never supplies a standing. Leave unknown, unadmitted and failed checks open."
+    ],
     "claims": [
       "Use a Claim with a predicate label. A defined-rule Argument has one claim link, one science-rule link to its program and a named input per parameter unless rules.reports or an evidence rule supplies the operands. An optional origin label makes a declaration for the usual data-origin attestation. It has no effect on the calculation or access rights. If the Claim fixes any inputs, require the same complete set of bindings on that Argument. Otherwise arguments may offer different observations.",
-      "An ordinary predicate label does not select a measurement test or a prose template. Use the admitted rule to bind evidence, including matching fields if wording must agree with a source. The standing concerns the structured proposition. In a question view for a Claim with a predicate and no rule binding to science-rule, goal type, report validator or compare field, omit proposition, statement and title from the field map. If fields beyond predicate remain, display the compact JSON map in key order as text and retain the first authored string in the omitted field order as authored_text. Otherwise retain the ordinary text fallback.",
-      "For a method-independent proposition, omit science-rule, evidence-rule and report-rule on the Claim. Require a separate unqualified admit-argument edge in the selected Policy for each defined-rule Argument ID. The ID binds the exact target, method and observations. A missing grant yields unadmitted_argument. Admitting a program for reuse alone gives it no authority over a new proposition. A reviewed-warrant or signed-tests argument can address the same ordinary claim under its own admission rules. Keep each argument's checks, sources and result. Apply the usual standing rules to the complete selection. Only the unbound calibration-event-identity predicate is excluded from defined-rule by name.",
+      "A predicate label alone does not select a measurement test or a prose template. Use the admitted rule to bind evidence, including matching fields if wording must agree with a source. Standing concerns the structured proposition. In a question view show a report-rule Claim as Reported values followed by a space and the compact values object, or “A source reports values under the declared rule.” without values. Show the reported values of typed Occurrences linked as outcomes of a visible matching defined-rule application in the same context. This identifies the reported content independently of verification. For a pinned science-rule or goal-type show the formal goal if selected, otherwise the predicate. Render a compare field as an interval test only on a Claim selecting measurement-profile. For an ordinary Claim with a predicate omit proposition, statement and title from the field map. If fields beyond predicate remain, display the compact JSON map in key order as text. For each structured display retain the first authored string in the omitted field order as authored_text. Otherwise retain the ordinary text fallback. Display an execution_status only for a procedure report or an Occurrence with a decision link qualified execution. A displayed status alone makes no verification claim.",
+      "For a method-independent proposition, omit science-rule, evidence-rule, report-rule and checker on the Claim. Require a separate unqualified admit-argument edge in the selected Policy for each defined-rule Argument ID. The ID binds the exact target, method and observations. A missing grant yields unadmitted_argument. Admitting a program for reuse alone gives it no authority over a new proposition. A reviewed-warrant or signed-tests argument can address the same ordinary claim under its own admission rules. Keep each argument's checks, sources and result. Apply the usual standing rules to the complete selection. Only the unbound calibration-event-identity predicate is excluded from defined-rule by name.",
       "To require one particular rule, bind it by an unqualified science-rule link on the Claim. Only a defined-rule argument with the same rule can then contribute. In this case the claim itself binds the application to the rule and no admit-argument edge is needed. A signature cannot replace a required computation.",
-      "A formal Claim supplies a predicate label and a closed goal under rules.values.closed. The label derivable requires a goal for defined-rule. The default field is goal. To use another field, specify its label as the qualifier of the single goal-type link and omit goal. Exclude predicate, score_only, statement, title and proposition as qualifiers. Select goal with an empty qualifier or the explicit label goal. The question view presents the goal as compact JSON in text and keeps the first string among proposition, statement and title in authored_text. Other fields remain part of the Claim identity and supply no formal premise.",
-      "For a selectable checker, require goal-type pointing to the exact type of the goal. A fixed checker can supply this type by its result signature. If both are present the types must agree. Require a value-returning function and a closed result with this type. Compare the computed result with the goal by typed equality. A match supports the formal proposition under the admitted rules and premises. A mismatch gives conclusion_mismatch. A Boolean verdict, unknown or group handle cannot establish a goal. A report, score request or assessment predicate cannot substitute for a proof.",
-      "For nonformal claims without a report-rule, omit goal and goal-type. An assessment rule can read the fields specified by its observation tests in rules.observations. For a program with named parameters, supply string Claim fields or bind the proposition itself. If it is unbound, also permit the descriptive annotations object for one operation. Apply the score request control in rules.receipt.score_request independently of this operand check. Reject other unbound structured fields to keep unchecked operands out of the proposition. To bind the proposition, replace an input link by claim-input with the parameter name as qualifier. Require its target to be the Argument's own Claim. Supply all Claim fields, including predicate, as JSON bytes (rules.portable) of the parameter's exact bytes, format or json type. For formal goals pass only predicate and the selected goal field under its original name. This permits nested fields. The program receives only the fields, without implicit access to records referenced by the Claim.",
+      "A formal Claim supplies a predicate label and a closed goal under rules.values.closed. Select a formal goal with one goal-type link or the predicate derivable for defined-rule. The default field is goal. To use another field, specify its label as the qualifier of that link. An additional field named goal then has no formal meaning. Exclude predicate, score_only, statement, title and proposition as qualifiers. Select goal with an empty qualifier or the explicit label goal. The question view presents the goal as compact JSON in text and keeps the first string among proposition, statement and title in authored_text. Other fields remain part of the Claim identity and supply no formal premise.",
+      "Require goal-type pointing to the exact type of the goal unless the predicate is derivable with a fixed checker. In that case the result signature can supply the type. If both are present the types must agree. Require a value-returning function and a closed result with this type. Compare the computed result with the goal by typed equality. A match supports the formal proposition under the admitted rules and premises. A mismatch gives conclusion_mismatch. A Boolean verdict, unknown or group handle cannot establish a goal. A report, score request or assessment predicate cannot substitute for a proof.",
+      "For nonformal claims without a report-rule, omit goal-type. A field named goal follows the ordinary field rules. An assessment rule can read the fields specified by its observation tests in rules.observations. For a program with named parameters, supply string Claim fields or bind the proposition itself. If it is unbound, also permit the descriptive annotations object for one operation. Apply the score request control in rules.receipt.score_request independently of this operand check. Reject other unbound structured fields to keep unchecked operands out of the proposition. To bind the proposition, replace an input link by claim-input with the parameter name as qualifier. Require its target to be the Argument's own Claim. Supply all Claim fields, including predicate, as JSON bytes (rules.portable) of the parameter's exact bytes, format or json type. For formal goals pass only predicate and the selected goal field under its original name. This permits nested fields. The program receives only the fields, without implicit access to records referenced by the Claim.",
       "For a formal Claim and a defined-rule Argument to an ordinary function or report validator allow additional fields under rules.values.fields. On the Claim the two required fields are predicate and its goal field. On the Argument method and the optional origin label are controls. Charge additional Claim fields before processing the Argument and additional Argument fields before binding its inputs. Keep these fields out of the computation.",
-      "True supports and false refutes the proposition under that rule. Unknown supplies neither verdict. With a primary judgment (rules.interpretation) a program can also return a closed value of its own type. In that case the Argument has a null result and retains the actual contribution in its calculation. The recipient judges whether the rule tests the claim.",
+      "True supports and false refutes the proposition under that rule. Unknown supplies neither verdict. When the recipient selects a judgment, synthesis or named interpretation (rules.interpretation), a program can also return a closed value of its own type. In that case the Argument has a null result and retains the actual contribution in its calculation. The recipient judges whether the rule tests the claim.",
       "Check all evidence and notices under rules.query. A failed prerequisite, incompatible type, unknown instruction, unavailable input, missing admission or exhausted limit supplies neither result. Inspect the argument's open tasks. A successful calculation records the actual value, definition IDs, intermediate derivation values, source pairs and operation count. A term result carries type \"term\", schema, constructor and ordered args. When nonempty, assumptions lists the premise IDs read during execution and matched_source_bytes lists the Occurrence IDs whose bytes matched whole sources under rules.sources. These are distinct from the full definition set, which includes imports in unselected cases. Include premise reads in guards even if they return false. When nonempty, unadmitted_imports is the sorted difference of definitions and the issuing Policy's admitted definitions. The program and argument identify the inputs for replay.",
       "An invalid_science_definition task identifies the definition with an unsupported or malformed body. An unadmitted_definition task identifies the exact definition needing local review. Neither blocks an unrelated calculation in the same archive.",
-      "When delegating a native verdict, recheck each contributing calculation under the recipient's grants. Compare the standing and source pairs. Require an original source-input witness on an Occurrence to match a citation from a rechecked calculation. Charge the distinct calculations to one shared verification budget in the delegated argument. Check unadmitted_imports against each issuer's Policy. Only assumptions never read and imported functions never called anywhere in the calculation may be absent. Count uses across both sides of every mapping, even when the recipient admits more definitions. Require an empty set for an issuer with require_all_imports. Require the recorded machine and module limits to equal that issuer's grants. Recheck actual use against the recipient's own limits."
+      "When delegating a native verdict, recheck each contributing calculation under the recipient's grants. Compare the standing and source pairs. Require an original source-input witness on an Occurrence to match a citation from a rechecked calculation. Charge the distinct calculations to one shared verification budget in the delegated argument. Check application permission, rules.definition_admission.issuer_sources and unadmitted_imports under each issuer's Policy, including when a previously checked calculation is reused. Apply rules.resources.delegation."
     ],
     "diagnostics": {
       "archive": "ArchiveError, ArchiveFailure and ProjectionError specify values of code. Use next_action to distinguish rechecking the file or pin, obtaining evidence, choosing a fresh output, increasing a budget and resolving a local conflict.",
       "assessment": "For assessment_limit_exceeded compare requested against maximum for field. For duplicate_argument remove the repeated argument. For duplicate_query_reference inspect field and id. Use AssessmentCoverage for a partial run and ReceiptReplay or Reassessment for historical comparison.",
       "evidence": "Use QuestionView.coverage_reasons for inquiry, Impact.frontier and unscanned for correction routing and ReviewRow.rejection for reuse. Never infer absence from an open search. In a QuestionView follow a readback backlink and its notices only after verifying the signature on the exact Occurrence in its scope and research-policy context. Report trust separately. A separately referenced premise can still be visible without a verified readback.",
       "science": "Use generated.capabilities.science_problems. The with_input group identifies a specific record in input. The without_input group has null input. For procedure verification use ExecutionFailure, for comparisons use TrialRejection.",
-      "scope": "Inspect structured fields before using a partial result. The CLI adds a human-readable error to failure objects. Match code independently of that text. Omit the display string when applying the tagged failure schemas. A command failure and an unfinished scientific check have different meanings."
+      "scope": "Inspect structured fields before using a partial result. Select only the fields of the relevant tagged domain error when validating its payload. The transport can include separate routing, source and display fields. A command failure and an unfinished scientific check have different meanings."
+    },
+    "disclosure": {
+      "custody": "Retain the selection only in a Mapping under the custody grant in the source archive. Use the signing public key as subject and the public scope. Set method to selected-fields, profile to the research profile ID and selection to the exact DisclosureSelection. Link source-inventory, target-inventory, source and target in that order to the requested head, new head, receipt and Projection. A custodian holding the original evidence can repeat the selection and check the published identity. Never copy private mapping or source links into the disclosure.",
+      "preservation": "Optionally supply preserves with interpretation and method IDs. Require a complete replay with empty frontier and an issued typed result under that interpretation ID. Under the original policy, budget and remaining byte allowance evaluate the method at the original horizon in the public scope. Use the ordinary admitted scientific functions and exact field names as parameters. Require at least one, no missing or extra parameters, and decode each value as closed reported data at depth zero in declared parameter order. Require a closed typed result exactly equal to the original interpretation's value. Add only {method,value} as preserves to the signed Projection. Retain the private derivation ID and paths only in the custody mapping. This equation over public values grants no authority over a hidden condition, input, selection or result.",
+      "selection": "For a DisclosureSelection require a nonblank public subject and scope, and one through max_items distinct field labels. Each label names a DisclosureField. Select receipt from the original verified Assessment fields, claim from its target Claim or dependency by full record ID from the replayed dependencies. Read claim and dependency records at the receipt horizon. Group the requested paths by source, reading receipt, claim and then distinct dependencies in ascending ID order as requested. Share the remaining replay byte limit with the grant check and additional source reads. Resolve each path by rules.research.field_path. Reject a missing value or an unrelated record with invalid_disclosure_selection. Copy each selected subtree exactly, including nested values and IDs. Count repeated values in full against wire_limits.bytes. Enforce the ordinary record and depth bounds on the published result and private mapping.",
+      "signature": "Issue a Projection under the public subject and scope with no inputs. Give it method equal to selected-fields and values mapping public labels to selected JSON. Only rules.disclosure.preservation may add a preserves field. Sign this Projection under selected-fields in its public scope with the research-policy context. Seal the Projection and Attestation with their required bootstrap and access objects in a fresh snapshot named selected-fields with no parents. Return the new head, projection, attestation, private_mapping and an empty queries list. Verify the target identity and signature with an independently admitted public key. The signature authenticates the selected values and labels. It does not certify completeness, a claim, current standing or a scoring hull.",
+      "source": "Verify the native receipt at the requested inventory by replay at its recorded horizon, requiring the same identity. Derive a grant for disclosure from the receipt dependency closure under current permissions. A point read alone cannot authorize disclosure. Require a nonempty grant containing only read. Bind that grant into every disclosed scientific record. The custodian explicitly authorizes publication. Without a field selection use rules.metrology.projection.",
+      "verification": "For science verify-disclosure require precisely the three public fields and no links. Check the exact projection ID and selected-fields signature in the public scope against recipient policy keys. Resolve the method and imports independently at that horizon. Repeat the same calculation with recipient admissions and limits, and check the whole preserves object for exact agreement. Return the local calculation only. Checking a signature and equation does not establish current standing or absence of notices. A custodian can independently repeat the private selection."
     },
     "methods": {
       "certified-hull": "Require a single projection edge to a Projection with a surviving projection attestation. Require matching subject, scope, declared event and mode, a nonblank unit equal to Claim.unit and equality of each threshold or band present on the Claim. Decode its nonempty ordered hull and use Claim.compare as specified by rules.metrology. A physical claim stays unresolved without the joint warrant.",
@@ -183,7 +202,7 @@
           "method": "delegated"
         },
         "checks": "After signature and transcript admission emit delegated result with [argument,receipt,signature]. The signature itself adds no separate pass. Resolve the linked canonical snapshot manifest. Require its objects to be a subset of the receiving inventory, and require complete readable dependency closure from the receipt, then check calibration challenges before sources. Preserve completed checks on later failure.",
-        "computation": "Recompute each contributing defined-rule under the receiving grants and require a trailing Calculation on both sides. Compare all preceding branches exactly. Compare every Calculation field including intermediate values, evidence, citations and total operations. For machines and wasm require the same IDs and actual usage (calls, transitions or fuel and peak_pages). Require usage within the signed limits and enforce the recipient limits independently. These two sets of ceilings may differ. This exception is specific to checking a delegation. Native replay still compares the recorded transcript exactly.",
+        "computation": "Recompute each contributing defined-rule under the receiving grants and require a trailing Calculation on both sides. Compare all preceding branches exactly. Compare the calculations under rules.resources.delegation.",
         "external": {
           "fields": {
             "predicate": "Claim.predicate",
@@ -232,7 +251,7 @@
     },
     "metrology": {
       "binding": "A defined-rule Argument with a calibration edge is calibrated. Require a predicate program and forbid a report validator. A Claim can bind the exact predicate program via one unqualified evidence-rule edge instead of science-rule. The former precludes a report validator. For either binding require the Argument science-rule to agree. A Claim with science-rule has no built-in interpretation. Copy unqualified science-rule links of the Claim onto the Assessment. Never copy or translate evidence-rule. Both score-only and calibrated applications require a predicate program and exclude report validators. Binding evidence-rule replaces per-argument admission.",
-      "coordinates": "Before executing a calibrated program require exactly one Calibration, its mode and a signed i64 Argument event inside the closed i64 Calibration interval. Require the Claim scope and agreement with every stated mode and event on the Calibration, Claim and Argument. Otherwise fail with calibration out of scope. Require all unqualified edges. Except claim, science-rule and calibration, require each target available with Claim context, agreeing coordinates and every calibration link targeting this same Calibration. Resolve corrections as below. Require each selected replacement unit equal to the original (correction and original units disagree).",
+      "coordinates": "Before executing a calibrated program require exactly one Calibration, its mode and a signed i64 Argument event inside the closed i64 Calibration interval. Require the Claim scope and agreement with every stated mode and event on the Calibration, Claim and Argument. Otherwise fail with calibration out of scope. Require all unqualified edges. Except claim, science-rule and calibration, require each target available with Claim context and every calibration link targeting this same Calibration. Require agreeing coordinates except for an auxiliary signal as defined in rules.observation_binding.coordinates. Resolve corrections as below. Require each selected replacement unit equal to the original (correction and original units disagree).",
       "corrections": [
         "A direct Notice has one calibration edge to that Calibration and one evidence edge to a laboratory Occurrence. Require a nonblank unit, at least one replacement field, nonempty mode, a closed event interval and an admitted \"calibration\" attestation. Apply only within scope, mode and interval. For a foreign Calibration require the identity evidence in rules.calibration_identity.",
         "The laboratory report must match the Notice's scope and unit. Exclude interval, mode, reason, action and unit from the replacement fields. Require exact equality with the laboratory report for EVERY remaining Notice field. Extra report fields are permitted. If present, its calibration edges must include the Calibration, its mode must match the Notice and its interval must cover the event (the whole Notice interval if the event is unknown). Check withdrawals of the Notice, report and signature. Another admitted signature can replace a withdrawn one. For each calibration notice in this evaluation of an argument, assess the report against each admitted input correction once. Reuse this exposure across its complete signature paths. Test withdrawals and availability separately on every candidate path. Retain a correction if any complete witness path survives. If no correction applies, use the original calibration. If corrections apply but none retains a warrant, leave the argument unresolved with error 'no applicable calibration correction retains its warrant'. Otherwise evaluate only the surviving corrections as alternatives under rules.standing. A lost warrant cannot invalidate a separate surviving correction or restore the original calibration."
@@ -242,7 +261,7 @@
         "For certified-hull verify signature, context, unit and registered scores, then nonempty hull. Cite [argument,projection]. Append just the CertifiedHull branch. For a score-only Claim emit certified hull score with computed status. Otherwise emit physical warrant unknown and joint-bound-warrant as in the catalogue. Both checks use [projection,signature] and the task uses only projection. Never infer physical standing from the certified score."
       ],
       "execution": "Run the predicate program once per case selected by rules.metrology.corrections, in ascending notice ID order for corrections. Share the engine, operation meter and source set across runs. Reset ranges and score before each run. Each final truth gives one physical standing. Retain all standings for aggregation and use the common returned value for Calculation or unknown on disagreement. On the first run for a calibrated Argument or Claim binding evidence-rule require every Argument input except claim and science-rule to have empty qualifier, a role actually selected by read, ranges or an observation operand and a target cited from this Argument, otherwise unbound evidence even if the same target was read under another role. On that first run also require each Claim input other than science-rule, evidence-rule, question or plan to bind an actually read operand role and a cited target. For other predicate applications check every recorded operand and every outcome edge on the Argument against the selected roles and actual citations as well. For calibrated Arguments emit scope and exposure once with these targets in link order after all runs. Check operands against the original horizon throughout. Run the already bound entry program at depth zero with no new admission or lookup of the entry definition between cases. Spend again for each executed step and each source read even for an already cited source. The defined-rule check is unknown if any individual standing is unresolved and pass otherwise, even for opposing determinate standings and for score-only Claims. The verdict and check are distinct.",
-      "projection": "For hull disclosure require a replayed complete receipt with one argument. Accept one CertifiedHull branch alone, or a single Measurement with non-null calibration, event and mode followed by Calculation. In the latter case require a passing acquisition policy check on the single release ID and one plan matching all threshold, band and unit fields supplied by the Claim. Require a nonblank unit and at least one valid registered comparison in scores. Bind mode, event, unit, ordered hull and all supplied registered criteria in the signed Projection. Omit readings, guarantees, calibration and physical verdicts. Supply separate score_only and ordinary Claims for each disclosed comparison. Use the same disclosure grant on all records. The recipient separately admits the projection signer. Keep the mapping with source-inventory, target-inventory, source receipt and target projection private.",
+      "projection": "For hull disclosure require a replayed complete receipt with one argument. Accept one CertifiedHull branch alone, or a single Measurement with non-null calibration, event and mode followed by Calculation. In the latter case require a passing acquisition policy check on the single release ID and one plan matching all threshold, band and unit fields supplied by the Claim. Require a nonblank unit and at least one valid registered comparison in scores. Use the field selection paths in rules.disclosure.selection. Take mode, event and hull from original_transcript.branches[0] of the verified Assessment, and unit and the supplied registered criteria from the already checked Claim. Bind these values as direct fields of the signed Projection. Only the registration checks and the projection role allow scoring. An explicit selection keeps the selected-fields role even if it copies exactly the same values. Omit readings, guarantees, calibration and physical verdicts. Supply separate score_only and ordinary Claims for each disclosed comparison. The recipient separately admits the projection signer. Keep the mapping with source-inventory, target-inventory, source receipt and target projection private.",
       "receipt": "A Claim with Boolean score_only true has null result and requires a score instruction in every predicate run. After each such run emit the forecast score check with recorded score and all plan IDs. Buffer the following branch per run and append the buffered branches on successful finish, before the defined-rule check and Calculation. Immediate diagnostic branches and checks retain execution order. With ranges emit Measurement with original calibration ID and mode, Argument event, Claim unit, correction ID as notice or null, final physical standing, intervals, hull, joint, and score (not_applicable if absent). Without calibration emit explicit null for calibration, event, mode and notice. Without ranges but with score emit Score with the Argument ID as argument, predicate as criterion, correction as condition, score, and result equal to null if score_only else the run standing. With neither, emit Review only for an active correction. Encode endpoints as signed 128-bit JSON integers.",
       "scores": {
         "above": "pass if hull.low > Claim.threshold (i64), else fail",
@@ -260,7 +279,7 @@
     },
     "policy": {
       "fields": "A Policy uses research-policy as scope. Interpret only the selected interfaces. Unknown fields never grant authority. keys maps literal role names to sets encoded as arrays of distinct lowercase hex Ed25519 public keys. Reject repeated members when reading any policy key set, required or scientific test set, or source_required_for. Independent roles and scopes may share the same key. A required keys lookup with absent or malformed map gives missing keys or invalid keys respectively. No key is trusted implicitly. Use rules.signed_tests for rules and source_required_for. Require nonblank predicates in source_required_for. Every optional science requirement defaults to false. See rules.resources.policy and rules.query.freshness.",
-      "links": "Each capability grants only its own role. Use the role strings in generated.capabilities.science. Definition, argument, mapping, selector, relation and auditor grants require unique record targets within the role and empty qualifiers. Selectors, relations, auditors, machines and Wasm programs also require independent definition grants. Apply the specific qualifier format for machines and Wasm. Preserve other policy inputs for the corresponding interfaces.",
+      "links": "Each capability grants only its own role. Use the role strings in generated.capabilities.science. Definition, argument, checker, mapping, selector, relation and auditor grants require unique record targets within the role and empty qualifiers. Checkers, selectors, relations, auditors, machines and Wasm programs also require independent definition grants. Apply the specific qualifier format for machines and Wasm. Preserve other policy inputs for the corresponding interfaces.",
       "schema": "Use PolicyFields for all recognized fields. The writer schemas specify complete values for selected interfaces. At assessment apply the corresponding field rules only when consulted. An otherwise well-encoded Policy remains transportable even when an interface fails. In particular malformed rules give an argument error only when using signed-tests. Interpret foreign_calibration_keys by source scope, input_correction_keys by Notice scope then exact source ID, and keys by role string."
     },
     "receipt": {
@@ -357,6 +376,29 @@
             "status": "{score}"
           }
         ],
+        "checker": [
+          {
+            "basis": "reproduced the registered contribution",
+            "inputs": [
+              "argument",
+              "checker"
+            ],
+            "status": "pass"
+          }
+        ],
+        "criterion witness": [
+          {
+            "basis": "verified the signed criterion and its typed input",
+            "inputs": [
+              "argument",
+              "checker",
+              "assessment",
+              "signature",
+              "occurrence"
+            ],
+            "status": "pass"
+          }
+        ],
         "defined-rule": [
           {
             "basis": "evaluated the admitted rule on reported inputs",
@@ -404,6 +446,18 @@
             ],
             "status": "unknown",
             "task": "check"
+          }
+        ],
+        "delegated interpretation": [
+          {
+            "basis": "verified the assessor signature on the selected receipt",
+            "inputs": [
+              "derivation",
+              "receipt",
+              "signature",
+              "selection"
+            ],
+            "status": "pass"
           }
         ],
         "delegated report": [
@@ -880,14 +934,6 @@
             "task": "check"
           },
           {
-            "basis": "ambiguous parent",
-            "inputs": [
-              "child"
-            ],
-            "status": "unknown",
-            "task": "check"
-          },
-          {
             "basis": "invalid parent",
             "inputs": [
               "child",
@@ -1110,21 +1156,10 @@
             "$ref": "#/$defs/Id"
           },
           "reassessed_from": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "selected_arguments": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "target": {
             "$ref": "#/$defs/Id"
@@ -1141,16 +1176,10 @@
         "type": "object"
       },
       "AssessmentStatus": {
-        "oneOf": [
-          {
-            "const": "external"
-          },
-          {
-            "const": "native"
-          },
-          {
-            "const": "invalid_native"
-          }
+        "enum": [
+          "external",
+          "native",
+          "invalid_native"
         ]
       },
       "Diagnostic": {
@@ -1173,6 +1202,89 @@
           }
         },
         "type": "object"
+      },
+      "DisclosureField": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "items": {
+              "$ref": "#/$defs/FieldPart"
+            },
+            "maxItems": 127,
+            "minItems": 1,
+            "prefixItems": [
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "source": {
+            "$ref": "#/$defs/DisclosureSource"
+          }
+        },
+        "required": [
+          "source",
+          "path"
+        ],
+        "type": "object"
+      },
+      "DisclosureSelection": {
+        "additionalProperties": false,
+        "properties": {
+          "fields": {
+            "additionalProperties": {
+              "$ref": "#/$defs/DisclosureField"
+            },
+            "maxProperties": 1024,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "preserves": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Preservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "scope",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "DisclosureSource": {
+        "oneOf": [
+          {
+            "const": "receipt"
+          },
+          {
+            "const": "claim"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "dependency": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "dependency"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "MeasurementInterval": {
         "items": {
@@ -1289,42 +1401,38 @@
         },
         "type": "object"
       },
-      "ProjectionError": {
-        "oneOf": [
-          {
-            "const": "projection_output_busy"
+      "Preservation": {
+        "additionalProperties": false,
+        "properties": {
+          "interpretation": {
+            "$ref": "#/$defs/Id"
           },
-          {
-            "const": "projection_output_exists"
-          },
-          {
-            "const": "projection_publication_pending"
+          "method": {
+            "$ref": "#/$defs/Id"
           }
+        },
+        "required": [
+          "interpretation",
+          "method"
+        ],
+        "type": "object"
+      },
+      "ProjectionError": {
+        "enum": [
+          "projection_output_busy",
+          "projection_output_exists",
+          "projection_publication_pending"
         ]
       },
       "QuestionCoverageReason": {
-        "oneOf": [
-          {
-            "const": "candidate_budget"
-          },
-          {
-            "const": "record_budget"
-          },
-          {
-            "const": "dependency_budget"
-          },
-          {
-            "const": "byte_budget"
-          },
-          {
-            "const": "unavailable_record"
-          },
-          {
-            "const": "unavailable_input"
-          },
-          {
-            "const": "relation_unknown"
-          }
+        "enum": [
+          "candidate_budget",
+          "record_budget",
+          "dependency_budget",
+          "byte_budget",
+          "unavailable_record",
+          "unavailable_input",
+          "relation_unknown"
         ]
       },
       "QuestionRecord": {
@@ -1351,14 +1459,7 @@
             ]
           },
           "authored_text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "carried_open_tasks": {
             "anyOf": [
@@ -1381,14 +1482,7 @@
             ]
           },
           "execution_status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "id": {
             "$ref": "#/$defs/Id"
@@ -1419,11 +1513,7 @@
             "type": "array"
           },
           "open_checks": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "open_tasks": {
             "anyOf": [
@@ -1442,14 +1532,7 @@
             "type": "array"
           },
           "reported_standing": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "scope": {
             "type": "string"
@@ -1468,20 +1551,10 @@
             ]
           },
           "text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "visible_reassessments": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           }
         },
         "required": [
@@ -1511,14 +1584,7 @@
             "type": "boolean"
           },
           "policy": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "question": {
             "$ref": "#/$defs/Id"
@@ -1529,6 +1595,16 @@
             },
             "type": "array"
           },
+          "relation_operations": {
+            "$ref": "#/$defs/NullableSize"
+          },
+          "relation_problems": {
+            "items": {
+              "$ref": "#/$defs/ProblemCode"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
           "relations": {
             "items": {
               "$ref": "#/$defs/RelationMatch"
@@ -1537,21 +1613,10 @@
             "uniqueItems": true
           },
           "unavailable_inputs": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "unscanned_records_from": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           }
         },
         "required": [
@@ -1565,16 +1630,10 @@
         "type": "object"
       },
       "ReadStatus": {
-        "oneOf": [
-          {
-            "const": "readable"
-          },
-          {
-            "const": "unexamined"
-          },
-          {
-            "const": "unavailable"
-          }
+        "enum": [
+          "readable",
+          "unexamined",
+          "unavailable"
         ]
       },
       "Reassessment": {
@@ -1608,14 +1667,7 @@
             "$ref": "#/$defs/Id"
           },
           "previous_standing": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "receipt": {
             "$ref": "#/$defs/Receipt"
@@ -1639,11 +1691,7 @@
         "additionalProperties": false,
         "properties": {
           "applicable_notices": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "argument_evidence": {
             "items": {
@@ -1664,18 +1712,10 @@
             "type": "array"
           },
           "dependencies": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "frontier": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "horizon_complete": {
             "type": "boolean"
@@ -1710,14 +1750,7 @@
             "$ref": "#/$defs/OpenTasks"
           },
           "result": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "synthesis": {
             "anyOf": [
@@ -1731,11 +1764,7 @@
           },
           "synthesis_frontier": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/$defs/Id"
-              },
-              "type": "array",
-              "uniqueItems": true
+              "$ref": "#/$defs/IdSet"
             },
             "propertyNames": {
               "$ref": "#/$defs/Id"
@@ -1743,21 +1772,10 @@
             "type": "object"
           },
           "unscanned_records_from": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "visible_notices": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -1780,14 +1798,7 @@
             "additionalProperties": false,
             "properties": {
               "calibration": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Id"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableId"
               },
               "event": {
                 "anyOf": [
@@ -1812,24 +1823,10 @@
                 "$ref": "#/$defs/MeasurementInterval"
               },
               "mode": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "notice": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Id"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableId"
               },
               "physical": {
                 "$ref": "#/$defs/Standing"
@@ -1862,27 +1859,13 @@
                 "$ref": "#/$defs/Id"
               },
               "condition": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Id"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableId"
               },
               "criterion": {
                 "type": "string"
               },
               "result": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Standing"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableStanding"
               },
               "score": {
                 "$ref": "#/$defs/Status"
@@ -1944,14 +1927,7 @@
                 "$ref": "#/$defs/Id"
               },
               "conditional_result": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Standing"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableStanding"
               },
               "reports": {
                 "anyOf": [
@@ -1989,14 +1965,7 @@
             "additionalProperties": false,
             "properties": {
               "condition": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Id"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableId"
               },
               "report": {
                 "$ref": "#/$defs/Report"
@@ -2049,14 +2018,7 @@
             "type": "boolean"
           },
           "recorded_standing": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "replayed": {
             "$ref": "#/$defs/Receipt"
@@ -2203,11 +2165,7 @@
             "type": "string"
           },
           "required": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "role": {
             "type": "string"

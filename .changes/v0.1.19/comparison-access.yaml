@@ -1,0 +1,4 @@
+kind: change
+body: Ordinary fields named criterion_met, rule, method or execution no longer block a separately granted use. The links that bind a comparison, plan generation or signed procedure report keep those results read-only on reissue.
+custom:
+  area: Evidence access

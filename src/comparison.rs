@@ -1,37 +1,138 @@
-//! Registered studies share one signed log, exposure checks and recipient policy.
+//! A sealed program registration can bind either signed named inputs or a
+//! protected observation log. Only the latter establishes experimental controls.
+use crate::prelude::*;
 use crate::{
-    profile::{Document, Kind, Link, PublicKey, link},
+    execution::{Costs, charge},
+    profile::{PublicKey, link, qualified_link},
     science::{self, MAX_ITEMS, Problem, label as name},
     store::{Archive, InventoryReader, ReadBudget, Snapshot},
-    wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use anyhow::Error;
+use serde_json::Value;
+
+pub const TRIGGER: &str = "trigger";
+
+impl Document {
+    /// Each executable condition has an explanation on the same immutable plan.
+    pub(crate) fn triggers(&self) -> Result<BTreeMap<&str, Id>> {
+        ensure!(self.kind == Kind::Plan, Problem::Invalid);
+        let mut rules = BTreeMap::new();
+        for edge in self.links(TRIGGER) {
+            let field = edge.qualifier.as_str();
+            ensure!(
+                name(field)
+                    && self.text_field(field).is_some_and(|s| !s.trim().is_empty())
+                    && edge.target.is_record()
+                    && rules.insert(field, edge.target).is_none(),
+                Problem::Invalid
+            );
+        }
+        ensure!(rules.len() <= MAX_ITEMS, Problem::Limit);
+        Ok(rules)
+    }
+}
 
 pub const DEFINED_STUDY: &str = "defined-study";
+pub const EVIDENCE_COMPARISON: &str = "evidence-comparison";
+
+/// The recipient selects the required guarantees independently of the sender.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum ComparisonRule {
+    DefinedStudy,
+    EvidenceComparison,
+}
+
+pub(crate) struct Registration {
+    pub method: Id,
+    pub check: Option<Id>,
+    pub criterion: Option<Id>,
+    pub budget: usize,
+}
+
+impl Registration {
+    /// The programs fetched from the sealed horizon are exactly those cited in the result.
+    pub(crate) fn programs(&self) -> impl Iterator<Item = (&'static str, Id)> {
+        std::iter::once(("comparison", self.method))
+            .chain(self.check.map(|id| ("study-check", id)))
+            .chain(self.criterion.map(|id| ("criterion", id)))
+    }
+}
+
+impl ComparisonRule {
+    fn profile(self) -> (&'static str, &'static str) {
+        match self {
+            Self::DefinedStudy => (DEFINED_STUDY, "trial-controller"),
+            Self::EvidenceComparison => (EVIDENCE_COMPARISON, "comparison-witness"),
+        }
+    }
+
+    /// Both rules pin one comparison and one horizon. Only a defined study
+    /// registers a task schedule, and only the general rule takes named inputs.
+    fn registration(self, plan: &Document, report: &Document) -> Result<Registration> {
+        use TrialRejection::TrialProtocolMismatch;
+        let study = self == Self::DefinedStudy;
+        let plan_links = plan.inputs.iter().all(|edge| match edge.role.as_str() {
+            "comparison" | "study-check" | "criterion" => edge.qualifier.is_empty(),
+            "arm" => study && name(&edge.qualifier),
+            TRIGGER => study && matches!(edge.qualifier.as_str(), "use_range" | "reassess_when"),
+            "protected" | "question" | "source-input" | "strategy" | "previous-step" => {
+                study && edge.qualifier.is_empty()
+            }
+            _ => false,
+        });
+        let evidence = report.inputs.iter().all(|edge| match edge.role.as_str() {
+            "plan" | "sealed-head" => true, // already checked as single, unqualified links
+            "input" => !study && name(&edge.qualifier),
+            "source-input" => study && edge.qualifier.is_empty(),
+            _ => false,
+        });
+        let design = plan.fields.keys().all(|k| match k.as_str() {
+            "rule" | "comparison_budget" | "design" => true,
+            "independent_roles" | "limits" | "use_range" | "reassess_when" | "schedule" => study,
+            _ => false,
+        });
+        let readings = report.fields.keys().all(|k| match k.as_str() {
+            "concealed_until_test" | "previous_exposures" | "observations" => study,
+            _ => false,
+        });
+        ensure!(
+            plan_links
+                && evidence
+                && design
+                && readings
+                && plan.optional("strategy").is_ok()
+                && plan.optional("previous-step").is_ok()
+                && (!plan.has_role("previous-step") || plan.has_role("strategy")),
+            TrialProtocolMismatch
+        );
+        Ok(Registration {
+            method: plan.one("comparison").context(TrialProtocolMismatch)?,
+            check: plan
+                .optional("study-check")
+                .context(TrialProtocolMismatch)?,
+            criterion: plan.optional("criterion").context(TrialProtocolMismatch)?,
+            budget: plan
+                .field("comparison_budget")
+                .context(TrialProtocolMismatch)?,
+        })
+    }
+}
 
 pub(crate) fn is_trial_result(report: &Document) -> Result<bool> {
-    let metric = report.fields.contains_key("criterion_met");
-    let registered = report.text_field("rule") == Some(DEFINED_STUDY);
-    if !metric && !registered && report.roles("assessment-evidence").next().is_none() {
+    // Either binding also protects a damaged or relabeled reissue.
+    if !(report.has_role("assessment-evidence")
+        || report.has_role("comparison") && report.has_role("signature"))
+    {
         return Ok(false);
     }
-    ensure!(registered, "unsupported comparison rule");
-    for role in [
-        "plan",
-        "policy",
-        "comparison",
-        "protected",
-        "signature",
-        "assessment-evidence",
-    ] {
-        report.one(role)?;
-    }
-    if !metric {
-        report.one("study-check")?;
-    }
+    ensure!(
+        matches!(
+            report.text_field("rule"),
+            Some(DEFINED_STUDY | EVIDENCE_COMPARISON)
+        ),
+        "unsupported comparison rule"
+    );
     Ok(true)
 }
 
@@ -71,9 +172,8 @@ pub enum TrialRejection {
     InvalidStudySelection,
 }
 
-crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Comparison {
         pub plan: Id,
         pub sealed_head: Id,
@@ -81,25 +181,21 @@ crate::profile::unique_json::json_object! {
         pub signature: Id,
     }
 }
-type Resources = BTreeMap<String, u64>;
+
+pub(crate) enum Observations<'a> {
+    Named(&'a Document),
+    Controlled(Study<'a>),
+}
 
 #[derive(Serialize)]
 pub(crate) struct Study<'a> {
     design: &'a Value,
-    pub arms: &'a BTreeMap<&'a str, Id>,
-    limits: BTreeMap<&'a str, Resources>,
+    pub arms: BTreeMap<&'a str, Id>,
+    limits: BTreeMap<&'a str, Costs>,
     tasks: Vec<Id>,
     pub observations: &'a [Value],
     #[serde(skip)]
     pub schedule: Option<BTreeMap<&'a str, usize>>,
-    #[serde(skip)]
-    pub comparison: Id,
-    #[serde(skip)]
-    pub check: Option<Id>,
-    #[serde(skip)]
-    pub criterion: Option<Id>,
-    #[serde(skip)]
-    pub budget: usize,
 }
 
 #[derive(Deserialize)]
@@ -108,41 +204,44 @@ struct Observation<'a> {
     id: &'a str,
     task: Id,
     arm: &'a str,
-    costs: Resources,
+    costs: Costs,
     #[serde(rename = "value")]
     _value: serde::de::IgnoredAny,
 }
 
-crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
     struct Choice {
         selected: Vec<String>,
-        #[serde(deserialize_with = "crate::profile::unique_json::value")]
+        #[serde(deserialize_with = "unique_json::value")]
         result: Value,
     }
 }
 
 impl<'a> Study<'a> {
     /// Check every reported cost, including rows the chosen program may ignore.
-    fn validate(&self, held: &BTreeSet<Id>) -> Result<(usize, BTreeSet<&'a str>)> {
+    fn validate(
+        &self,
+        held: &IdSet,
+        budget: usize,
+        work: &mut TrialWork,
+    ) -> Result<(usize, BTreeMap<&'a str, Id>)> {
         use TrialRejection::*;
         let rows = self.observations;
         let mut remaining = self.limits.clone();
         ensure!(!rows.is_empty(), IncompleteStudy);
         ensure!(
-            rows.len() <= self.budget && self.budget <= crate::evaluation::MAX_EVALUATION_STEPS,
+            rows.len() <= budget && budget <= crate::evaluation::MAX_EVALUATION_STEPS,
             Problem::Limit
         );
-        if let Some(order) = &self.schedule {
-            ensure!(
-                self.tasks.len().checked_mul(order.len()) == Some(rows.len()),
-                IncompletePairedResults
-            );
-        }
+        ensure!(
+            self.schedule
+                .as_ref()
+                .is_none_or(|order| self.tasks.len().checked_mul(order.len()) == Some(rows.len())),
+            IncompletePairedResults
+        );
         let mut ids = BTreeSet::new();
         let mut tested = BTreeSet::new();
-        let mut seen = BTreeSet::new();
+        let mut observed = BTreeMap::new();
         for (index, row) in rows.iter().enumerate() {
             ensure!(row.is_object(), InvalidStudyObservation { index });
             let entry = Observation::deserialize(row).context(InvalidStudyObservation { index })?;
@@ -164,125 +263,266 @@ impl<'a> Study<'a> {
                     }
                 );
             }
-            seen.insert(entry.arm);
+            observed.insert(entry.arm, self.arms[entry.arm]);
             tested.insert(entry.task);
-            ensure!(available.keys().eq(entry.costs.keys()), TrialBudgetMismatch);
-            for (left, cost) in available.values_mut().zip(entry.costs.into_values()) {
-                *left = left.checked_sub(cost).context(TrialBudgetMismatch)?;
+            charge(available, &entry.costs).context(TrialBudgetMismatch)?;
+            if work.control.is_some() {
+                let (n, costs) = work.reported.entry(entry.arm.to_owned()).or_default();
+                *n += 1;
+                for (unit, amount) in entry.costs {
+                    // The preceding subtraction bounds the sum by the arm's limit.
+                    *costs.entry(unit).or_default() += amount;
+                }
             }
         }
-        if self.schedule.is_some() {
-            ensure!(
-                remaining
-                    .values()
-                    .all(|resources| resources.values().all(|n| *n == 0)),
-                TrialBudgetMismatch
-            );
-        }
-        Ok((tested.len(), seen))
+        ensure!(
+            self.schedule.is_none()
+                || remaining
+                    .into_values()
+                    .flat_map(Costs::into_values)
+                    .all(|n| n == 0),
+            TrialBudgetMismatch
+        );
+        Ok((tested.len(), observed))
     }
 }
 
 impl Archive {
     /// Verify the precommitment and evaluate its registered programs using
     /// the recipient's own policy and independently pinned controller keys.
-    pub fn compare_with_policy(
+    /// Require the exact rule on the sealed plan. A general comparison makes
+    /// no assertion of concealment, independence or equal resource use.
+    pub fn compare_registered(
         &self,
         view: &Snapshot,
         request: &Comparison,
         keys: &BTreeSet<PublicKey>,
         policy: Id,
+        rule: ComparisonRule,
     ) -> Result<Id> {
-        self.with_read_view(|| self.evaluate_study(view, request, keys, policy))
+        let current = InventoryReader::materialized(self, view);
+        self.with_read_view(|| {
+            let sealed = current
+                .committed_cut(request.sealed_head)
+                .context(TrialRejection::InvalidPrecommitment)?;
+            let mut work = TrialWork {
+                left: usize::MAX,
+                bytes: ReadBudget::standard(),
+                control: None,
+                protected: IdSet::new(),
+                reported: BTreeMap::new(),
+            };
+            let (mut result, calculation) =
+                current.comparison(request, &sealed, keys, (policy, None), rule, &mut work)?;
+            result
+                .fields
+                .insert("calculation".into(), serde_json::to_value(calculation)?);
+            current.deposit_derived(&result, &mut work.bytes, Some(&sealed))
+        })
+    }
+}
+
+/// A standalone comparison has its own registered work budget. A comparison
+/// within a research chain also shares all outer scan and read allowances.
+pub(crate) struct TrialWork {
+    pub left: usize,
+    pub bytes: ReadBudget,
+    control: Option<ReadBudget>,
+    pub protected: IdSet,
+    pub reported: BTreeMap<String, (usize, Costs)>,
+}
+
+impl TrialWork {
+    pub(crate) fn bounded(left: usize, bytes: &ReadBudget) -> Self {
+        Self {
+            left,
+            bytes: bytes.shared_allowance(),
+            control: Some(bytes.shared_allowance()),
+            protected: IdSet::new(),
+            reported: BTreeMap::new(),
+        }
     }
 
-    fn evaluate_study(
+    pub(crate) fn charge(&mut self, n: usize) -> Result<()> {
+        self.left = self.left.checked_sub(n).context(Problem::Budget)?;
+        Ok(())
+    }
+
+    fn read(&mut self, view: &InventoryReader<'_>, id: Id) -> Result<Document> {
+        self.charge(1)?;
+        match &mut self.control {
+            Some(bytes) => view.read_bounded(id, bytes),
+            None => view.read(id),
+        }
+    }
+
+    fn walk(&mut self, view: &InventoryReader<'_>, roots: &[Id]) -> Result<crate::store::Closure> {
+        let Some(bytes) = &mut self.control else {
+            return Ok(view.evidence_walk(roots, view.member_count()));
+        };
+        let walk = view.walk_sources(
+            roots,
+            self.left,
+            crate::store::AccessUse::Purpose("read"),
+            Some(bytes),
+            |_| false,
+            |_, _, _| Ok(()),
+        )?;
+        self.charge(walk.visited.len())?;
+        ensure!(
+            !walk
+                .frontier
+                .values()
+                .any(|g| g.contains(&crate::store::DependencyGap::StepBudget)),
+            Problem::Budget
+        );
+        Ok(walk)
+    }
+}
+
+impl InventoryReader<'_> {
+    /// Check the exact same registration, witness, comparison and selection
+    /// for deposition and for a replay inside a decision.
+    pub(crate) fn comparison(
         &self,
-        view: &Snapshot,
         request: &Comparison,
+        sealed: &Snapshot,
         keys: &BTreeSet<PublicKey>,
-        policy: Id,
-    ) -> Result<Id> {
+        (policy, grants): (Id, Option<science::Policies<'_>>),
+        rule: ComparisonRule,
+        work: &mut TrialWork,
+    ) -> Result<(Document, science::Calculation)> {
         use TrialRejection::*;
-        let inventory = InventoryReader::materialized(self, view);
-        let sealed = inventory
-            .study_cut(request.sealed_head)
-            .context(InvalidPrecommitment)?;
+        let (profile, witness) = rule.profile();
         ensure!(
             sealed.objects.contains(&request.plan)
-                && sealed.objects.is_subset(&view.objects)
                 && !sealed.objects.contains(&request.observation)
                 && !sealed.objects.contains(&request.signature),
             InvalidPrecommitment
         );
-        let before = InventoryReader::materialized(self, &sealed);
-        let plan = before.read(request.plan).context(InvalidPrecommitment)?;
-        let report = inventory
-            .read(request.observation)
+        let before = InventoryReader::materialized(self.archive, sealed);
+        let plan = work
+            .read(&before, request.plan)
+            .context(InvalidPrecommitment)?;
+        // An investigation binds every declared premise of its plan. A
+        // later report cannot supply missing instructions retroactively.
+        if work.control.is_some() {
+            ensure!(
+                work.walk(&before, &[request.plan])?.frontier.is_empty(),
+                InvalidPrecommitment
+            );
+        }
+        let report = work
+            .read(self, request.observation)
             .context(TrialProtocolMismatch)?;
         ensure!(
             plan.kind == Kind::Plan
-                && plan.text_field("rule") == Some(DEFINED_STUDY)
+                && plan.text_field("rule") == Some(profile)
                 && report.kind == Kind::Occurrence
-                && report.one("plan").ok() == Some(request.plan)
-                && report.one("sealed-head").ok() == Some(request.sealed_head)
-                && report.same_context(&plan)
-                && report.inputs.iter().all(|e| matches!(
-                    e.role.as_str(),
-                    "sealed-head" | "plan" | "source-input"
-                ) && e.qualifier.is_empty())
-                && report.fields.keys().all(|k| matches!(
-                    k.as_str(),
-                    "concealed_until_test" | "previous_exposures" | "observations"
-                ))
-                && plan.inputs.iter().all(|e| match e.role.as_str() {
-                    "arm" => name(&e.qualifier),
-                    "protected" | "study-check" | "criterion" | "comparison" | "question"
-                    | "source-input" => e.qualifier.is_empty(),
-                    _ => false,
-                })
-                && plan.fields.keys().all(|k| matches!(
-                    k.as_str(),
-                    "rule"
-                        | "independent_roles"
-                        | "limits"
-                        | "comparison_budget"
-                        | "design"
-                        | "use_range"
-                        | "reassess_when"
-                        | "schedule"
-                )),
+                && report.unqualified("plan").ok().flatten() == Some(request.plan)
+                && report.unqualified("sealed-head").ok().flatten() == Some(request.sealed_head)
+                && report.same_context(&plan),
             TrialProtocolMismatch
         );
-        let signer = inventory
-            .read(request.signature)
+        let signer = work
+            .read(self, request.signature)
             .context(UntrustedTrialController)?
-            .attested_by(
-                request.observation,
-                &plan.scope,
-                "trial-controller",
-                Some(keys),
-            )
+            .attested_by(request.observation, &plan.scope, witness, Some(keys))
             .context(UntrustedTrialController)?;
-        let protected = plan.one("protected").context(InvalidTrialManifest)?;
-        let manifest = before.read(protected).context(InvalidTrialManifest)?;
-        let tasks = manifest.roles("task").collect::<Vec<_>>();
-        let held = tasks.iter().copied().collect::<BTreeSet<_>>();
-        ensure!(
-            manifest.kind == Kind::Manifest && !held.is_empty() && held.len() == tasks.len(),
-            InvalidTrialManifest
+        let registration = rule.registration(&plan, &report)?;
+        let mut links = vec![
+            link("plan", request.plan),
+            link("assessment-evidence", request.observation),
+            link("signature", request.signature),
+            link("policy", policy),
+        ];
+        let mut fields = json!({"rule":profile});
+        let (observations, mut observed) = if rule == ComparisonRule::DefinedStudy {
+            let protected = plan.one("protected").context(InvalidTrialManifest)?;
+            links.push(link("protected", protected));
+            let manifest = work
+                .read(&before, protected)
+                .context(InvalidTrialManifest)?;
+            let tasks = manifest.roles("task").collect::<Vec<_>>();
+            let held = tasks.iter().copied().collect::<BTreeSet<_>>();
+            ensure!(
+                manifest.kind == Kind::Manifest && !held.is_empty() && held.len() == tasks.len(),
+                InvalidTrialManifest
+            );
+            let (data, roles) = before.study(&plan, &report, signer, tasks, &held, work)?;
+            work.charge(data.observations.len())?;
+            let (tested, arms) = data.validate(&held, registration.budget, work)?;
+            fields["registered"] = json!(data.tasks.len());
+            fields["tested"] = json!(tested);
+            fields["observations"] = json!(data.observations.len());
+            fields["independent_roles"] = json!(roles);
+            for key in ["use_range", "reassess_when"] {
+                fields[key] = plan.fields[key].clone();
+            }
+            (Observations::Controlled(data), arms)
+        } else {
+            (Observations::Named(&report), BTreeMap::new())
+        };
+        links.extend(registration.programs().map(|(role, id)| link(role, id)));
+        links.extend(plan.links(TRIGGER).cloned());
+        links.extend(
+            plan.links("strategy")
+                .chain(plan.links("previous-step"))
+                .cloned(),
         );
+        let local;
+        let grants = if let Some(policy) = grants {
+            policy
+        } else {
+            local = self
+                .read_bounded(policy, &mut work.bytes)
+                .context(Problem::Unavailable(policy))?;
+            science::Policies {
+                receiver: &local,
+                issuer: None,
+            }
+        };
+        let (calculation, output) =
+            registration.compare(&before, self, grants, &plan, observations, work)?;
+        if let Some(value) = output {
+            if value.is_boolean() || value.is_null() {
+                fields["criterion_met"] = value;
+            } else {
+                let choice = Choice::deserialize(value).context(InvalidStudySelection)?;
+                for label in choice.selected {
+                    let id = observed
+                        .remove(label.as_str())
+                        .context(InvalidStudySelection)?;
+                    links.push(qualified_link("selected", label, id));
+                }
+                fields["result"] = choice.result;
+            }
+        }
+        let result = Document::new(Kind::Derivation, &plan.subject, &plan.scope, fields, links)?;
+        Ok((result, calculation))
+    }
+
+    fn study<'a>(
+        &self,
+        plan: &'a Document,
+        report: &'a Document,
+        signer: PublicKey,
+        tasks: Vec<Id>,
+        held: &IdSet,
+        work: &mut TrialWork,
+    ) -> Result<(Study<'a>, BTreeSet<String>)> {
+        use TrialRejection::*;
         let mut arms = BTreeMap::new();
-        let mut unique = BTreeSet::new();
-        for edge in plan.inputs.iter().filter(|e| e.role == "arm") {
+        let mut profiles = BTreeSet::new();
+        for edge in plan.links("arm") {
             ensure!(
                 arms.insert(edge.qualifier.as_str(), edge.target).is_none()
-                    && unique.insert(edge.target),
+                    && profiles.insert(edge.target),
                 TrialProtocolMismatch
             );
         }
         ensure!((1..=MAX_ITEMS).contains(&arms.len()), Problem::Limit);
-        let roles = before.check_trial_independence(&plan, signer, &arms, &held)?;
+        let roles = self.check_trial_independence(plan, signer, &arms, held, work)?;
         ensure!(
             report.field::<bool>("concealed_until_test").ok() == Some(true)
                 && report.field::<u64>("previous_exposures").ok() == Some(0),
@@ -294,47 +534,26 @@ impl Archive {
                 EmptyComparisonField(field)
             );
         }
-        let caps: BTreeMap<&str, Resources> = plan.field("limits").context(TrialBudgetMismatch)?;
-        let schedule = plan
-            .fields
-            .get("schedule")
-            .map(Vec::<&str>::deserialize)
-            .transpose()
+        let limits: BTreeMap<&str, Costs> = plan.field("limits").context(TrialBudgetMismatch)?;
+        let labels = plan
+            .optional_field::<Vec<&str>>("schedule")
             .context(TrialPairingMismatch)?;
-        let comparison = plan.one("comparison").context(TrialProtocolMismatch)?;
-        let check = plan
-            .optional("study-check")
-            .context(TrialProtocolMismatch)?;
-        let criterion = plan.optional("criterion").context(TrialProtocolMismatch)?;
-        let mut links = vec![
-            link("plan", request.plan),
-            link("assessment-evidence", request.observation),
-            link("signature", request.signature),
-            link("policy", policy),
-            link("protected", protected),
-            link("comparison", comparison),
-        ];
-        links.extend(check.map(|id| link("study-check", id)));
-        links.extend(criterion.map(|id| link("criterion", id)));
-        let rows = report
+        let observations = report
             .fields
             .get("observations")
             .and_then(Value::as_array)
             .context(IncompleteStudy)?;
         let design = plan.fields.get("design").context(TrialProtocolMismatch)?;
-        let budget = plan
-            .field("comparison_budget")
-            .context(TrialProtocolMismatch)?;
         ensure!(
-            arms.keys().eq(caps.keys())
-                && caps
+            arms.keys().eq(limits.keys())
+                && limits
                     .values()
                     .all(|m| !m.is_empty() && m.keys().all(|k| name(k))),
             TrialBudgetMismatch
         );
         // A schedule commits to one column per arm and exact resource use.
         // Check the signed rows and bind both programs against the same columns.
-        let schedule = if let Some(labels) = schedule {
+        let schedule = if let Some(labels) = labels {
             ensure!(labels.len() == arms.len(), TrialPairingMismatch);
             let columns: BTreeMap<_, _> = labels.into_iter().zip(0..).collect();
             ensure!(columns.keys().eq(arms.keys()), TrialPairingMismatch);
@@ -342,131 +561,99 @@ impl Archive {
         } else {
             None
         };
-        let data = Study {
-            design,
-            arms: &arms,
-            limits: caps,
-            tasks,
-            observations: rows,
-            schedule,
-            comparison,
-            check,
-            criterion,
-            budget,
-        };
-        let (tested, mut seen) = data.validate(&held)?;
-        let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
-        let grants = inventory
-            .read_bounded(policy, &mut bytes)
-            .context(Problem::Unavailable(policy))?;
-        let (calculation, output) =
-            science::compare_study(&before, &grants, &plan, data, &mut bytes)?;
-        let mut fields = json!({
-            "rule":DEFINED_STUDY, "registered":held.len(),"tested":tested,"observations":rows.len(),
-            "use_range":plan.fields["use_range"],"reassess_when":plan.fields["reassess_when"],
-            "independent_roles":roles,"calculation":calculation,
-        });
-        if let Value::Bool(accepted) = output {
-            fields["criterion_met"] = json!(accepted);
-        } else {
-            let choice = Choice::deserialize(output).context(InvalidStudySelection)?;
-            for label in &choice.selected {
-                ensure!(seen.remove(label.as_str()), InvalidStudySelection);
-                links.push(Link {
-                    role: "selected".into(),
-                    target: arms[label.as_str()],
-                    qualifier: label.clone(),
-                });
-            }
-            fields["result"] = choice.result;
-        }
-        let result = Document::new(Kind::Derivation, &plan.subject, &plan.scope, fields, links)?;
-        inventory.deposit_derived(&result, &mut bytes, Some(&sealed))
+        Ok((
+            Study {
+                design,
+                arms,
+                limits,
+                tasks,
+                observations,
+                schedule,
+            },
+            roles,
+        ))
     }
-}
 
-impl InventoryReader<'_> {
+    fn responsible(&self, item: &Document, work: &mut TrialWork) -> Result<PublicKey> {
+        let id = item.one("responsible")?;
+        let bytes = match &mut work.control {
+            Some(bytes) => self.resolve_bounded(id, bytes)?,
+            None => self.resolve(id)?.0,
+        };
+        PublicKey::canonical(std::str::from_utf8(&bytes)?)
+    }
+
     fn check_trial_independence(
         &self,
         plan: &Document,
         signer: PublicKey,
         arms: &BTreeMap<&str, Id>,
-        held: &BTreeSet<Id>,
+        held: &IdSet,
+        work: &mut TrialWork,
     ) -> Result<BTreeSet<String>> {
         use TrialRejection::*;
-        for &id in arms.values() {
-            let item = self.read(id).context(TrialProtocolMismatch)?;
+        let mut roots: Vec<_> = arms.values().copied().collect();
+        for &id in &roots {
+            let item = work.read(self, id).context(TrialProtocolMismatch)?;
             ensure!(
                 item.kind == Kind::Profile && item.scope == science::SCOPE,
                 TrialProtocolMismatch
             );
-            let responsible = item
-                .one("responsible")
-                .context(TrialControlNotIndependent)?;
-            let key = self
-                .resolve(responsible)
-                .context(TrialControlNotIndependent)?
-                .0;
-            let owner = std::str::from_utf8(&key)
-                .ok()
-                .and_then(|s| PublicKey::canonical(s).ok())
+            let owner = self
+                .responsible(&item, work)
                 .context(TrialControlNotIndependent)?;
             ensure!(owner != signer, TrialControlNotIndependent);
         }
         let roles = plan
-            .field::<crate::profile::unique_json::UniqueSet<String>>("independent_roles")
+            .field::<unique_json::UniqueSet<String>>("independent_roles")
             .context(TrialProtocolMismatch)?
             .0;
         ensure!(
             !roles.is_empty() && roles.iter().all(|role| !role.trim().is_empty()),
-            anyhow::Error::new(TrialProtocolMismatch).context("missing independence roles")
+            Error::new(TrialProtocolMismatch).context("missing independence roles")
         );
-        let roots: Vec<_> = arms.values().copied().collect();
-        let methods = self.explain(
-            &roots,
-            "read",
-            self.member_count(),
-            crate::store::EVIDENCE_DEPTH,
-        );
+        roots.extend(plan.roles(TRIGGER));
+        if work.control.is_some() {
+            for role in ["comparison", "criterion", "study-check"] {
+                roots.extend(plan.roles(role));
+            }
+        }
+        roots.extend(plan.roles("strategy"));
+        let methods = work.walk(self, &roots)?;
         ensure!(
             methods.frontier.is_empty(),
-            anyhow::Error::new(TrialProtocolMismatch)
+            Error::new(TrialProtocolMismatch)
                 .context("unknown method dependencies at precommitment")
         );
         for &task in held {
+            work.protected.insert(task);
             ensure!(
                 !methods.visited.contains(&task),
-                anyhow::Error::new(ProtectedTaskExposure)
-                    .context("protected task in method dependencies")
+                Error::new(ProtectedTaskExposure).context("protected task in method dependencies")
             );
-            let evidence = self.explain(
-                &[task],
-                "read",
-                self.member_count(),
-                crate::store::EVIDENCE_DEPTH,
-            );
+            let evidence = work.walk(self, &[task])?;
             ensure!(
                 evidence.frontier.is_empty(),
-                anyhow::Error::new(InvalidTrialManifest).context("unknown protected task lineage")
+                Error::new(InvalidTrialManifest).context("unknown protected task lineage")
             );
             let mut found = BTreeSet::new();
-            for id in evidence.visited.iter().filter(|id| id.is_record()) {
-                for edge in self.read(*id).context(InvalidTrialManifest)?.inputs {
-                    if roles.contains(&edge.role) {
-                        ensure!(
-                            !methods.visited.contains(&edge.target),
-                            anyhow::Error::new(ProtectedTaskExposure).context(format!(
-                                "shared method and protected {} evidence: {}",
-                                edge.role, edge.target
-                            ))
-                        );
-                        found.insert(edge.role);
-                    }
+            for id in evidence.visited.into_iter().filter(|id| id.is_record()) {
+                let item = work.read(self, id).context(InvalidTrialManifest)?;
+                for edge in item.inputs.into_iter().filter(|e| roles.contains(&e.role)) {
+                    ensure!(
+                        !methods.visited.contains(&edge.target),
+                        Error::new(ProtectedTaskExposure).context(format!(
+                            "shared method and protected {} evidence: {}",
+                            edge.role, edge.target
+                        ))
+                    );
+                    work.protected.insert(edge.target);
+                    found.insert(edge.role);
                 }
             }
             ensure!(
                 roles.is_subset(&found),
-                anyhow::Error::new(InvalidTrialManifest)
+                Error::new(InvalidTrialManifest)
                     .context("protected task lacks a declared independence role")
             );
         }

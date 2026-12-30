@@ -1,27 +1,18 @@
 use super::*;
-use ed25519_dalek::SigningKey;
+use crate::support::fixture;
 use naome_protocol::{
     execution::Failure,
-    profile::{PUBLIC, PublicKey, attest},
+    profile::{PUBLIC, PublicKey},
     science::Permissions,
 };
 use std::collections::BTreeMap;
 
 fn key(seed: u8) -> PublicKey {
-    SigningKey::from_bytes(&[seed; 32]).verifying_key().into()
+    fixture::fixture_key(seed).verifying_key().into()
 }
 
 fn signed(db: &Archive, id: Id, role: &str, seed: u8) -> Result<Id> {
-    db.document(
-        &attest(
-            id,
-            SCOPE,
-            role,
-            "research-policy",
-            &SigningKey::from_bytes(&[seed; 32]),
-        )?,
-        Id::blob(PUBLIC),
-    )
+    fixture::sign(db, id, SCOPE, role, seed)
 }
 
 fn costs(value: u64) -> BTreeMap<String, u64> {
@@ -187,8 +178,10 @@ fn two_independent_workers_one_question_and_replayable_typed_results() -> Result
 }
 
 #[test]
-fn non_execution_requires_a_signed_empty_outcome() -> Result<()> {
-    let s = Study::new()?;
+fn signed_attempts_keep_costs_and_traces_separate_from_observed_outputs() -> Result<()> {
+    let mut s = Study::new()?;
+    let quantity = s.count()?;
+    let unit = s.unit(quantity, [1, 1])?;
     let q = s.put(Kind::Question, json!({}), vec![])?;
     let (plan, sig, _) = procedure(&s, q, s.source, 2)?;
     let policy = s.grants(Permissions {
@@ -197,22 +190,55 @@ fn non_execution_requires_a_signed_empty_outcome() -> Result<()> {
         readback_keys: vec![key(2)],
         ..Default::default()
     })?;
-    for (time, cost, trace, valid) in [
-        (21, 0, None, false),
-        (15, 1, None, false),
-        (15, 0, Some(s.source), false),
-        (15, 0, None, true),
+    let bytes = s.db.blob(b"partial run", Id::blob(PUBLIC))?.id;
+    let trace = Some(bytes);
+    let audit = support::audit_grant(&s.db)?;
+    for (status, time, cost, output, log, valid) in [
+        ("not-executed", 21, 0, None, None, false),
+        ("not-executed", 15, 1, None, None, false),
+        ("not-executed", 15, 0, None, trace, false),
+        ("not-executed", 15, 0, None, None, true),
+        ("observed", 15, 1, None, trace, false),
+        ("failed", 10, 5, None, trace, true),
+        ("aborted", 15, 3, None, trace, true),
+        ("interrupted", 20, 2, None, trace, true),
+        ("partial", 15, 4, None, trace, true),
+        ("partial", 15, 2, trace, trace, false),
+        ("failed", 15, 2, None, None, false),
+        ("interrupted", 15, 6, None, trace, false),
+        ("unrecognized", 15, 1, None, trace, false),
     ] {
-        let occurrence = s.db.document(
-            &report(plan, sig, time, cost, None, trace)?,
-            Id::blob(PUBLIC),
-        )?;
+        let mut attempt = report(plan, sig, time, cost, output, log)?;
+        attempt.fields.insert("execution".into(), json!(status));
+        let occurrence = s.db.document(&attempt, audit)?;
         let proof = signed(&s.db, occurrence, "readback", 2)?;
+        let citation = s.put(
+            Kind::Occurrence,
+            json!({"value":9}),
+            vec![
+                link("unit", unit),
+                link("source-input", bytes),
+                link("execution-proof", proof),
+            ],
+        )?;
         let head = s.db.snapshot_id("after", Default::default())?;
-        let result = s.db.verify_execution(head, policy, plan, proof);
-        assert_eq!(result.is_ok(), valid);
-        if valid {
-            assert_eq!(result?.execution, "not-executed");
+        let peer = Archive::memory()?;
+        peer.merge_head(&s.db, head)?;
+        for db in [&s.db, &peer] {
+            assert!(db.resolve(head, occurrence, "audit").is_err());
+            let result = db.verify_execution(head, policy, plan, proof);
+            assert_eq!(result.is_ok(), valid, "{status}");
+            if valid {
+                let run = result?;
+                assert_eq!(run.execution, status);
+                assert_eq!((run.output, run.trace, run.spent), (None, log, costs(cost)));
+                assert_eq!(
+                    db.compute(head, policy, citation, None, 1000)
+                        .unwrap_err()
+                        .downcast::<Problem>()?,
+                    Problem::InvalidExecution(proof)
+                );
+            }
         }
     }
     Ok(())
@@ -223,27 +249,21 @@ fn an_empty_execution_input_list_still_has_a_checked_element_and_fold_signature(
     let mut s = Study::new()?;
     let count = s.count()?;
     let unit = s.unit(count, [1, 1])?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
-    let bytes = s.define(json!({"type":"sequence"}), vec![link("item-type", raw)])?;
-    let numbers = s.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let keep = s.define(
-        json!({"type":"evaluator","parameters":["total","blob"],
+    let raw = s.bytes()?;
+    let bytes = s.sequence(raw)?;
+    let numbers = s.sequence(count)?;
+    let keep = s.program(
+        &[("total", count), ("blob", raw)],
+        json!({"type":"evaluator",
             "cases":[{"when":["x","_"],"then":"x"}]}),
-        vec![
-            named("parameter", "total", count),
-            named("parameter", "blob", raw),
-            link("result-type", count),
-        ],
+        vec![link("result-type", count)],
     )?;
     let sum = s.plus(count)?;
-    let wrong_result = s.define(
-        json!({"type":"evaluator","parameters":["total","blob"],
+    let wrong_result = s.program(
+        &[("total", count), ("blob", raw)],
+        json!({"type":"evaluator",
             "cases":[{"when":["_","x"],"then":"x"}]}),
-        vec![
-            named("parameter", "total", count),
-            named("parameter", "blob", raw),
-            link("result-type", raw),
-        ],
+        vec![link("result-type", raw)],
     )?;
     let question = s.put(Kind::Question, json!({}), vec![])?;
     let plan = s.put(
@@ -281,20 +301,20 @@ fn an_empty_execution_input_list_still_has_a_checked_element_and_fold_signature(
         (bytes, wrong_result, false),
         (numbers, sum, false),
     ] {
-        let auditor = s.define(
-            json!({"type":"rule","parameters":["source","value","proof","inputs"],
+        let auditor = s.program(
+            &[
+                ("source", raw),
+                ("value", count),
+                ("proof", raw),
+                ("inputs", series),
+            ],
+            json!({"type":"rule",
             "steps":[{"op":"input","name":"source"},{"op":"input","name":"proof"},
                 {"op":"equal","left":0,"right":1},{"op":"not","input":2},
                 {"op":"input","name":"inputs"},{"op":"input","name":"value"},
                 {"op":"fold","sequence":4,"initial":5},{"op":"equal","left":5,"right":6}],
             "requires":[3]}),
-            vec![
-                named("parameter", "source", raw),
-                named("parameter", "value", count),
-                named("parameter", "proof", raw),
-                named("parameter", "inputs", series),
-                named("function", "6", step),
-            ],
+            vec![named("function", "6", step)],
         )?;
         let policy = s.grants(Permissions {
             require_execution: true,
@@ -305,11 +325,7 @@ fn an_empty_execution_input_list_still_has_a_checked_element_and_fold_signature(
             readback_keys: vec![key(2)],
             ..Default::default()
         })?;
-        let checked_value = s.put(
-            Kind::Derivation,
-            json!({}),
-            vec![link("observation", reading), link("audit-source", auditor)],
-        )?;
+        let checked_value = s.audit(reading, auditor)?;
         let q = s.query(rule, checked_value, policy)?;
         let head = s.db.snapshot_id("empty inputs", Default::default())?;
         let result = s.db.compute(head, policy, checked_value, None, 1000);
@@ -332,8 +348,8 @@ fn an_admitted_signature_cannot_substitute_for_a_required_recomputation() -> Res
     let unit = s.unit(count, [1, 1])?;
     let digit = s.digit(count, unit)?;
     let rule = s.above(count, unit, 3)?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
-    let series = s.define(json!({"type":"sequence"}), vec![link("item-type", raw)])?;
+    let raw = s.bytes()?;
+    let series = s.sequence(raw)?;
     // The last frame contains one six-byte input. Recount all values above 6.
     let verify=s.wasm(&[("source",raw),("value",count),("proof",raw),("inputs",series)],None,"
         (local $i i32) (local $sum i32)
@@ -376,11 +392,7 @@ fn an_admitted_signature_cannot_substitute_for_a_required_recomputation() -> Res
                 link("source-input", output),
             ],
         )?;
-        let verified = s.put(
-            Kind::Derivation,
-            json!({}),
-            vec![link("observation", reading), link("audit-source", verify)],
-        )?;
+        let verified = s.audit(reading, verify)?;
         Ok((
             signature,
             reading,

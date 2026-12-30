@@ -9,9 +9,94 @@ use anyhow::Result;
 use serde_json::json;
 
 #[test]
+fn bounded_reads_charge_the_original_size_before_decoding() -> Result<()> {
+    use crate::store::{InventoryBudgetExceeded, ReadBudget};
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let data = public.to_string().repeat(64);
+    let id = archive.blob(data.as_bytes(), public)?.id;
+    let head = archive.snapshot_id("compressed", Default::default())?;
+    let view = archive.inventory(head)?;
+    let full = PUBLIC.len() + data.len();
+    let mut budget = ReadBudget::new(full);
+    assert_eq!(view.resolve_bounded(id, &mut budget)?, data.as_bytes());
+    assert_eq!(budget.remaining(), 0);
+
+    // A truncated encoding cannot make an attempted read cheaper. If its
+    // original length exceeds the allowance, do not attempt to decode it.
+    archive
+        .db
+        .execute("UPDATE objects SET data=x'ff' WHERE id=?", [id])?;
+    for (limit, exhausted) in [(full - 1, true), (full, false)] {
+        let mut budget = ReadBudget::new(limit);
+        let error = view.resolve_bounded(id, &mut budget).unwrap_err();
+        assert_eq!(error.is::<InventoryBudgetExceeded>(), exhausted);
+        assert_eq!(
+            budget.remaining(),
+            if exhausted { data.len() - 1 } else { 0 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn derived_rights_recheck_scoped_grants_with_the_same_byte_allowance() -> Result<()> {
+    use crate::{
+        profile::allows,
+        store::{InventoryBudgetExceeded, ReadBudget, Selection},
+    };
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let grant = br#"{"purposes":["read","audit"],"version":1}"#;
+    let refusal = br#"{"purposes":[],"version":1}"#;
+    let pair = |policy, a: &[u8], b: &[u8]| -> Result<_> {
+        let acl = archive.blob(policy, public)?.id;
+        Ok([archive.blob(a, acl)?.id, archive.blob(b, acl)?.id])
+    };
+    let shared = pair(grant, b"one", b"two")?;
+    let blocked = pair(refusal, b"three", b"four")?;
+    let head = archive.snapshot_id("distinct grants", Default::default())?;
+    let full = archive.inventory(head)?;
+    let mut budget = ReadBudget::new(2 * grant.len());
+    full.readable_bounded(shared[0], &mut budget)?;
+    assert_eq!(budget.remaining(), grant.len());
+    assert_eq!(full.derived_access(&shared, &mut budget, None)?, PUBLIC);
+    assert_eq!(budget.remaining(), 0);
+
+    // A denied transfer cannot discount another attempt on the same policy.
+    let denied = |limit| full.derived_access(&blocked, &mut ReadBudget::new(limit), None);
+    assert!(
+        denied(2 * refusal.len() - 1)
+            .unwrap_err()
+            .is::<InventoryBudgetExceeded>()
+    );
+    assert!(!allows(&denied(2 * refusal.len())?, "read"));
+
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("partial.nao");
+    let first = shared[0];
+    archive.extract(
+        head,
+        &file,
+        &Selection::Except([first].into()),
+        Default::default(),
+    )?;
+    let peer = Archive::open(file)?;
+    peer.merge_points(&archive, head, [first].into(), Default::default())?;
+    let partial = peer.inventory(head)?;
+    let mut budget = ReadBudget::new(2 * grant.len());
+    partial.readable_bounded(first, &mut budget)?;
+    assert!(!allows(
+        &partial.derived_access(&[first], &mut budget, None)?,
+        "read"
+    ));
+    assert_eq!(budget.remaining(), grant.len());
+    Ok(())
+}
+
+#[test]
 fn nested_delegation_checks_each_calibration_condition_against_its_source() -> Result<()> {
-    use super::{EvaluationContext, ReadInventory, ReceiptBranch};
-    use crate::store::InventoryReader;
+    use super::{ReceiptBranch, Status};
 
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -46,25 +131,6 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
     assert_eq!(forwarded.claim_standing(Some(pro))?, Standing::Supported);
     assert_eq!(forwarded.claim_standing(Some(con))?, Standing::Refuted);
 
-    let inventory = ReadInventory::load(&archive, &issued, true, |_, _| {})?;
-    let policy = archive.read(&issued, query.policy, "read")?;
-    let context = EvaluationContext {
-        evidence: super::EvidenceView {
-            horizon: &InventoryReader::materialized(&archive, &issued),
-            inventory: &inventory,
-        },
-        keys: Default::default(),
-        grants: Default::default(),
-        rules: Default::default(),
-        policy,
-        policy_id: query.policy,
-        calibration_identities: Default::default(),
-        input_corrections: vec![],
-        argument_budget: query.budget,
-    };
-    let claim = archive.read(&issued, query.target, "read")?;
-    let mut budget = crate::store::ReadBudget::new(query.byte_limit);
-    context.check_forwarded_bindings(query.target, &claim, (&report, query.policy), &mut budget)?;
     // Transposing the two case labels preserves the aggregate judgement.
     for branch in &mut report.branches {
         if let ReceiptBranch::Delegated { condition, .. } = branch {
@@ -72,15 +138,25 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
         }
     }
     assert_eq!(report.claim_standing(None)?, Standing::Contested);
-    let error = context
-        .check_forwarded_bindings(query.target, &claim, (&report, query.policy), &mut budget)
-        .unwrap_err();
+    let mut altered = archive.read(&latest, intermediate, "read")?;
+    altered
+        .fields
+        .insert("original_transcript".into(), serde_json::to_value(report)?);
+    let relayed = delegate(archive.document(&altered, Id::blob(PUBLIC))?)?;
+    let head = archive.snapshot_id("transposed conditions", [latest.id()?].into())?;
+    let (id, rejected) = archive.assess_and_deposit(head, &relayed)?;
+    assert_eq!(rejected.result, Some(Standing::Unresolved));
     assert!(
-        error
-            .to_string()
-            .contains("recorded delegated cases differ"),
-        "{error:#}"
+        rejected
+            .checks
+            .iter()
+            .any(|check| check.test == "argument warrant"
+                && check.status == Status::Unknown
+                && check.basis.contains("recorded delegated cases differ")),
+        "{:?}",
+        rejected.checks
     );
+    assert!(archive.replay_local_assessment(id)?.matches);
     Ok(())
 }
 
@@ -263,7 +339,7 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
     let head = archive.snapshot_id("inventory reissued", [head].into())?;
     assert!(archive.assess_and_deposit(head, &query)?.1.horizon_complete);
     assert!(archive.replay_local_assessment(historical)?.matches);
-    let manifest = archive.read_head(head, first, "read")?.one("inventory")?;
+    let manifest = archive.read(head, first, "read")?.one("inventory")?;
     let (manifest_withdrawal, _) = retire(manifest)?;
     required.required_notices = vec![withdrawal, signature_withdrawal, manifest_withdrawal];
     let enclosed = archive.snapshot("reissued with required notices", [head].into())?;
@@ -314,21 +390,23 @@ fn targeted_notice_lookup_keeps_declared_edge_order() -> Result<()> {
         vec![
             link("target", relevant[1]),
             link("target", relevant[0]),
-            crate::profile::Link {
-                qualifier: "another sheet".into(),
-                ..link("target", relevant[1])
-            },
+            crate::profile::qualified_link("target", "another sheet", relevant[1]),
         ],
     )?;
     let head = archive.snapshot("notice index", Default::default())?;
-    let index = super::ReadInventory::load(&archive, &head, false, |_, _| {})?;
+    let index = super::ReadInventory::load(&archive.inventory(&head)?, false, |_, _| {})?;
+    let document = archive.read(&head, notice, "read")?;
     assert_eq!(
         index.matching_notices(&relevant).collect::<Vec<_>>(),
-        [(notice, vec![relevant[1], relevant[0], relevant[1]])]
+        [(
+            notice,
+            &document,
+            vec![relevant[1], relevant[0], relevant[1]]
+        )]
     );
     assert_eq!(
         index.matching_notices(&[relevant[1]]).collect::<Vec<_>>(),
-        [(notice, vec![relevant[1], relevant[1]])]
+        [(notice, &document, vec![relevant[1], relevant[1]])]
     );
     assert_eq!(index.notices.len(), 33);
     Ok(())
@@ -362,9 +440,9 @@ fn impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
             .reset_status(rusqlite::StatementStatus::Run))
     };
     page_reads()?;
-    let materialized = archive.impact_with_policy(&archive.head(head)?, notice, 1, None)?;
+    let materialized = archive.impact(&archive.head(head)?, notice, 1, None)?;
     let full_reads = page_reads()?;
-    let paged = archive.impact_head(head, notice, 1, None)?;
+    let paged = archive.impact(head, notice, 1, None)?;
     let bounded_reads = page_reads()?;
     eprintln!("Impact inventory page reads: {bounded_reads} paged, {full_reads} materialized");
     assert_eq!(materialized, paged);

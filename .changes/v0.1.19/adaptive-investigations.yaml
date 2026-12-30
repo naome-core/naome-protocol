@@ -1,0 +1,4 @@
+kind: change
+body: Agents can resume a signed study with only the selected candidates and assign the next observation counts and spending limits. The registered plan and its sources must be available before observation. Revised candidates require fresh cases. A revision or a change to the order of the retained arms marks the continuation exploratory.
+custom:
+  area: Scientific studies

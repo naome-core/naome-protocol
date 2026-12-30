@@ -3,18 +3,27 @@ use naome_protocol::science::{Permissions, ScienceLimits};
 
 const MEDIA: &str = "application/octet-stream";
 
+impl Study {
+    fn source_limit(&self, source_bytes: usize) -> Result<Id> {
+        self.grants(Permissions {
+            limits: ScienceLimits {
+                source_bytes,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
 #[test]
 fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let tokens = study.define(
         json!({"type":"datatype","constructors":{"sample":[]},"tokens":{"sample":"00ff4100ff4100"}}),
         vec![],
     )?;
-    let policy = study.grants(Permissions {
-        require_source_bytes: true,
-        ..Default::default()
-    })?;
+    let policy = study.require_sources()?;
     let data = b"\x00\xffA\x00\xffA\x00\xffAZ";
     let blob = study.db.blob(data, study.access)?.id;
     let mut sources = vec![blob];
@@ -34,11 +43,7 @@ fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()>
             if schema == tokens {
                 fields["value"] = json!(["sample"]);
             }
-            let input = study.put(
-                Kind::Occurrence,
-                fields,
-                vec![link("type", schema), link("source-input", source)],
-            )?;
+            let input = study.typed_reading(schema, source, fields)?;
             cases.push((input, source, range, schema));
         }
     }
@@ -71,14 +76,6 @@ fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()>
     Ok(())
 }
 
-fn bytes_at(study: &Study, schema: Id, source: Id, fields: Value) -> Result<Id> {
-    study.put(
-        Kind::Occurrence,
-        fields,
-        vec![link("type", schema), link("source-input", source)],
-    )
-}
-
 #[test]
 fn token_matches_obey_the_window_limit_even_without_an_explicit_range() -> Result<()> {
     let mut study = Study::new()?;
@@ -86,19 +83,13 @@ fn token_matches_obey_the_window_limit_even_without_an_explicit_range() -> Resul
         json!({"type":"datatype","constructors":{"tag":[]},"tokens":{"tag":"4142"}}),
         vec![],
     )?;
-    let policy = study.grants(Permissions {
-        limits: ScienceLimits {
-            source_bytes: 1,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+    let policy = study.source_limit(1)?;
     let source = study.db.blob(b"AB", study.access)?.id;
     for fields in [
         json!({"value":["tag"]}),
         json!({"value":["tag"],"byte_range":[0,2]}),
     ] {
-        let id = bytes_at(&study, tag, source, fields)?;
+        let id = study.typed_reading(tag, source, fields)?;
         let head = study.db.snapshot_id("whole input", Default::default())?;
         rejects(
             study.db.compute(head, policy, id, None, 1000),
@@ -116,18 +107,13 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
         json!({"type":"datatype","constructors":{"tag":[]},"tokens":{"tag":"4141"}}),
         vec![],
     )?;
-    let rule = study.define(
-        json!({"type":"rule","parameters":["x"],"steps":[
+    let rule = study.program(
+        &[("x", tag)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"x"},{"op":"equal","left":0,"right":0}]}),
-        vec![named("parameter", "x", tag)],
+        vec![],
     )?;
-    let policy = study.grants(Permissions {
-        limits: ScienceLimits {
-            source_bytes: 2,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+    let policy = study.source_limit(2)?;
     let data = [b'A'; 4096];
     let full = study.db.blob(b"AA", study.access)?.id;
     let blob = study.db.blob(&data, study.access)?.id;
@@ -138,7 +124,7 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
         if let Some(window) = range {
             fields["byte_range"] = json!(window);
         }
-        let id = bytes_at(&study, tag, source, fields)?;
+        let id = study.typed_reading(tag, source, fields)?;
         study.submission(rule, json!({"predicate":"consistent"}), "x", id, policy)
     };
     let mut baseline = query(full, None)?;
@@ -165,12 +151,7 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
         let (receipt, gaps) = assess_with_coverage(&study.db, &head, &q)?;
         assert_eq!(receipt.result, Some(Standing::Unresolved), "{charge}");
         assert!(gaps.byte_budget.contains(&block), "{charge}: {gaps:?}");
-        assert!(
-            receipt
-                .open_tasks
-                .keys()
-                .any(|key| key.code == "source_byte_budget_exhausted")
-        );
+        support::assert_task(&receipt, |key| key.code == "source_byte_budget_exhausted");
         q.byte_limit += 1;
         let actual = assess(&study.db, &head, &q)?;
         assert_eq!(actual.result, Some(Standing::Supported), "{charge}");
@@ -181,7 +162,7 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
 #[test]
 fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let policy = study.policy(None)?;
     let file = study
         .db
@@ -215,17 +196,17 @@ fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
     ] {
         let src = replace(change)?;
         bad.push((
-            bytes_at(&study, raw, src, json!({"byte_range":[0,1]}))?,
+            study.typed_reading(raw, src, json!({"byte_range":[0,1]}))?,
             src,
         ));
     }
     let wrong = replace(|d| *d.fields.get_mut("sha256").unwrap() = json!("0".repeat(64)))?;
-    let partial = bytes_at(&study, raw, wrong, json!({"byte_range":[2,6]}))?;
-    let all = bytes_at(&study, raw, wrong, json!({}))?;
-    let explicit = bytes_at(&study, raw, wrong, json!({"byte_range":[0,10]}))?;
-    let good = bytes_at(&study, raw, file, json!({}))?;
-    let zero = bytes_at(&study, raw, empty, json!({}))?;
-    let mut invalid = vec![bytes_at(&study, raw, empty, json!({"byte_range":[0,1]}))?];
+    let partial = study.typed_reading(raw, wrong, json!({"byte_range":[2,6]}))?;
+    let all = study.typed_reading(raw, wrong, json!({}))?;
+    let explicit = study.typed_reading(raw, wrong, json!({"byte_range":[0,10]}))?;
+    let good = study.typed_reading(raw, file, json!({}))?;
+    let zero = study.typed_reading(raw, empty, json!({}))?;
+    let mut invalid = vec![study.typed_reading(raw, empty, json!({"byte_range":[0,1]}))?];
     for range in [
         json!([0, 0]),
         json!([8, 2]),
@@ -237,7 +218,7 @@ fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
         json!([0]),
         json!(null),
     ] {
-        invalid.push(bytes_at(&study, raw, file, json!({"byte_range":range}))?);
+        invalid.push(study.typed_reading(raw, file, json!({"byte_range":range}))?);
     }
     let view = study.db.snapshot_id("layout checks", Default::default())?;
     let compute = |id| study.db.compute(view, policy, id, None, 1000);
@@ -269,7 +250,7 @@ fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
 fn source_membership_rights_and_withdrawals_are_checked_even_on_retry() -> Result<()> {
     use naome_protocol::profile::PUBLIC;
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let policy = study.policy(None)?;
     let file = study.db.capture(&b"123456"[..], MEDIA, 2, study.access)?;
     let denied = study
@@ -279,7 +260,7 @@ fn source_membership_rights_and_withdrawals_are_checked_even_on_retry() -> Resul
     let blocked = study.db.blob(b"xx", denied)?.id;
     let original = study.db.snapshot("file", Default::default())?;
     let doc = study.db.read(&original, file, "read")?;
-    let window = |source| bytes_at(&study, raw, source, json!({"byte_range":[1,3]}));
+    let window = |source| study.typed_reading(raw, source, json!({"byte_range":[1,3]}));
     let input = window(file)?;
     let hidden = window(study.db.document(&doc, denied)?)?;
     let modified = |target| -> Result<_> {
@@ -327,11 +308,12 @@ fn small_window_of_a_large_capture_charges_whole_overlapping_blocks_only() -> Re
     let n = study.count()?;
     let unit = study.unit(n, [1, 1])?;
     let rule = study.above(n, unit, 0)?;
-    let sequence = study.define(json!({"type":"sequence"}), vec![link("item-type", n)])?;
-    let last = study.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let sequence = study.sequence(n)?;
+    let last = study.program(
+        &[("s", sequence)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"s"},{"op":"at","sequence":0,"index":1}]}),
-        vec![named("parameter", "s", sequence), link("result-type", n)],
+        vec![link("result-type", n)],
     )?;
     let blocks = default_byte_limit() / MIB + 1;
     struct Ramp(usize);
@@ -349,13 +331,7 @@ fn small_window_of_a_large_capture_charges_whole_overlapping_blocks_only() -> Re
         MIB,
         study.access,
     )?;
-    let policy = study.grants(Permissions {
-        limits: ScienceLimits {
-            source_bytes: 2,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+    let policy = study.source_limit(2)?;
     let point = 30 * MIB;
     let read = |range| {
         study.put(
@@ -394,11 +370,12 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;
     let rule = study.above(count, unit, 0)?;
-    let seq = study.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let method = study.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let seq = study.sequence(count)?;
+    let method = study.program(
+        &[("s", seq)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"s"},{"op":"at","sequence":0,"index":0}]}),
-        vec![named("parameter", "s", seq), link("result-type", count)],
+        vec![link("result-type", count)],
     )?;
     let selector = study.define(json!({
         "type":"rule","parameters":["change","start","end"],"steps":[
@@ -424,7 +401,7 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
             vec![
                 named(
                     "source-input",
-                    &json!({"profile":selector,"selector":null}).to_string(),
+                    json!({"profile":selector,"selector":null}).to_string(),
                     source,
                 ),
                 link("selector-profile", selector),
@@ -521,8 +498,8 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     }
     let review = |db: &Archive, head, receipt, standing| -> Result<_> {
         let request: ReviewRequest = serde_json::from_value(json!({
-            "horizon":head,"feature_cutoff":before,"policy":policy,"standing":standing,
-            "independent_roles":[],"cases":[{"features":[study.source],"partition":"one",
+            "horizon":head,"commitment":{"cutoff":before},"policy":policy,"standing":standing,
+            "independent_roles":[],"cases":[{"inputs":[study.source],"group":"one",
                 "receipt":receipt,"origin":"observed"}]
         }))?;
         Ok(db.review_evidence(&request)?.rows[0]
@@ -545,14 +522,14 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
             db.compute(head, no_method, input, None, 1000),
             Problem::Unadmitted(method),
         )?;
-        let report = db.impact_head(head, outside, 1000, Some(policy))?;
+        let report = db.impact(head, outside, 1000, Some(policy))?;
         assert_eq!(report.outside_scope["occurrence"], [input].into());
         assert!(report.outside_scope["assessment"].contains(&prior));
         for id in [fake, whole, false_report] {
             assert!(report.needs_reassessment["occurrence"].contains(&id));
         }
         for policy in [no_selector, no_method] {
-            let open = db.impact_head(head, outside, 1000, Some(policy))?;
+            let open = db.impact(head, outside, 1000, Some(policy))?;
             assert!(open.needs_reassessment["occurrence"].contains(&input));
             checked(
                 db,
@@ -564,13 +541,13 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
                 Standing::Unresolved,
             )?;
         }
-        let hit = db.impact_head(now, inside, 1000, Some(policy))?;
+        let hit = db.impact(now, inside, 1000, Some(policy))?;
         assert!(hit.by_kind["occurrence"].contains(&input));
         assert!(hit.by_kind["assessment"].contains(&prior));
         checked(db, head, &q, Standing::Supported)?;
         checked(db, now, &q, Standing::Unresolved)?;
         for id in [prior, private] {
-            assert!(db.resolve_head(head, id, "audit").is_err());
+            assert!(db.resolve(head, id, "audit").is_err());
             assert_eq!(review(db, head, id, ReviewStanding::Current)?, None);
         }
         assert_eq!(
@@ -588,7 +565,7 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
         peer.compute(head, policy, input, None, 1000),
         Problem::Unavailable(lost),
     )?;
-    let open = peer.impact_head(head, outside, 1000, Some(policy))?;
+    let open = peer.impact(head, outside, 1000, Some(policy))?;
     assert!(open.needs_reassessment["occurrence"].contains(&input));
     assert!(open.needs_reassessment["assessment"].contains(&prior));
     assert!(review(&peer, head, prior, ReviewStanding::Historical)?.is_some());

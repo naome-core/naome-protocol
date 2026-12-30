@@ -1,17 +1,15 @@
 //! A correction can exclude evidence only under a separately authorized,
 //! well-typed comparison. The first operand is always the correction.
-use super::{Document, Engine, Id, Inputs, Problem::*, Value};
+use super::{Engine, Problem::*, Value, check_record};
+use crate::prelude::*;
 use crate::{evaluation::EvidenceView, store::ReadBudget};
-use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value as Json;
-use std::{cell::RefCell, collections::BTreeMap};
+use std::cell::RefCell;
 
-crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
     pub(crate) struct Scope {
         pub profile: Id,
-        #[serde(deserialize_with = "crate::profile::unique_json::value")]
+        #[serde(deserialize_with = "unique_json::value")]
         pub selector: Json,
     }
 }
@@ -35,6 +33,17 @@ pub(super) fn cites_profile(qualifier: &str, profile: Id) -> bool {
 type Comparison<'a> = dyn FnMut(Id, &Json, &Document) -> Result<bool> + 'a;
 pub(crate) struct SelectorRule<'a>(RefCell<Box<Comparison<'a>>>);
 
+impl Engine<'_> {
+    /// Comparing two recomputed results requires the same independent
+    /// authorization as comparing the portions of a source used as evidence.
+    pub(super) fn selector(&mut self, method: Id) -> Result<std::rc::Rc<super::program::Program>> {
+        ensure!(self.grants.selectors.contains(&method), Unadmitted(method));
+        let rule = self.function(method, 0)?;
+        rule.signature.parameters_for(None)?;
+        Ok(rule)
+    }
+}
+
 impl<'a> SelectorRule<'a> {
     pub fn bind(
         view: EvidenceView<'a, '_>,
@@ -46,34 +55,27 @@ impl<'a> SelectorRule<'a> {
     ) -> Result<Self> {
         let method = scope.profile;
         let mut engine = Engine::new(
-            Inputs {
-                docs: &view.inventory.documents,
-                reader: None,
-            },
+            &view.inventory.documents,
             super::Grants::read(policy)?,
             notice,
             budget,
         );
-        ensure!(
-            engine.grants.selectors.contains(&method),
-            Unadmitted(method)
-        );
-        let definition = engine.function(method, 0)?;
-        let parameters = definition.signature.parameters_for(None)?;
+        let definition = engine.selector(method)?;
+        let parameters = definition.signature.parameters.as_slice();
         let compare: Box<Comparison<'a>> = match *parameters {
             [(_, kind), (_, other)] if kind == other => {
                 let correction = engine.reported(kind, &scope.selector, 0)?;
                 Box::new(move |_, usage, doc| {
                     // A declared locator cannot override bytes the decoder actually read.
-                    ensure!(!doc.fields.contains_key("byte_range"), Invalid);
+                    check_record(!doc.has_source_window(engine.docs))?;
                     let value = engine.reported(kind, usage, 0)?;
                     engine
-                        .call(method, &[correction.clone(), value], 0)?
+                        .invoke(&definition, &[correction.clone(), value], 0)?
                         .truth()
                 })
             }
             [(_, kind), (_, index), (_, end)] if index == end => {
-                engine.dimensionless(index)?;
+                engine.types[&index].dimensionless()?;
                 let source = notice.one("source-version")?;
                 if source.is_record() {
                     engine.document(source)?.payload_header()?;
@@ -81,12 +83,11 @@ impl<'a> SelectorRule<'a> {
                 let correction = engine.reported(kind, &scope.selector, 0)?;
                 let mut checked = BTreeMap::new();
                 Box::new(move |id, usage, doc| {
-                    ensure!(
+                    check_record(
                         doc.kind == super::Kind::Occurrence
                             && usage.is_null()
-                            && doc.fields.contains_key("byte_range"),
-                        Invalid
-                    );
+                            && doc.has_source_window(engine.docs),
+                    )?;
                     // A field alone cannot attest to a read. Recompute at the exact
                     // horizon even when an indexed query omits its operands.
                     let [start, end] = checked
@@ -101,7 +102,7 @@ impl<'a> SelectorRule<'a> {
                                 &mut bytes,
                                 |check, _| {
                                     let trace = check.trace;
-                                    ensure!(trace.sources.contains(&(id, source)), Invalid);
+                                    check_record(trace.sources.contains(&(id, source)))?;
                                     Ok(trace.source_reads.get(&id).context(Invalid)?.byte_range)
                                 },
                             )
@@ -117,7 +118,7 @@ impl<'a> SelectorRule<'a> {
                         ))
                     };
                     let args = [correction.clone(), offset(start)?, offset(end)?];
-                    engine.call(method, &args, 0)?.truth()
+                    engine.invoke(&definition, &args, 0)?.truth()
                 })
             }
             _ => bail!(Incompatible),

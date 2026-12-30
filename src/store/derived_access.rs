@@ -1,11 +1,10 @@
 //! Rights of scientific values derived from a pinned evidence graph.
 use super::{Archive, Closure, InventoryReader, ObjectAvailability, ReadBudget, Snapshot};
 use crate::{
-    profile::{Access, AccessUse, Document, Kind, PROFILE_ID, PUBLIC, allows},
+    profile::{Access, AccessUse, Document, Kind, PROFILE_ID, PUBLIC, PUBLIC_ID},
     wire::{Id, Record},
 };
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeSet;
+use anyhow::{Result, ensure};
 
 const NO_GRANT: &[u8] = br#"{"purposes":[],"version":1}"#;
 
@@ -57,37 +56,17 @@ impl InventoryReader<'_> {
         budget: &mut ReadBudget,
         value_only: impl Fn(Id, &Record) -> bool,
     ) -> Result<Closure> {
-        let mut checked = BTreeSet::new();
-        self.archive
-            .walk_dependencies(sources, 100_000, super::EVIDENCE_DEPTH, value_only, |id| {
-                // A head-specific point disclosure cannot confer transferable rights.
-                let acl = self.read_access(id, false)?;
-                if !checked.contains(&acl) {
-                    budget.charge(self.archive.size(acl)?)?;
-                    let (bytes, parent) = self
-                        .archive
-                        .raw(acl)?
-                        .context("missing source access policy")?;
-                    ensure!(
-                        !acl.is_record() && parent == Id::blob(PUBLIC),
-                        "invalid source access policy"
-                    );
-                    ensure!(allows(&bytes, "read"), "source is unavailable for reading");
-                    checked.insert(acl);
-                }
-                if id.is_record() {
-                    budget.charge(self.archive.size(id)?)?;
-                    Ok(self
-                        .archive
-                        .raw(id)?
-                        .context("unavailable source record")?
-                        .0)
-                } else {
-                    // Blob contents are unnecessary to establish their rights.
-                    Ok(Vec::new())
-                }
-            })
-            .map(|walk| walk.closure)
+        // A transfer gets a fresh policy check, still charged to the caller.
+        let mut grants = budget.shared_allowance();
+        Archive::walk_dependencies(sources, 100_000, super::EVIDENCE_DEPTH, value_only, |id| {
+            self.authorize(id, AccessUse::ReviewRead, Some(&mut grants))?;
+            if id.is_record() {
+                self.read_payload(id, &grants)
+            } else {
+                // Blob contents are unnecessary to establish their rights.
+                Ok(Vec::new())
+            }
+        })
     }
 
     pub(crate) fn projection_grant(
@@ -96,18 +75,14 @@ impl InventoryReader<'_> {
         requested: Id,
         budget: &mut ReadBudget,
     ) -> Result<Vec<u8>> {
-        let policy = if requested == Id::blob(PUBLIC) {
+        let policy = if requested == *PUBLIC_ID {
             PUBLIC.to_vec()
         } else {
             ensure!(
-                !requested.is_record() && self.read_access(requested, false)? == Id::blob(PUBLIC),
+                !requested.is_record() && self.read_access(requested, false)? == *PUBLIC_ID,
                 "expected an admitted public access descriptor"
             );
-            budget.charge(self.archive.size(requested)?)?;
-            self.archive
-                .raw(requested)?
-                .context("unavailable projection access descriptor")?
-                .0
+            self.read_payload(requested, budget)?
         };
         let sources = self.derived_access(&[receipt], budget, None)?;
         Access::check_projection(&policy, &sources)?;
@@ -125,7 +100,10 @@ impl InventoryReader<'_> {
             .inputs
             .iter()
             .filter(|edge| {
-                !matches!(doc.kind, Kind::Assessment | Kind::Derivation) || edge.role != "snapshot"
+                !matches!(
+                    doc.kind,
+                    Kind::Assessment | Kind::Derivation | Kind::Decision
+                ) || edge.role != "snapshot"
             })
             .map(|edge| edge.target)
             .collect::<Vec<_>>();
@@ -148,7 +126,7 @@ impl Archive {
         let crate::store::BlobDeposit {
             id: acl,
             availability: state,
-        } = self.blob(bytes, Id::blob(PUBLIC))?;
+        } = self.blob(bytes, *PUBLIC_ID)?;
         ensure!(
             state == ObjectAvailability::Available,
             "derived access descriptor unavailable"
@@ -170,21 +148,16 @@ impl AccessUse<'_> {
         }
         let derived = match Kind::decode(record.kind) {
             Ok(Kind::Assessment) => true,
+            Ok(Kind::Decision) => Document::decode(&record)?.investigation_derivative(),
             Ok(Kind::Derivation) => {
                 let doc = Document::decode(&record)?;
-                doc.text_field("method") == Some("generate-plans")
+                doc.has_role("generator") && doc.has_role("snapshot")
                     || crate::comparison::is_trial_result(&doc)?
             }
-            Ok(Kind::Plan) => Document::decode(&record)?
-                .roles("generated-by")
-                .next()
-                .is_some(),
+            Ok(Kind::Plan) => Document::decode(&record)?.has_role("generated-by"),
             Ok(Kind::Occurrence | Kind::Attestation) => {
                 Document::decode(&record).is_ok_and(|document| match document.kind {
-                    Kind::Occurrence => {
-                        document.fields.contains_key("execution")
-                            && document.roles("plan").next().is_some()
-                    }
+                    Kind::Occurrence => document.execution_report(),
                     Kind::Attestation => {
                         matches!(document.text_field("role"), Some("readback" | "procedure"))
                     }
@@ -193,7 +166,7 @@ impl AccessUse<'_> {
             }
             _ => false,
         };
-        ensure!(!derived, "use withheld");
+        ensure!(!derived, super::NotVisible("use withheld"));
         Ok(())
     }
 }

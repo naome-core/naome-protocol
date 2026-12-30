@@ -1,33 +1,38 @@
 //! Dependencies introduced by a calibration correction after the original measurement.
-use super::{
-    CalibrationIdentities, DependencyCorrection, Document, EvidenceView, Id, Kind, MeasurementUse,
-    Notice,
-};
-use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use super::{CalibrationIdentities, EvidenceView, MeasurementUse, Notice, ReadInventory};
+use crate::prelude::*;
 
 pub(super) struct CalibrationWarrants<'a> {
     corrections: BTreeMap<Id, Vec<(Id, &'a Document)>>,
-    arguments: BTreeMap<Id, Vec<Id>>,
+    arguments: BTreeMap<Id, Vec<(Id, MeasurementUse<'a>)>>,
 }
 
 impl<'a> CalibrationWarrants<'a> {
-    pub(super) fn new(docs: &'a BTreeMap<Id, Document>, notice: Notice<'_>) -> Self {
+    pub(super) fn new(inventory: &'a ReadInventory, challenge: Notice<'_>) -> Self {
+        let docs = &inventory.documents;
         let mut corrections = BTreeMap::<_, Vec<_>>::new();
         let mut arguments = BTreeMap::<_, Vec<_>>::new();
-        for (&id, doc) in docs {
-            if doc.kind == Kind::Notice
-                && notice.in_scope(&doc.scope)
-                && !DependencyCorrection::is_correction(doc)
-                && doc.roles("calibration").next().is_some()
-            {
+        for (id, notice @ Notice(doc)) in inventory.calibration_notices() {
+            if notice.in_scope(&challenge.0.scope) && doc.has_role("calibration") {
                 for premise in std::iter::once(id).chain(doc.roles("evidence")) {
                     corrections.entry(premise).or_default().push((id, doc));
                 }
-            } else if doc.kind == Kind::Argument
-                && let Ok(source) = doc.one("calibration")
-            {
-                arguments.entry(source).or_default().push(id);
+            }
+        }
+        // Every candidate correction is in the challenge's scope. Bind the
+        // challenged uses once for both direct and linked calibrations.
+        if !corrections.is_empty() {
+            for (&id, doc) in docs {
+                if doc.kind == Kind::Argument
+                    && let Ok(source) = doc.one("calibration")
+                {
+                    let usage = MeasurementUse::calibration_use(doc, docs.get(&source));
+                    if challenge.action() != Some("withdraw")
+                        || !challenge.excludes_current_withdrawal(&challenge.0.scope, usage)
+                    {
+                        arguments.entry(source).or_default().push((id, usage));
+                    }
+                }
             }
         }
         Self {
@@ -39,12 +44,11 @@ impl<'a> CalibrationWarrants<'a> {
     pub(super) fn users(
         &self,
         premise: Id,
-        challenge: Notice<'_>,
         evidence: &EvidenceView<'_, '_>,
         identities: &CalibrationIdentities,
         budget: usize,
-        frontier: &mut BTreeSet<Id>,
-    ) -> Result<BTreeSet<Id>> {
+        frontier: &mut IdSet,
+    ) -> Result<IdSet> {
         let mut users = BTreeSet::new();
         let docs = &evidence.inventory.documents;
         let signed_correction = docs.get(&premise).and_then(|signature| {
@@ -75,49 +79,23 @@ impl<'a> CalibrationWarrants<'a> {
                 frontier.insert(id);
                 continue;
             };
-            let within_challenge = |coordinates| {
-                challenge.action() != Some("withdraw")
-                    || !challenge.excludes_current_withdrawal(&correction.scope, coordinates)
-            };
-            for &arg in self.arguments.get(&cal).into_iter().flatten() {
-                let argument = &docs[&arg];
-                let coordinates = MeasurementUse::calibration_use(argument, docs.get(&cal));
-                if argument.scope == correction.scope
-                    && !limits.excludes_measurement(coordinates)
-                    && within_challenge(coordinates)
-                {
+            let uses = |source| self.arguments.get(&source).into_iter().flatten().copied();
+            for (arg, usage) in uses(cal) {
+                if docs[&arg].scope == correction.scope && !limits.excludes_measurement(usage) {
                     users.insert(arg);
                 }
             }
             // Only a policy-admitted identity and correction may reach a different calibration.
-            if let Some(key) = signer
-                && !identities
-                    .foreign_keys
-                    .get(&correction.scope)
-                    .is_some_and(|trusted| trusted.contains(&key))
-            {
-                continue;
-            }
-            let Some(recipients) = identities.by_source.get(&cal) else {
+            let Some((_, recipients, keys)) = identities.linked(Notice(correction)) else {
                 continue;
             };
+            if signer.is_some_and(|key| !keys.contains(&key)) {
+                continue;
+            }
             let candidates = recipients
                 .values()
-                .flat_map(|proof| {
-                    self.arguments
-                        .get(&proof.recipient)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                })
-                .filter(|arg| {
-                    let argument = &docs[arg];
-                    let cal = argument
-                        .one("calibration")
-                        .ok()
-                        .and_then(|id| docs.get(&id));
-                    within_challenge(MeasurementUse::calibration_use(argument, cal))
-                });
+                .flat_map(|proof| uses(proof.recipient))
+                .map(|(id, _)| id);
             users.extend(
                 identities
                     .affected_uses(evidence, id, correction, candidates, budget, None)?

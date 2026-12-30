@@ -34,17 +34,11 @@ fn imported_impact(db: &Archive, head: Id, q: &Query, withdrawn: Id, unrelated: 
     for (notice, affected) in [(unrelated, false), (withdrawn, true)] {
         let policy = Some(q.policy);
         for result in [
-            db.impact_with_policy(&snapshot, notice, 1000, policy)?,
-            db.impact_head(head, notice, 1000, policy)?,
+            db.impact(&snapshot, notice, 1000, policy)?,
+            db.impact(head, notice, 1000, policy)?,
         ] {
             assert!(result.frontier.is_empty() && result.unscanned.is_none());
-            assert_eq!(
-                result
-                    .by_kind
-                    .get("argument")
-                    .is_some_and(|ids| ids.contains(&q.arguments[0])),
-                affected
-            );
+            support::assert_impact(&result, "argument", q.arguments[0], affected);
         }
     }
     Ok(())
@@ -52,9 +46,9 @@ fn imported_impact(db: &Archive, head: Id, q: &Query, withdrawn: Id, unrelated: 
 
 fn unresolved(db: &Archive, head: Id, q: &Query, problem: Problem) -> Result<Receipt> {
     let receipt = checked(db, head, q, Standing::Unresolved)?;
-    assert!(receipt.open_tasks.keys().any(
-        |key| key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
-    ), "{:?}",receipt.open_tasks);
+    support::assert_task(&receipt, |key| {
+        key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
+    });
     Ok(receipt)
 }
 
@@ -105,8 +99,60 @@ impl Study {
         )
     }
 
+    fn rule_argument(&self, links: Vec<Link>) -> Result<Id> {
+        self.put(Kind::Argument, json!({"method":"defined-rule"}), links)
+    }
+
     fn define(&mut self, body: Value, links: Vec<Link>) -> Result<Id> {
         self.define_for(SCOPE, body, links)
+    }
+
+    fn program(
+        &mut self,
+        parameters: &[(&str, Id)],
+        mut body: Value,
+        imports: Vec<Link>,
+    ) -> Result<Id> {
+        body["parameters"] = parameters.iter().map(|(name, _)| json!(name)).collect();
+        let inputs = parameters
+            .iter()
+            .map(|&(name, ty)| named("parameter", name, ty));
+        self.define(body, inputs.chain(imports).collect())
+    }
+
+    fn sequence(&mut self, item: Id) -> Result<Id> {
+        self.define(json!({"type":"sequence"}), vec![link("item-type", item)])
+    }
+
+    fn bytes(&mut self) -> Result<Id> {
+        self.define(json!({"type":"bytes"}), vec![])
+    }
+
+    fn typed_reading(&self, schema: Id, source: Id, fields: Value) -> Result<Id> {
+        self.put(
+            Kind::Occurrence,
+            fields,
+            vec![link("type", schema), link("source-input", source)],
+        )
+    }
+
+    fn audit(&self, observation: Id, checker: Id) -> Result<Id> {
+        self.put(
+            Kind::Derivation,
+            json!({}),
+            vec![
+                link("observation", observation),
+                link("audit-source", checker),
+            ],
+        )
+    }
+
+    fn withdraw(&self, target: Id, reason: &str) -> Result<Id> {
+        self.put(
+            Kind::Notice,
+            json!({"action":"withdraw","reason":reason}),
+            vec![link("target", target)],
+        )
     }
 
     fn define_for(&mut self, domain: &str, body: Value, mut links: Vec<Link>) -> Result<Id> {
@@ -168,12 +214,13 @@ impl Study {
     }
 
     fn above(&mut self, quantity: Id, unit: Id, threshold: i64) -> Result<Id> {
-        self.define(
-            json!({"type":"rule","parameters":["x"],"steps":[
+        self.program(
+            &[("x", quantity)],
+            json!({"type":"rule","steps":[
                 {"op":"input","name":"x"},{"op":"constant","value":[threshold,1]},
                 {"op":"greater","left":0,"right":1}
             ]}),
-            vec![named("parameter", "x", quantity), named("unit", "1", unit)],
+            vec![named("unit", "1", unit)],
         )
     }
 
@@ -198,16 +245,23 @@ impl Study {
         self.bound_query(rule, fields, vec![named("input", parameter, value)], policy)
     }
 
-    fn bound_query(
+    fn bound_query(&self, rule: Id, fields: Value, inputs: Vec<Link>, policy: Id) -> Result<Query> {
+        self.typed_query(rule, fields, None, inputs, policy)
+    }
+
+    fn typed_query(
         &self,
         rule: Id,
         fields: Value,
+        goal_type: Option<Id>,
         mut inputs: Vec<Link>,
         policy: Id,
     ) -> Result<Query> {
-        let c = self.put(Kind::Claim, fields, vec![link("science-rule", rule)])?;
+        let mut links = vec![link("science-rule", rule)];
+        links.extend(goal_type.map(|t| link("goal-type", t)));
+        let c = self.put(Kind::Claim, fields, links)?;
         inputs.splice(..0, [link("claim", c), link("science-rule", rule)]);
-        let a = self.put(Kind::Argument, json!({"method":"defined-rule"}), inputs)?;
+        let a = self.rule_argument(inputs)?;
         assessment(c, policy, &[a])
     }
 }
@@ -346,21 +400,16 @@ fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Resu
     assert_eq!(prior.receipt.result, Some(Standing::Unresolved));
     assert!(prior.receipt.applicable_notices.contains(&notice));
     let (_, unadmitted) = study.db.assess_and_deposit(next, &unauthorized)?;
-    assert!(
-        unadmitted
-            .open_tasks
-            .keys()
-            .any(|key| key.code == "unadmitted_definition" && key.inputs.contains(&new))
-    );
+    support::assert_task(&unadmitted, |key| {
+        key.code == "unadmitted_definition" && key.inputs.contains(&new)
+    });
     let (revised, assessment) = study.db.assess_and_deposit(next, &current)?;
     assert_eq!(assessment.result, Some(Standing::Refuted));
     assert!(!assessment.applicable_notices.contains(&notice));
     let (_, blocked) = study.db.assess_and_deposit(next, &active)?;
     assert_eq!(blocked.result, Some(Standing::Unresolved));
     assert!(blocked.applicable_notices.contains(&notice));
-    let impact = study
-        .db
-        .impact_head(next, notice, 1000, Some(current.policy))?;
+    let impact = study.db.impact(next, notice, 1000, Some(current.policy))?;
     let affected = &impact.by_kind["argument"];
     assert!(affected.contains(&q.arguments[0]));
     assert!(affected.contains(&active.arguments[0]));
@@ -486,14 +535,8 @@ fn structured_qualitative_evidence_can_be_reduced_by_a_local_method() -> Result<
         json!({"type":"structure"}),
         vec![named("field-type", "bearing", symbols)],
     )?;
-    let series = s.define(json!({"type":"sequence"}), vec![link("item-type", pair)])?;
-    let symbol = |term: &str| {
-        s.put(
-            Kind::Occurrence,
-            json!({"value":term}),
-            vec![link("type", symbols), link("source-input", s.source)],
-        )
-    };
+    let series = s.sequence(pair)?;
+    let symbol = |term: &str| s.typed_reading(symbols, s.source, json!({"value":term}));
     let east = symbol("東")?;
     let west = symbol("西")?;
     let observation = |id| {
@@ -517,29 +560,26 @@ fn structured_qualitative_evidence_can_be_reduced_by_a_local_method() -> Result<
             ],
         )?,
     );
-    let read = s.define(
+    let read = s.program(
+        &[("row", pair)],
         json!({
-            "type":"method","parameters":["row"],"steps":[
+            "type":"method","steps":[
                 {"op":"input","name":"row"},{"op":"field","record":0,"name":"bearing"}
             ]
         }),
-        vec![
-            named("parameter", "row", pair),
-            link("result-type", symbols),
-        ],
+        vec![link("result-type", symbols)],
     )?;
     // Keep the first westward observation, if present.
-    let reduce = s.define(
+    let reduce = s.program(
+        &[("prior", symbols), ("row", pair)],
         json!({
-            "type":"method","parameters":["prior","row"],"steps":[
+            "type":"method","steps":[
                 {"op":"input","name":"prior"},{"op":"input","name":"row"},
                 {"op":"call","args":[1]},{"op":"symbol","term":"西"},
                 {"op":"equal","left":0,"right":3},{"op":"choose","condition":4,"yes":0,"no":2}
             ]
         }),
         vec![
-            named("parameter", "prior", symbols),
-            named("parameter", "row", pair),
             named("function", "2", read),
             named("vocabulary", "3", symbols),
             link("result-type", symbols),
@@ -592,29 +632,32 @@ fn invalid_or_unknown_programs_never_supply_a_warrant() -> Result<()> {
         json!({"op":"equal","left":0,"right":0,"extra":2}),
         json!({"op":"input","name":"x"}),
     ] {
-        let rule = s.define(
-            json!({"type":"rule","parameters":["x"],"steps":[{"op":"input","name":"x"},op]}),
-            vec![named("parameter", "x", qty)],
+        let rule = s.program(
+            &[("x", qty)],
+            json!({"type":"rule","steps":[{"op":"input","name":"x"},op]}),
+            vec![],
         )?;
         cases.push((
             s.query(rule, input, s.policy(None)?)?,
             Problem::InvalidDefinition(rule),
         ));
     }
-    let numeric_rule = s.define(
-        json!({"type":"rule","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
-        vec![named("parameter", "x", qty)],
+    let numeric_rule = s.program(
+        &[("x", qty)],
+        json!({"type":"rule","steps":[{"op":"input","name":"x"}]}),
+        vec![],
     )?;
     cases.push((
         s.query(numeric_rule, input, s.policy(None)?)?,
         Problem::Incompatible,
     ));
-    let guard = s.define(
+    let guard = s.program(
+        &[("x", qty)],
         json!({
-            "type":"rule","parameters":["x"],"steps":[{"op":"input","name":"x"},
+            "type":"rule","steps":[{"op":"input","name":"x"},
                 {"op":"greater","left":0,"right":0},{"op":"not","input":1}],"requires":[1]
         }),
-        vec![named("parameter", "x", qty)],
+        vec![],
     )?;
     cases.push((
         s.query(guard, input, s.policy(None)?)?,
@@ -667,7 +710,7 @@ fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<
         receipt.checks
     );
     let assessment = study.db.snapshot("assessed", [cut].into())?;
-    let view = study.db.question_view(&assessment, question, 1000)?;
+    let view = study.db.question(&assessment, question, 1000, None)?;
     let displayed = view.records.iter().find(|r| r.id == claim).unwrap();
     assert_eq!(displayed.text.as_deref(), Some("training-target"));
     assert_eq!(displayed.authored_text.as_deref(), Some(statement));
@@ -697,9 +740,10 @@ fn budget_exhaustion_is_retriable_and_the_original_receipt_replays() -> Result<(
     for i in 1..64 {
         steps.push(json!({"op":"add","left":i-1,"right":0}));
     }
-    let times = study.define(
-        json!({"type":"method","parameters":["x"],"steps":steps}),
-        vec![named("parameter", "x", qty), link("result-type", qty)],
+    let times = study.program(
+        &[("x", qty)],
+        json!({"type":"method","steps":steps}),
+        vec![link("result-type", qty)],
     )?;
     let rule = study.above(qty, unit, 63)?;
     let input = study.derive(times, &[("x", study.number(unit, 1)?)])?;
@@ -741,13 +785,14 @@ fn budget_exhaustion_is_retriable_and_the_original_receipt_replays() -> Result<(
 fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Result<()> {
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let mut compare = |op| {
-        study.define(
+        study.program(
+            &[("a", qty), ("b", qty)],
             json!({
-                "type":"rule","parameters":["a","b"],
+                "type":"rule",
                 "steps":[{"op":"input","name":"a"},{"op":"input","name":"b"},
                         {"op":op,"left":0,"right":1}]
             }),
-            vec![named("parameter", "a", qty), named("parameter", "b", qty)],
+            vec![],
         )
     };
     let rule = compare("greater")?;
@@ -787,7 +832,7 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
     )?;
     let argument = |target, mut links: Vec<Link>| {
         links.push(link("claim", target));
-        study.put(Kind::Argument, json!({"method":"defined-rule"}), links)
+        study.rule_argument(links)
     };
     let correct = argument(claim, bindings(rule, a, b))?;
     let alternate = argument(free, bindings(rule, derived, b))?;
@@ -863,13 +908,14 @@ fn nested_calls_stop_at_the_limit_without_changing_the_archive() -> Result<()> {
 fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
     use naome_protocol::{evaluation::assess_with_coverage, profile::PUBLIC};
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
-    let rule = study.define(
+    let rule = study.program(
+        &[("x", qty)],
         json!({
-            "type":"rule","parameters":["x"],"steps":[
+            "type":"rule","steps":[
                 {"op":"input","name":"x"},{"op":"equal","left":0,"right":0}
             ]
         }),
-        vec![named("parameter", "x", qty)],
+        vec![],
     )?;
     let policy = study
         .db
@@ -933,15 +979,11 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
             json!({"predicate":"raw-change-above","unit":"ms","threshold":3}),
             vec![link(role, study.source)],
         )?;
-        let a = study.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", c),
-                link("reading", reading),
-                link("science-rule", rule),
-            ],
-        )?;
+        let a = study.rule_argument(vec![
+            link("claim", c),
+            link("reading", reading),
+            link("science-rule", rule),
+        ])?;
         let grant = naome_protocol::science::Permissions {
             arguments: vec![a],
             ..Default::default()
@@ -959,6 +1001,9 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
     assert_eq!(assess("science-rule")?, Some(Standing::Unresolved));
     Ok(())
 }
+
+#[path = "science/checkers.rs"]
+mod checkers;
 
 #[path = "science/data.rs"]
 mod data;
@@ -986,6 +1031,8 @@ mod relations;
 
 #[path = "science/planning.rs"]
 mod planning;
+#[path = "science/rounds.rs"]
+mod rounds;
 
 #[path = "science/comparison.rs"]
 mod comparison;
@@ -1138,11 +1185,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
     assert_eq!(old.result, Some(Unresolved));
     assert!(old.branches.is_empty());
     let open = study.grid(rule, source, target, &[], study.policy(Some(tick))?)?;
-    assert!(
-        open.open_tasks
-            .keys()
-            .any(|k| k.code == "unadmitted_definition")
-    );
+    support::assert_task(&open, |k| k.code == "unadmitted_definition");
     let other = study.define(
         json!({"type":"quantity"}),
         vec![
@@ -1154,11 +1197,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
         let target = study.grid_profile(unit, ENDPOINTS, 1000, None)?;
         let r = study.grid(rule, source, target, &[], study.policy(None)?)?;
         assert_eq!(r.result, Some(Unresolved));
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == "incompatible_science_types")
-        );
+        support::assert_task(&r, |k| k.code == "incompatible_science_types");
     }
     Ok(())
 }
@@ -1195,12 +1234,9 @@ fn the_rule_proposes_a_boundary_trace_but_both_projections_must_verify_it() -> R
         let r = study.grid(rule, from, to, &[], study.policy(None)?)?;
         assert_eq!(r.result, Some(expected), "{r:?}");
         if !(2..=32).contains(&probe.as_array().unwrap().len()) {
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == Problem::InvalidDefinition(rule).code()
-                        && k.inputs.contains(&rule))
-            );
+            support::assert_task(&r, |k| {
+                k.code == Problem::InvalidDefinition(rule).code() && k.inputs.contains(&rule)
+            });
         } else if expected == Standing::Refuted {
             assert_eq!(
                 json!(r.branches[1])["witness"],
@@ -1305,11 +1341,7 @@ fn implicit_decimal_grid_scales_end_at_eighteen_places() -> Result<()> {
         assert_eq!(r.result, Some(expected), "{r:?}");
         if expected == Standing::Unresolved {
             assert!(r.branches.is_empty());
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == Problem::Incompatible.code())
-            );
+            support::assert_task(&r, |k| k.code == Problem::Incompatible.code());
         } else {
             assert_eq!(
                 json!(r.branches[0])["reference_cases"][0]["target"],
@@ -1338,11 +1370,9 @@ fn frame_rates_require_the_declared_exact_ratio_and_keep_wide_results() -> Resul
     let (from, to) = (timeline(frame)?, timeline(other)?);
     let implicit = study.mapping(json!({}))?;
     let old = study.grid(implicit, from, to, &[], study.policy(None)?)?;
-    assert!(
-        old.open_tasks
-            .keys()
-            .any(|k| k.code == "invalid_science_definition" && k.inputs.contains(&implicit))
-    );
+    support::assert_task(&old, |k| {
+        k.code == "invalid_science_definition" && k.inputs.contains(&implicit)
+    });
     for (ratio, expected) in [
         ([4, 5], Standing::Supported),
         ([5, 4], Standing::Unresolved),
@@ -1441,7 +1471,14 @@ fn build_logs_distinguish_builders_from_common_inputs() -> Result<()> {
                     r
                 );
             }
-            let r = checked(&study.db, head, &q, expected)?;
+            // With no common witness, an invalid extra path leaves
+            // disjointness open. A verified intersection still decides it.
+            let standing = if invalid.is_some() && parent != rev {
+                Standing::Unresolved
+            } else {
+                expected
+            };
+            let r = checked(&study.db, head, &q, standing)?;
             assert_eq!(
                 json!(r.branches[1])["shared"],
                 json!((parent == rev).then_some(rev))
@@ -1458,11 +1495,28 @@ fn build_logs_distinguish_builders_from_common_inputs() -> Result<()> {
                     json!(r.branches[1])["parents"],
                     if parent == rev { 1 } else { 2 }
                 );
-                assert!(r.checks.iter().any(|c| c.test == "built-from"
-                    && c.status == naome_protocol::evaluation::Status::Unknown
-                    && c.inputs == [child, id]));
+                support::assert_check(&r, |c| {
+                    c.test == "built-from"
+                        && c.status == naome_protocol::evaluation::Status::Unknown
+                        && c.inputs == [child, id]
+                });
             }
         }
     }
     Ok(())
 }
+
+#[path = "science/segments.rs"]
+mod segments;
+
+#[path = "science/adaptation.rs"]
+mod adaptation;
+
+#[path = "science/adoption.rs"]
+mod adoption;
+
+#[path = "science/strategy.rs"]
+mod strategy;
+
+#[path = "science/freedom.rs"]
+mod freedom;

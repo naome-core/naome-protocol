@@ -116,10 +116,7 @@ fn create_private(path: &Path) -> io::Result<File> {
 }
 
 pub(super) fn publish_seed(path: &Path, seed: &[u8; 32]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = super::output_directory(path);
     let mut staged = tempfile::Builder::new().make_in(parent.canonicalize()?, create_private)?;
     let mut flags = 0;
     // SAFETY: The file owns the handle; flags is the only requested output.

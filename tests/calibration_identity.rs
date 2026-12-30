@@ -75,8 +75,8 @@ impl Scenario {
         )?;
         let inspection = sender.snapshot("North calibration laboratory", Default::default())?;
         let source_inventory = sender.deposit_manifest(&inspection)?;
-        let correction = exportable_notice(&sender, source_calibration, 1, 80)?;
-        let foreign_untrusted = exportable_notice(&sender, source_calibration, 2, 100)?;
+        let correction = exportable_notice(&sender, source_calibration, FOREIGN, 1, 80)?;
+        let foreign_untrusted = exportable_notice(&sender, source_calibration, FOREIGN, 2, 100)?;
         let export = sender.snapshot("North notices", [inspection.id()?].into())?;
 
         let public = Id::blob(PUBLIC);
@@ -195,6 +195,17 @@ impl Scenario {
                 link("recipient-calibration", target),
             ],
         )?;
+        self.attest_identity(claim, evidence, coverage, status, signer)
+    }
+
+    fn attest_identity(
+        &self,
+        claim: Id,
+        evidence: Id,
+        coverage: &str,
+        status: Status,
+        signer: u8,
+    ) -> Result<Id> {
         let assessment = record(
             &self.archive,
             Kind::Assessment,
@@ -239,23 +250,26 @@ impl Scenario {
     }
 
     fn impact(&self, head: &Snapshot) -> Result<BTreeSet<Id>> {
-        let result = self.archive.impact_with_policy(
-            head,
-            self.correction,
-            10_000,
-            Some(self.measured.policy),
-        )?;
+        let result =
+            self.archive
+                .impact(head, self.correction, 10_000, Some(self.measured.policy))?;
         assert!(result.frontier.is_empty());
         Ok(result.by_kind.get("argument").cloned().unwrap_or_default())
     }
 }
 
-fn exportable_notice(archive: &Archive, calibration: Id, signer: u8, bias: i64) -> Result<Id> {
+fn exportable_notice(
+    archive: &Archive,
+    calibration: Id,
+    scope: &str,
+    signer: u8,
+    bias: i64,
+) -> Result<Id> {
     let report = put(
         archive,
         Kind::Occurrence,
         "North readback",
-        FOREIGN,
+        scope,
         json!({"bias":bias,"unit":"um"}),
         vec![],
     )?;
@@ -263,12 +277,75 @@ fn exportable_notice(archive: &Archive, calibration: Id, signer: u8, bias: i64) 
         archive,
         Kind::Notice,
         "North correction",
-        FOREIGN,
+        scope,
         json!({"bias":bias,"unit":"um","mode":"axial","interval":[1,1]}),
         vec![link("calibration", calibration), link("evidence", report)],
     )?;
-    fixture::sign(archive, notice, FOREIGN, "calibration", signer)?;
+    fixture::sign(archive, notice, scope, "calibration", signer)?;
     Ok(notice)
+}
+
+#[test]
+fn the_same_key_in_another_scope_cannot_move_a_calibration_notice() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    trial.confirm_local_execution()?;
+    let other = "independent-laboratory";
+    let moved = exportable_notice(a, trial.source_calibration, other, 1, 80)?;
+    let mut query = trial.measured.clone();
+    let mut policy = a.read(&trial.imported, query.policy, "read")?;
+    policy
+        .fields
+        .get_mut("foreign_calibration_keys")
+        .context("keys")?[other] = json!([key(1)]);
+    query.policy = a.document(&policy, Id::blob(PUBLIC))?;
+    let head = trial.head()?;
+    let receipt = assess(a, &head, &query)?;
+    assert_eq!(receipt.applicable_notices, [trial.correction].into());
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    for (notice, affected) in [(trial.correction, true), (moved, false)] {
+        let impact = a.impact(&head, notice, 10_000, Some(query.policy))?;
+        assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
+        support::assert_impact(&impact, "argument", query.arguments[0], affected);
+    }
+    query.required_notices = vec![moved];
+    assert_standing(a, &head, &query, Standing::Unresolved)?;
+    Ok(())
+}
+
+#[test]
+fn a_registered_checker_label_cannot_activate_a_native_calibration_correction() -> Result<()> {
+    let trial = Scenario::new()?;
+    let db = &trial.archive;
+    let profile = record(
+        db,
+        Kind::Profile,
+        LOCAL,
+        json!({"method":"equivalence"}),
+        vec![],
+    )?;
+    let claim = record(
+        db,
+        Kind::Claim,
+        LOCAL,
+        json!({"predicate":TEST,"granularity":"execution"}),
+        vec![
+            link("source-calibration", trial.source_calibration),
+            link("recipient-calibration", trial.local_calibration),
+            link("checker", profile),
+        ],
+    )?;
+    trial.attest_identity(claim, trial.local_original, "complete", Status::Pass, 8)?;
+    let head = trial.head()?;
+    let mut query = trial.measured.clone();
+    query.required_notices = vec![trial.correction];
+    let receipt = assess(db, &head, &query)?;
+    assert!(receipt.applicable_notices.is_empty());
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert!(trial.impact(&head)?.is_empty());
+    trial.confirm_local_execution()?;
+    assert_eq!(trial.impact(&trial.head()?)?, [query.arguments[0]].into());
+    Ok(())
 }
 
 #[test]
@@ -294,7 +371,7 @@ fn admitted_identity_changes_only_the_dependent_in_interval_use() -> Result<()> 
     assert_eq!(json!(current.branches[0])["joint"], json!([150, 200]));
     assert_eq!(trial.impact(&after)?, [trial.measured.arguments[0]].into());
     assert!(
-        !a.impact(&after, trial.correction, 10_000)?
+        !a.impact(&after, trial.correction, 10_000, None)?
             .by_kind
             .contains_key("argument")
     );
@@ -403,27 +480,14 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
     };
     let historical = a.review_evidence(&request)?;
     assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
+        support::accepted_receipts(&historical),
         [receipt_id],
         "{:?}",
         historical.rows
     );
     request.standing = ReviewStanding::Current;
     let current = a.review_evidence(&request)?;
-    assert!(
-        current
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .next()
-            .is_none()
-    );
+    assert!(support::accepted_receipts(&current).is_empty());
     assert_rejected(&current.rows[0], RejectionCode::ReassessmentRequired);
     Ok(())
 }
@@ -431,7 +495,7 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
 #[cfg(feature = "cli")]
 #[test]
 fn cli_assesses_and_traces_after_merge_into_fresh_archive() -> Result<()> {
-    use std::{fs, process::Command};
+    use std::fs;
     let trial = Scenario::new()?;
     trial.confirm_local_execution()?;
     let head = trial.head()?;
@@ -442,24 +506,12 @@ fn cli_assesses_and_traces_after_merge_into_fresh_archive() -> Result<()> {
         .extract(head.id()?, &file, &Default::default(), Default::default())?;
     let query = directory.path().join("query.json");
     fs::write(&query, serde_json::to_vec(&trial.measured)?)?;
-    let cmd = |args: &[&str]| -> Result<Value> {
-        let output = Command::new(env!("CARGO_BIN_EXE_nao"))
-            .arg("--db")
-            .arg(directory.path().join("recipient.nao"))
-            .args(args)
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(serde_json::from_slice(&output.stdout)?)
-    };
+    let cmd = |args: &[&str]| support::run_json(directory.path(), "recipient.nao", args);
     let head = head.id()?.to_string();
     cmd(&[
         "merge",
+        "--source",
         file.to_str().context("archive path")?,
-        "--expected-head",
         &head,
     ])?;
     let assessment = cmd(&["assess", &head, query.to_str().context("query path")?])?;
@@ -495,15 +547,9 @@ fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() 
         )?;
         fixture::sign(a, withdrawal, FOREIGN, "notice", 9)?;
         let head = trial.head()?;
-        let impact = a.impact_with_policy(&head, withdrawal, 1000, Some(trial.measured.policy))?;
+        let impact = a.impact(&head, withdrawal, 1000, Some(trial.measured.policy))?;
         assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
-        assert_eq!(
-            impact
-                .by_kind
-                .get("argument")
-                .is_some_and(|ids| ids.contains(&trial.measured.arguments[0])),
-            affected
-        );
+        support::assert_impact(&impact, "argument", trial.measured.arguments[0], affected);
         let receipt = assess(a, &head, &trial.measured)?;
         assert_eq!(
             receipt.result,
@@ -513,6 +559,47 @@ fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() 
                 Standing::Refuted
             })
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_challenged_calibration_use_retains_its_event_across_an_identity() -> Result<()> {
+    for (mode, interval, affected) in [
+        ("axial", [1, 1], true),
+        ("axial", [2, 2], false),
+        ("lateral", [2, 1], false),
+        ("axial", [2, 1], true),
+    ] {
+        let trial = Scenario::new()?;
+        trial.confirm_local_execution()?;
+        let a = &trial.archive;
+        let signature = fixture::sign(a, trial.correction, FOREIGN, "calibration", 1)?;
+        let withdrawal = put(
+            a,
+            Kind::Notice,
+            "North attestation scope",
+            FOREIGN,
+            json!({"action":"withdraw","reason":"calibration review","mode":mode,"interval":interval}),
+            vec![link("target", signature)],
+        )?;
+        fixture::sign(a, withdrawal, FOREIGN, "notice", 9)?;
+        let head = trial.head()?;
+        let impact = a.impact(&head, withdrawal, 1000, Some(trial.measured.policy))?;
+        assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
+        support::assert_impact(&impact, "argument", trial.measured.arguments[0], affected);
+        // The correction itself covers only the first event, even when the
+        // attestation challenge would include a later measurement.
+        support::assert_impact(&impact, "argument", trial.outside.arguments[0], false);
+        support::assert_impact(&impact, "argument", trial.repeat.arguments[0], false);
+        let report = a.assess_and_deposit_report(head.id()?, &trial.measured)?;
+        let expected = if affected {
+            Standing::Unresolved
+        } else {
+            Standing::Refuted
+        };
+        assert_eq!(report.receipt.result, Some(expected), "{mode} {interval:?}");
+        assert!(a.replay_local_assessment(report.id)?.matches);
     }
     Ok(())
 }
@@ -568,14 +655,9 @@ fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<
     let outside = assess(a, &head, &outside)?;
     assert_eq!(outside.result, Some(Standing::Supported));
     assert!(outside.horizon_complete && outside.applicable_notices.is_empty());
-    let impact = a.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
+    let impact = a.impact(&head, withdrawal, 10_000, Some(query.policy))?;
     assert_eq!(impact.by_kind["argument"], [query.arguments[0]].into());
-    assert!(
-        !impact
-            .by_kind
-            .get("assessment")
-            .is_some_and(|ids| ids.contains(&identity))
-    );
+    support::assert_impact(&impact, "assessment", identity, false);
     Ok(())
 }
 
@@ -610,14 +692,9 @@ fn foreign_withdrawal_reaches_local_receipt() -> Result<()> {
     let current = assess(archive, &head, &query)?;
     assert_eq!(current.result, Some(Standing::Unresolved));
     assert!(current.applicable_notices.contains(&withdrawal));
-    let impact = archive.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
+    let impact = archive.impact(&head, withdrawal, 10_000, Some(query.policy))?;
     assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
-    assert!(
-        impact
-            .by_kind
-            .get("assessment")
-            .is_some_and(|ids| ids.contains(&receipt))
-    );
+    support::assert_impact(&impact, "assessment", receipt, true);
     Ok(())
 }
 
@@ -804,9 +881,9 @@ fn delegation_reassesses_only_the_use_affected_by_a_linked_correction() -> Resul
     let current = assess(archive, &head, &affected)?;
     assert_eq!(current.result, Some(Standing::Unresolved));
     assert!(current.applicable_notices.contains(&trial.correction));
-    assert!(current.checks.iter().any(|check| {
+    support::assert_check(&current, |check| {
         check.test == "delegated calibration applicability" && check.status == Status::Unknown
-    }));
+    });
     assert_standing(archive, &head, &outside, Standing::Supported)?;
     assert_standing(archive, &before_identity, &affected, Standing::Supported)?;
 

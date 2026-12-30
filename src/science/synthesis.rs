@@ -1,35 +1,35 @@
 //! Interpret checked arguments as an additional measurement or as a typed judgment.
 //! Fact labels come from the current assessment, never from a supplied transcript.
 use super::{
-    Calculation, Document, Engine, Id, Inputs, Kind, MAX_ITEMS, Members, Problem::*, Type, Value,
-    label,
+    Calculation, Engine, MAX_ITEMS, Problem::*, Type, Value, check_record, check_type, label,
 };
-use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch};
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use crate::evaluation::{ArgumentEvidence, ArgumentView, Receipt, ReceiptBranch};
+use crate::prelude::*;
+use std::borrow::Cow;
 
-crate::profile::unique_json::json_object! {
+json_object! {
     /// A policy-specific conclusion with its resolved inputs and calculation.
-    #[derive(Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct Synthesis {
         pub derivation: Id,
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        /// A declared condition is itself a checked argument of the method.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub condition: Option<Id>,
+        /// Only a named comparison has two bindings to already issued readings.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "unique_json::named")]
+        pub readings: BTreeMap<String, Id>,
+        #[serde(deserialize_with = "unique_json::named")]
         pub facts: BTreeMap<String, String>,
         /// Ordered projections over all selected arguments, by parameter name.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        #[serde(deserialize_with = "unique_json::named")]
         pub series: BTreeMap<String, Id>,
         pub calculation: Calculation,
     }
 }
 
-crate::profile::unique_json::exact_enum! {
+exact_enum! {
     /// When the policy requests a typed judgment, no four-state result is substituted
     /// if a premise, an argument or the judgment itself cannot be checked.
     #[derive(Debug, PartialEq, Eq)]
@@ -62,6 +62,7 @@ impl Judgment {
 pub(crate) enum Unary {
     Standing,
     Conditional,
+    Score,
     Method,
     Checked,
     SourceBytes,
@@ -96,10 +97,10 @@ fn yes(test: bool) -> &'static str {
 /// A calculation can precede a failed source check. Keep its transcript
 /// visible to diagnostic programs, but never project it as a checked value.
 struct Selected<'a> {
-    proof: &'a ArgumentEvidence,
+    view: ArgumentView<'a>,
     calculation: Option<&'a Calculation>,
     checked: bool,
-    sources: std::cell::OnceCell<BTreeSet<Id>>,
+    sources: std::cell::OnceCell<IdSet>,
 }
 
 enum Fact<'a> {
@@ -109,18 +110,20 @@ enum Fact<'a> {
 }
 
 impl<'a> Selected<'a> {
-    fn source_ids(&self) -> &BTreeSet<Id> {
+    fn source_ids(&self) -> &IdSet {
         self.sources
-            .get_or_init(|| self.proof.sources.iter().map(|s| s.source).collect())
+            .get_or_init(|| self.view.proof.sources.iter().map(|s| s.source).collect())
     }
 
     fn compare(&self, op: Binary, other: &Self) -> &'static str {
         use Binary::*;
-        let missing = self.proof.sources.is_empty() || other.proof.sources.is_empty();
+        let left = &self.view.proof.sources;
+        let right = &other.view.proof.sources;
+        let missing = left.is_empty() || right.is_empty();
         match (op, self.calculation, other.calculation) {
             (SharedSource | SameCitations, _, _) if missing => "unknown",
             (SharedSource, _, _) => yes(!self.source_ids().is_disjoint(other.source_ids())),
-            (SameCitations, _, _) => yes(self.proof.sources == other.proof.sources),
+            (SameCitations, _, _) => yes(left == right),
             (_, None, _) | (_, _, None) => "unknown",
             (SameAssumptions, Some(a), Some(b)) => yes(a.assumptions == b.assumptions),
             (SharedAssumption, Some(a), Some(b)) => yes(!a.assumptions.is_disjoint(&b.assumptions)),
@@ -135,7 +138,7 @@ impl<'a> Selected<'a> {
         let Some(calculation) = self.calculation else {
             return "unknown";
         };
-        let methods = self.proof.sources.iter().map(|source| {
+        let methods = self.view.proof.sources.iter().map(|source| {
             if calculation.matched_source_bytes.contains(&source.record) {
                 return "exact";
             }
@@ -153,11 +156,15 @@ impl<'a> Selected<'a> {
 
     fn unary(&self, op: Unary) -> Result<Fact<'a>> {
         use Unary::*;
-        let a = self.proof;
+        let a = self.view.proof;
         Ok(Fact::Label(match op {
             Value => return Ok(Fact::Calculated(None)),
             Evidence => return Ok(Fact::Evidence),
             Checked => yes(self.checked),
+            Score => {
+                ensure!(self.checked, UncheckedArgument(a.argument));
+                self.view.score().as_str()
+            }
             Standing => a.result.map_or("no_standing", |side| side.as_str()),
             Conditional => a.conditional_result.map(|s| s.as_str()).unwrap_or("none"),
             Method => a.method.as_deref().context(Invalid)?,
@@ -182,14 +189,12 @@ impl<'a> Selected<'a> {
 }
 
 impl Engine<'_> {
-    fn project(
-        &mut self,
-        receipt: &Receipt,
-        argument: &Selected<'_>,
-        fact: Fact<'_>,
-        schema: Id,
-    ) -> Result<Value> {
-        let proof = argument.proof;
+    fn project(&mut self, argument: &Selected<'_>, fact: Fact<'_>, schema: Id) -> Result<Value> {
+        let ArgumentView {
+            proof,
+            checks,
+            branches,
+        } = argument.view;
         match fact {
             Fact::Label(tag) => match &self.types[&schema] {
                 Type::Datatype(_) => self.literal(schema, &json!([tag])),
@@ -211,13 +216,11 @@ impl Engine<'_> {
                 } else {
                     &calculation.value
                 };
-                ensure!(value.closed() && value.kind() == Some(schema), Incompatible);
+                check_type(value.closed() && value.kind() == Some(schema))?;
                 self.spend(1)?;
                 Ok(value.clone())
             }
             Fact::Evidence => {
-                let checks = receipt.checks.get(proof.checks.clone()).context(Invalid)?;
-                let branches = proof.branches_in(receipt)?;
                 // Rebase the slices to avoid revealing the order of the submitted arguments.
                 let mut local = serde_json::to_value(proof)?;
                 local["checks"] = json!(0..checks.len());
@@ -237,12 +240,11 @@ impl Engine<'_> {
         &mut self,
         record: Id,
         schema: Id,
-        receipt: &Receipt,
         arguments: &BTreeMap<Cow<'_, str>, Selected<'_>>,
     ) -> Result<Value> {
         let item = self.types[&schema].item()?;
         let doc = self.document(record)?;
-        ensure!(doc.kind == Kind::Derivation, Invalid);
+        check_record(doc.kind == Kind::Derivation)?;
         self.data_fields(doc, &["fact"])?;
         ensure!(doc.same_context(self.target), OutsideScope);
         let name = doc.text_field("fact").context(Invalid)?;
@@ -255,28 +257,77 @@ impl Engine<'_> {
                 Some(op) => argument.unary(op)?,
                 None => Fact::Calculated(Some(links.named("measure", name)?)),
             };
-            values.push(self.project(receipt, argument, fact, item)?);
+            values.push(self.project(argument, fact, item)?);
         }
         links.finish()?;
-        Ok(self.group_value(schema, record, Members::Items(values.into())))
+        Ok(self.group_value(schema, record, values))
     }
 }
 
 /// Bind every selected argument once by name. Reversing query order cannot
 /// silently change which argument is assigned to a program parameter.
-pub(crate) fn synthesize<'a, 'r>(
-    inputs: Inputs<'a>,
-    grants: std::rc::Rc<super::Grants>,
-    claim: &'a Document,
+pub(crate) fn synthesize<'r>(
+    mut engine: Engine<'_>,
     derivation: Id,
     receipt: &'r Receipt,
-    checked: &BTreeSet<Id>,
-    (budget, remaining): (usize, &mut usize),
-) -> Result<Synthesis> {
-    let mut engine = Engine::new(inputs, grants, claim, budget);
+    checked: &IdSet,
+    remaining: &mut usize,
+    named: bool,
+) -> Result<(Synthesis, super::Requirements)> {
     let document = engine.document(derivation)?;
-    ensure!(document.kind == Kind::Derivation, Invalid);
-    ensure!(document.same_context(claim), OutsideScope);
+    check_record(document.kind == Kind::Derivation)?;
+    ensure!(document.same_context(engine.target), OutsideScope);
+    if document.has_role(super::COMPARE_READING_ROLE) {
+        check_record(named && document.inputs.len() == 3)?;
+        engine.data_fields(document, &[])?;
+        let mut links = super::Bindings::new(document)?;
+        let program = engine.function(links.one("method")?, 0)?;
+        let readings = links.take(super::COMPARE_READING_ROLE);
+        links.finish()?;
+        check_record(
+            readings.len() == 2
+                && program.signature.parameters.len() == 2
+                && readings.values().collect::<BTreeSet<_>>().len() == 2,
+        )?;
+        let mut condition = None;
+        let args = super::program::values(&program.signature.parameters, |name, kind| {
+            let id = readings.get(name).context(SelectionMismatch)?;
+            for reading in receipt.typed_results() {
+                engine.spend(1)?;
+                if reading.derivation != *id {
+                    continue;
+                }
+                let value = &reading.calculation.value;
+                ensure!(
+                    reading.readings.is_empty() && value.closed(),
+                    JudgmentIncomplete
+                );
+                check_type(*condition.get_or_insert(reading.condition) == reading.condition)?;
+                if let Value::Truth { value } = value {
+                    return engine.symbol(kind, if *value { "true" } else { "false" });
+                }
+                check_type(value.kind() == Some(kind))?;
+                return Ok(value.clone());
+            }
+            bail!(JudgmentIncomplete)
+        })?;
+        let result = engine.run_bound(&program, &args, 0)?;
+        let (calculation, required) = engine.finish_bounded(result, remaining)?;
+        return Ok((
+            Synthesis {
+                derivation,
+                condition: condition.flatten(),
+                readings: readings
+                    .into_iter()
+                    .map(|(name, id)| (name.to_owned(), id))
+                    .collect(),
+                facts: Default::default(),
+                series: Default::default(),
+                calculation,
+            },
+            required,
+        ));
+    }
     engine.data_fields(document, &["facts", "all_arguments"])?;
     let all: bool = document
         .field_or_default("all_arguments")
@@ -287,21 +338,28 @@ pub(crate) fn synthesize<'a, 'r>(
     let method = links.one("method")?;
     let selected = links.take("argument");
     let mut inputs = links.take("input");
+    let conditions = links.take("condition");
+    check_record(conditions.len() <= 1)?;
+    let condition = if let Some((name, id)) = conditions.into_iter().next() {
+        check_record(inputs.insert(name, id).is_none())?;
+        Some(id)
+    } else {
+        None
+    };
     let mut series = links.take("series");
     let measures = links.take("measure");
     let mut used_measures = BTreeSet::new();
     links.finish()?;
     let proofs = &receipt.argument_evidence;
     let count = if all {
-        ensure!(selected.is_empty(), Invalid);
+        check_record(selected.is_empty())?;
         proofs.len()
     } else {
         selected.len()
     };
-    ensure!(
-        (1..=engine.grants.limits.arity).contains(&(facts.len() + series.len())),
-        Invalid
-    );
+    check_record(
+        (facts.len() + series.len()) > 0 && engine.meter.arity.permits(facts.len() + series.len()),
+    )?;
     ensure!(count <= MAX_ITEMS, Limit);
     ensure!(count > 0 && count == proofs.len(), SelectionMismatch);
 
@@ -310,13 +368,8 @@ pub(crate) fn synthesize<'a, 'r>(
     let mut evidence = BTreeMap::new();
     let mut bind = |name, proof: &'r ArgumentEvidence| -> Result<()> {
         engine.spend(1 + proof.sources.len() + proof.branches.len())?;
-        let calculation = proof
-            .branches_in(receipt)?
-            .iter()
-            .find_map(|branch| match branch {
-                ReceiptBranch::Calculation { calculation } => Some(calculation.as_ref()),
-                _ => None,
-            });
+        let view = proof.in_receipt(receipt)?;
+        let calculation = view.branches.iter().find_map(ReceiptBranch::calculation);
         if let Some(c) = calculation {
             engine
                 .spend(c.assumptions.len() + c.matched_source_bytes.len() + c.derivations.len())?;
@@ -324,7 +377,7 @@ pub(crate) fn synthesize<'a, 'r>(
         evidence.insert(
             name,
             Selected {
-                proof,
+                view,
                 calculation,
                 checked: checked.contains(&proof.argument),
                 sources: Default::default(),
@@ -339,33 +392,29 @@ pub(crate) fn synthesize<'a, 'r>(
     } else {
         let mut by_id: BTreeMap<_, _> = proofs.iter().map(|p| (p.argument, p)).collect();
         for (alias, id) in selected {
-            ensure!(label(alias), Invalid);
+            check_record(label(alias))?;
             let proof = by_id.remove(&id).context(SelectionMismatch)?;
             bind(Cow::Borrowed(alias), proof)?;
         }
     }
     let program = engine.function(method, 0)?;
-    let mut args = Vec::with_capacity(program.signature.parameters.len());
     let mut used = BTreeSet::new();
     let mut resolved = BTreeMap::new();
     let mut projections = BTreeMap::new();
-    for (name, kind) in &program.signature.parameters {
-        if let Some(record) = series.remove(name.as_str()) {
-            args.push(engine.series(record, *kind, receipt, &evidence)?);
-            projections.insert(name.clone(), record);
-            continue;
+    let args = super::program::values(&program.signature.parameters, |name, kind| {
+        if let Some(record) = series.remove(name) {
+            projections.insert(name.to_owned(), record);
+            return engine.series(record, kind, &evidence);
         }
-        let Some(selection) = facts.remove(name.as_str()) else {
-            let input = inputs.remove(name.as_str()).context(Invalid)?;
-            args.push(engine.parameter(input, *kind, 1)?);
-            continue;
+        let Some(selection) = facts.remove(name) else {
+            return engine.parameter(inputs.remove(name).context(Invalid)?, kind, 1);
         };
         let [op, left, rest @ ..] = selection.as_slice() else {
             bail!(Invalid)
         };
         let mut read = |key: &str| -> Result<_> {
             let argument = evidence.get(key).context(Invalid)?;
-            used.insert(argument.proof.argument);
+            used.insert(argument.view.proof.argument);
             Ok(argument)
         };
         let a = read(left)?;
@@ -381,27 +430,32 @@ pub(crate) fn synthesize<'a, 'r>(
         let origin = match &fact {
             Fact::Label(tag) => (*tag).to_owned(),
             Fact::Calculated(Some(id)) => id.to_string(),
-            Fact::Calculated(None) | Fact::Evidence => a.proof.argument.to_string(),
+            Fact::Calculated(None) | Fact::Evidence => a.view.proof.argument.to_string(),
         };
-        args.push(engine.project(receipt, a, fact, *kind)?);
-        resolved.insert(name.clone(), origin);
-    }
+        resolved.insert(name.to_owned(), origin);
+        engine.project(a, fact, kind)
+    })?;
     ensure!(
         !projections.is_empty() || used.len() == evidence.len(),
         SelectionMismatch
     );
-    ensure!(
+    check_record(
         inputs.is_empty()
             && facts.is_empty()
             && used_measures.len() == measures.len()
             && series.is_empty(),
-        Invalid
-    );
+    )?;
     let value = engine.run_bound(&program, &args, 0)?;
-    Ok(Synthesis {
-        derivation,
-        facts: resolved,
-        series: projections,
-        calculation: engine.finish_bounded(value, remaining)?,
-    })
+    let (calculation, requirements) = engine.finish_bounded(value, remaining)?;
+    Ok((
+        Synthesis {
+            derivation,
+            condition,
+            readings: Default::default(),
+            facts: resolved,
+            series: projections,
+            calculation,
+        },
+        requirements,
+    ))
 }

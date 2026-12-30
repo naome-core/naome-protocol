@@ -2,11 +2,9 @@
 
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::path::Path;
+#[path = "support/cli.rs"]
+pub mod cli;
 
 struct Client<'a> {
     root: &'a Path,
@@ -16,6 +14,14 @@ struct Client<'a> {
 impl<'a> Client<'a> {
     fn pair(root: &'a Path) -> [Self; 2] {
         ["sender.nao", "reader.nao"].map(|db| Self { root, db })
+    }
+
+    fn admit(&self, receiver: &str, definitions: Value, permissions: Value) -> Result<Value> {
+        self.run(
+            &["science", "admit", "-"],
+            json!({ "receiver": receiver, "definitions": definitions, "permissions": permissions }),
+            true,
+        )
     }
 
     fn replay(&self, issued: &str, report: &Value) -> Result<()> {
@@ -41,35 +47,25 @@ impl<'a> Client<'a> {
     }
 
     fn run(&self, args: &[&str], data: Value, success: bool) -> Result<Value> {
-        let mut job = Command::new(env!("CARGO_BIN_EXE_nao"))
-            .current_dir(self.root)
-            .args(["--db", self.db])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if !data.is_null() {
-            job.stdin
-                .take()
-                .unwrap()
-                .write_all(&serde_json::to_vec(&data)?)?;
-        }
-        let result = job.wait_with_output()?;
-        assert_eq!(result.status.success(), success, "{args:?}: {result:?}");
-        Ok(serde_json::from_slice(if success {
-            &result.stdout
+        let mut command = cli::explicit(self.root, self.db, args);
+        let output = if data.is_null() {
+            command.output()?
         } else {
-            &result.stderr
-        })?)
+            cli::pipe(&mut command, &serde_json::to_vec(&data)?)?
+        };
+        if success {
+            cli::data(&output)
+        } else {
+            cli::failure(&output)
+        }
     }
     fn call(&self, args: &[&str]) -> Result<Value> {
-        self.run(args, Value::Null, true)
+        cli::run_json(self.root, self.db, args)
     }
     fn send(&self, reader: &Self, issued: &str, claim: &str) -> Result<()> {
         let path = format!("{}-{}.nao", self.db, issued.replace(':', "-"));
         self.call(&["extract", issued, &path])?;
-        let merge = ["merge", &path, "--expected-head", issued];
+        let merge = ["merge", "--source", &path, issued];
         reader.run(&["show", issued, claim], Value::Null, false)?;
         let first = reader.call(&merge)?;
         assert_eq!(reader.call(&merge)?, first);
@@ -191,21 +187,10 @@ fn a_recipient_checks_a_signed_report_under_its_own_policy() -> Result<()> {
         serde_json::from_value(sender.call(&["snapshot", "study", "--continue"])?)?;
     sender.send(&reader, &issued, &observation)?;
     let admit = |key: &str| -> Result<String> {
-        Ok(serde_json::from_value(reader.run(
-            &[
-                "science",
-                "admit",
-                "peer",
-                "-",
-                "--procedure",
-                &plan,
-                "--procedure-key",
-                &investigator,
-                "--readback-key",
-                key,
-            ],
+        Ok(serde_json::from_value(reader.admit(
+            "peer",
             json!([]),
-            true,
+            json!({"procedures":[plan],"procedure_keys":[investigator],"readback_keys":[key]}),
         )?)?)
     };
     let accepted = admit(&worker)?;
@@ -239,7 +224,7 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let [sender, reader] = Client::pair(root);
-    let capabilities = sender.call(&["capabilities"])?;
+    let capabilities = sender.call(&["describe", "--capabilities"])?;
     let scope = capabilities["science"]["scope"].as_str().unwrap();
     let role = capabilities["science"]["rule_role"].as_str().unwrap();
     assert_eq!(
@@ -316,15 +301,8 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
         let arg = put("argument", json!({"method":"defined-rule"}), links)?;
         Ok(json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}))
     };
-    let admit = ["science", "admit", "sender", "-"];
-    let mut defs = vec![
-        dim,
-        kind.clone(),
-        unit.clone(),
-        method.clone(),
-        rule.clone(),
-    ];
-    let issuer = sender.run(&admit, json!(defs), true)?;
+    let mut defs = vec![dim, kind, unit.clone(), method.clone(), rule.clone()];
+    let issuer = sender.admit("sender", json!(defs), json!({}))?;
     let mut query = proposition(&sender, &rule, "中央値は3を超える", &issuer)?;
     let head = sender.call(&["snapshot", "study"])?;
     let report = sender.assess(&head, &query, "supported")?;
@@ -338,12 +316,11 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
     let issued = issued.as_str().unwrap();
     sender.send(&reader, issued, query["target"].as_str().unwrap())?;
     reader.replay(issued, &report)?;
-    let select = ["science", "admit", "reader", "-"];
-    let receiver = reader.run(&select, json!(defs), true)?;
+    let receiver = reader.admit("reader", json!(defs), json!({}))?;
     assert_ne!(receiver, issuer);
     let policy = receiver.as_str().unwrap();
     let remaining: Vec<_> = defs.iter().filter(|d| *d != &method).collect();
-    let limited = reader.run(&select, json!(remaining), true)?;
+    let limited = reader.admit("reader", json!(remaining), json!({}))?;
     let local = reader.call(&["snapshot", "receiver", "--parent", issued])?;
     let local = local.as_str().unwrap();
     let calc = reader.call(&["science", "compute", local, policy, &median])?;
@@ -397,7 +374,7 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
     )?;
     defs.retain(|d| d != &rule);
     defs.push(revised.clone());
-    let selected = reader.run(&select, json!(defs), true)?;
+    let selected = reader.admit("reader", json!(defs), json!({}))?;
     let mut proposal = proposition(
         &reader,
         &revised,
@@ -420,7 +397,7 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
             .any(|t| t["key"]["code"] == "unadmitted_definition"
                 && t["key"]["inputs"] == json!([revised]))
     );
-    proposal["policy"] = sender.run(&admit, json!(defs), true)?;
+    proposal["policy"] = sender.admit("sender", json!(defs), json!({}))?;
     let accepted = sender.call(&["snapshot", "review", "--parent", returned])?;
     let checked = sender.assess(&accepted, &proposal, "refuted")?;
     assert_eq!(
@@ -438,7 +415,7 @@ fn an_imported_relation_and_checker_need_independent_admission_even_after_replay
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let [sender, reader] = Client::pair(root);
-    let capabilities = sender.call(&["capabilities"])?;
+    let capabilities = sender.call(&["describe", "--capabilities"])?;
     let science = &capabilities["science"];
     for name in ["datatype", "assumption", "evaluator"] {
         assert!(
@@ -524,9 +501,8 @@ fn an_imported_relation_and_checker_need_independent_admission_even_after_replay
     };
     let mut known = query(&checker)?;
     let mut unknown = query(&opaque)?;
-    let admit = ["science", "admit", "author", "-"];
     let defs = json!([object, pair, axiom, transitive, checker]);
-    known["policy"] = sender.run(&admit, defs.clone(), true)?;
+    known["policy"] = sender.admit("author", defs.clone(), json!({}))?;
     let initial = sender.call(&["snapshot", "order"])?;
     let report = sender.assess(&initial, &known, "supported")?;
     let issued = sender.call(&["snapshot", "order", "--continue"])?;
@@ -544,10 +520,13 @@ fn an_imported_relation_and_checker_need_independent_admission_even_after_replay
     )?;
     reader.replay(issued, &report)?;
 
-    let choose = ["science", "admit", "reviewer", "-"];
-    known["policy"] = reader.run(&choose, json!([object, pair, transitive, checker]), true)?;
-    unknown["policy"] = reader.run(&choose, json!([object, pair, opaque]), true)?;
-    let complete = reader.run(&choose, defs, true)?;
+    known["policy"] = reader.admit(
+        "reviewer",
+        json!([object, pair, transitive, checker]),
+        json!({}),
+    )?;
+    unknown["policy"] = reader.admit("reviewer", json!([object, pair, opaque]), json!({}))?;
+    let complete = reader.admit("reviewer", defs, json!({}))?;
     let local = reader.call(&["snapshot", "review", "--parent", issued])?;
     for (q, code, id) in [
         (known.clone(), "unadmitted_definition", axiom.as_str()),
@@ -581,7 +560,7 @@ fn the_recipient_selects_the_machine_and_replays_a_typed_comparison() -> Result<
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let [sender, reader] = Client::pair(root);
-    let caps = sender.call(&["capabilities"])?;
+    let caps = sender.call(&["describe", "--capabilities"])?;
     let spec = &caps["science"];
     assert!(
         spec["definition_types"]
@@ -691,25 +670,11 @@ fn the_recipient_selects_the_machine_and_replays_a_typed_comparison() -> Result<
         &state, &other, &tag, &identity, &halt, &step, &unrelated, &verdict, &machine,
     ];
     let permit = |client: &Client, name: &str, limit: u32| {
-        client.run(
-            &[
-                "science",
-                "admit",
-                name,
-                "-",
-                "--argument",
-                &first,
-                "--argument",
-                &second,
-                "--argument",
-                &wrong,
-                "--machine",
-                &format!("{machine}={limit}"),
-                "--synthesis",
-                &compare,
-            ],
+        client.admit(
+            name,
             json!(defs),
-            true,
+            json!({"arguments":[first,second,wrong],
+            "machines":[[machine,limit]],"synthesis":compare}),
         )
     };
     let mut query = json!({"target":claim,"arguments":[first],"policy":permit(&sender,"issuer",1)?,"budget":2000});
@@ -741,8 +706,11 @@ fn the_recipient_selects_the_machine_and_replays_a_typed_comparison() -> Result<
         )?;
         let suite =
             |steps, ok| sender.run(&["suite", ".", "--max-total-steps", steps], Value::Null, ok);
+        let issue = suite("11999", false)?;
+        assert_eq!(issue["code"], "suite_limit");
+        assert_eq!(issue["limit"], "total_steps");
         assert!(
-            suite("11999", false)?["error"]
+            issue["error"]
                 .as_str()
                 .unwrap()
                 .contains("--max-total-steps")
@@ -792,7 +760,7 @@ fn a_recipient_can_regenerate_a_theoretical_plan_without_an_action_catalog() -> 
     let [sender, reader] = Client::pair(dir.path());
     let owner = sender.blob("owner", "Research group")?;
     let source = sender.blob("method", "Study the next dimension after the observed one.")?;
-    let caps = sender.call(&["capabilities"])?;
+    let caps = sender.call(&["describe", "--capabilities"])?;
     let science = &caps["science"];
     let define = sender.definitions(
         "conjectures",
@@ -840,12 +808,12 @@ fn a_recipient_can_regenerate_a_theoretical_plan_without_an_action_catalog() -> 
         vec![edge("generator", &generator, "")],
     )?;
     let definitions = json!([bytes, generator]);
-    let admit = ["science", "admit", "reader", "-"];
-    let denied = sender.run(&admit, definitions.clone(), true)?;
-    let mut permit = admit.to_vec();
-    let grant = format!("{generator}=10000,1");
-    permit.extend(["--wasm", &grant]);
-    let policy = sender.run(&permit, definitions, true)?;
+    let denied = sender.admit("reader", definitions.clone(), json!({}))?;
+    let policy = sender.admit(
+        "reader",
+        definitions,
+        json!({"wasm":[[generator,{"fuel":10000,"pages":1}]]}),
+    )?;
     let head = sender.call(&["snapshot", "trial"])?;
     let request = json!({"question":question,"generator":generator,"limit":1,"budget":1000});
     let propose = |client: &Client<'_>, policy: &Value, success| {
@@ -882,6 +850,7 @@ fn encoded_source_limits_are_independent_of_storage_layout() -> Result<()> {
     let blob = author.blob("sample", "xABy")?;
     let file: String = serde_json::from_value(author.call(&[
         "capture",
+        "file",
         "sample",
         "text/plain",
         "--chunk-size",
@@ -902,17 +871,10 @@ fn encoded_source_limits_are_independent_of_storage_layout() -> Result<()> {
     let head: String = serde_json::from_value(author.call(&["snapshot", "study"])?)?;
     author.send(&peer, &head, &ids[0])?;
     for limit in [1, 2, 3] {
-        let policy = peer.run(
-            &[
-                "science",
-                "admit",
-                "reader",
-                "-",
-                "--max-source-bytes",
-                &limit.to_string(),
-            ],
+        let policy = peer.admit(
+            "reader",
             json!([schema]),
-            true,
+            json!({"limits":{"source_bytes":limit}}),
         )?;
         let horizon = peer.call(&["snapshot", "reader", "--parent", &head])?;
         for id in &ids {
@@ -1011,11 +973,7 @@ fn independent_readers_recover_precise_differences_after_archive_merge() -> Resu
     let head: String = serde_json::from_value(author.call(&["snapshot", "study"])?)?;
     author.send(&peer, &head, &tasks[0].0)?;
     for (client, name) in [(&author, "author"), (&peer, "recipient")] {
-        let policy = client.run(
-            &["science", "admit", name, "-"],
-            json!([dimension, count, unit, difference]),
-            true,
-        )?;
+        let policy = client.admit(name, json!([dimension, count, unit, difference]), json!({}))?;
         let horizon = client.call(&["snapshot", name, "--parent", &head])?;
         for (id, expected) in &tasks {
             let result = client.call(&[

@@ -1,12 +1,9 @@
 //! Structured identities for unfinished work. Display messages may be translated independently.
 use super::Receipt;
-use crate::wire::Id;
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 
-crate::profile::unique_json::json_object! {
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct OpenTaskKey {
         pub code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -19,8 +16,8 @@ crate::profile::unique_json::json_object! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub authority: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        #[serde(deserialize_with = "crate::profile::unique_json::set")]
-        pub inputs: BTreeSet<Id>,
+        #[serde(deserialize_with = "unique_json::set")]
+        pub inputs: IdSet,
     }
 }
 
@@ -74,9 +71,7 @@ impl std::ops::Deref for OpenTasks {
     }
 }
 
-crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
+json_object! {
     struct TaskEntry<K, M> {
         key: K,
         message: M,

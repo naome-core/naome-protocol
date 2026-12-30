@@ -1,5 +1,5 @@
 pub mod support;
-use crate::support::fixture::{public_key, put, query, sign};
+use crate::support::fixture::{public_key, put, query, research_policy, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{SourceUse, Standing, WarrantBasis},
@@ -23,11 +23,9 @@ fn opening_date(db: &Archive) -> Result<Id> {
 
 fn policy(db: &Archive, required_for: Value, source: Id, predicate: &str) -> Result<Id> {
     let key = public_key(19);
-    put(
+    research_policy(
         db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"keys":{"archivist":[key],"assessor":[key]},
             "source_required_for":required_for,
             "input_correction_keys":{SCOPE:{(source.to_string()):[key]}},
@@ -96,7 +94,7 @@ fn signed_rules_reject_duplicate_members_before_they_can_supply_a_warrant() -> R
     let head = db.snapshot_id("noncanonical policy", Default::default())?;
     let (_, receipt) = db.assess_and_deposit(head, &query(target, grant, &[arg])?)?;
     assert_eq!(receipt.result, Some(Standing::Unresolved));
-    assert!(receipt.checks.iter().any(|c| c.basis == "invalid keys"));
+    support::assert_check(&receipt, |c| c.basis == "invalid keys");
     for (field, path, diagnostic) in [
         ("rules", "/date/required", "invalid rules"),
         ("rules", "/date/scientific", "invalid rules"),
@@ -169,15 +167,12 @@ fn signed_native_links_must_match_the_recorded_query_and_evidence() -> Result<()
             "swapped" => d.inputs.swap(0, 1),
             "extra-witness" => {
                 d.inputs
-                    .push(support::named("source-witness", &source.to_string(), arg))
+                    .push(support::named("source-witness", source.to_string(), arg))
             }
             "tasks" => {
                 d.fields.insert("carried_open_tasks".into(), json!([]));
             }
-            "argument" => d.inputs.push(Link {
-                qualifier: "again".into(),
-                ..link("argument", arg)
-            }),
+            "argument" => d.inputs.push(support::named("argument", "again", arg)),
             "qualified" => d.inputs[1].qualifier = "other".into(),
             "query" => {
                 d.fields
@@ -201,7 +196,7 @@ fn signed_native_links_must_match_the_recorded_query_and_evidence() -> Result<()
     let peer = Archive::memory()?;
     peer.merge_head(&db, cut)?;
     let view = peer.head(cut)?;
-    let reports = peer.question_view(&view, question, 1000)?;
+    let reports = peer.question(&view, question, 1000, None)?;
     for (change, id, delegated) in cases {
         assert_eq!(
             peer.replay_assessment(&view, id)?.matches,
@@ -248,11 +243,9 @@ fn repeated_observations_share_inputs_but_not_policy_authority() -> Result<()> {
         json!({}),
         json!({"rules":false, "keys":{"unused":[public_key(1),public_key(1)]}}),
     ] {
-        let policy = put(
+        let policy = research_policy(
             &db,
-            Kind::Policy,
             "recipient",
-            "research-policy",
             fields,
             vec![link("admit-definition", rule)],
         )?;
@@ -272,14 +265,7 @@ fn repeated_observations_share_inputs_but_not_policy_authority() -> Result<()> {
 fn unregistered_methods_remain_recordable_and_do_not_gain_a_native_warrant() -> Result<()> {
     let db = Archive::memory()?;
     let claim = opening_date(&db)?;
-    let policy = put(
-        &db,
-        Kind::Policy,
-        "recipient",
-        "research-policy",
-        json!({"keys":{}}),
-        vec![],
-    )?;
+    let policy = research_policy(&db, "recipient", json!({"keys":{}}), vec![])?;
     for (fields, name, reason) in [
         (json!({}), None, "missing method"),
         (json!({"method":42}), None, "invalid method"),
@@ -316,8 +302,7 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let malformed = policy(&db, json!({"opening-date":true}), source, "opening-date")?;
     let cells = Cells::new(&db)?;
     let extent = cells.row(0);
-    let mut citation = link("source-input", source);
-    citation.qualifier = extent.to_string();
+    let citation = support::named("source-input", extent.to_string(), source);
     let citations = [citation.clone(), cells.pin()];
     let sourced = check(&db, target, "date", &citations)?;
     let bare = check(&db, target, "date", &[])?;
