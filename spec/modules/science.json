@@ -566,6 +566,12 @@
           "input": "ResearchStep",
           "output": "ResearchTrace",
           "record": "investigate",
+          "revise": {
+            "evidence": "revision-evidence",
+            "membership": "at_basis",
+            "original": "revised-from",
+            "reason": "revision_reason"
+          },
           "standing": false,
           "strategize": {
             "charges": "spent",
@@ -973,7 +979,7 @@
       "observe": "Anchor on the verified choice. Link decision and observation. Require a same-context Occurrence with a source-input absent as an observation from the choice cut. Any decision link must name that choice. An execution report must be observed. Reported outcomes do not prove physical execution. The choice ID is the external action key. Identical deposits on a pin are idempotent. At the selected current cut, revisit the unique linked report when present, reject ambiguity, and never execute any plan. A previous report for a different observation cannot be silently replaced.",
       "premises": "Check read permissions for the full input closure including the issuing policy. For notice discovery retain the issuing and recipient policies themselves, the event, its snapshot and all dependencies reached from its explicit step links. Stop at a verified predecessor and include the premises it already contributed at its own cut. A grant in the appended policy alone does not make another trial, argument or definition a premise. Follow a second explicit use of the same target normally. Include every predecessor and apply mandatory notices before depositing or resuming.",
       "reverse": "Anchor on a reproduced adopt decision. Link adoption, notice and signature. Require a nonblank reason, the original issuing policy and a later same-scope notice in the current notices. A withdrawal must target the candidate, proposal, registration, observation or trial signature. Verify its exact notice signature under both policies. A correct-input notice must instead name the signed observation or one of this trial's registered tasks as source-version. Require the replacement, evidence and exact source-specific signature checks of rules.investigation.consequence. Record reversed with the method and notice. Retain all notices and reassess. The notice itself already blocks a fresh application. Neither reversal nor the notice certifies the replacement, a revised comparison or another method.",
-      "revise": "Preserve the earlier choice or observed report via previous-step. Link question to a new Question and original-question to the earlier Question. For a report, use its choice as the basis. Require exactly one unqualified revised-from link on the new Question to the original, a nonblank revision_reason and one through max_items distinct unqualified revision-evidence links. Neither the new Question nor any revision evidence may occur in the basis input snapshot. Include any preceding reported observation in that evidence. Replay the earlier choices unchanged. The new objective governs its own plans. A choice for a Question with revised-from must continue from its verified revision or a report for that same Question. A change to a Plan alone never revises a question.",
+      "revise": "Preserve the earlier decision via previous-step. Link question to a new Question and original-question to the earlier Question. For a report use its verified choice as the basis. Require exactly one unqualified revised-from link on the new Question to the original and one through max_items distinct unqualified revision-evidence links. The new Question must be absent from the basis input snapshot. Its revision_reason is a string explaining what changed and why, with at least one character other than whitespace or a control. Preserve the author's terms, fields and method links on both questions. Require the current readable closure of every citation. Store the complete set of directly cited IDs as evidence. Compute at_basis as its intersection with the member IDs of the basis input snapshot and omit the empty set. Compare both sets on replay. Allow any mix of earlier and additional citations, including reinterpretation without a new observation. Keep a preceding report and its notices in the verified history even when the report is not cited. Membership describes only this cut. Absence does not imply a new measurement, prior concealment or an independent case. The reason records the author's judgment without granting it standing. Replay the earlier choices unchanged. The new objective governs its own plans. A choice for a Question with revised-from must continue from its verified revision or a report for that same Question. A change to a Plan alone never revises a question.",
       "strategize": {
         "registration": "A strategy is a Plan with unqualified question and method links, a version label, a Boolean frozen field and nonempty limits by named unit. Use the same subject and scope as the overall Question. Between one and max_items alternative links bind distinct labels to distinct action Plans. Each has limits and one unqualified question link to its own Question. Each action matches that Question in subject, scope and any objective. The optional stop field is a distinct label. The protocol assigns no meaning to the action text.",
         "report": "Apply observe. Also require an unqualified decision link to this assignment and one unqualified source-input to an outcome record. The report declares spent in exactly the assigned units. Reject a charge above any assigned limit. Emit accounted with observation ID, outcome ID, reported charges and the balance after subtracting them. Stop if all units are exhausted. The outcome is a mandatory operand on continuation. The report alone does not validate its scientific content, costs or independent origin.",
@@ -3948,6 +3954,9 @@
           {
             "additionalProperties": false,
             "properties": {
+              "at_basis": {
+                "$ref": "#/$defs/IdSet"
+              },
               "evidence": {
                 "$ref": "#/$defs/IdSet"
               },

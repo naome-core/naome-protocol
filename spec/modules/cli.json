@@ -514,6 +514,9 @@
         "snapshot": "head"
       },
       "ResearchResult": {
+        "at_basis": [
+          "member"
+        ],
         "baseline": "Calculation",
         "calculation": "Calculation",
         "candidate": "member",

@@ -581,7 +581,7 @@ fn decisions_require_usable_evidence_even_after_a_successful_replay() -> Result<
 }
 
 #[test]
-fn revising_a_premise_requires_new_evidence_and_preserves_both_objectives() -> Result<()> {
+fn revising_a_premise_requires_a_reason_and_preserves_both_objectives() -> Result<()> {
     use support::fixture::{public_key, sign};
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let old = s.put(
@@ -612,10 +612,7 @@ fn revising_a_premise_requires_new_evidence_and_preserves_both_objectives() -> R
         )
     };
     let new = new_question(thermal, "reference temperature changed")?;
-    let invalid = [
-        new_question(prior, "already known")?,
-        new_question(thermal, "  ")?,
-    ];
+    let invalid = [new_question(prior, "")?, new_question(thermal, "  ")?];
     let absent = new_question(Id::blob(b"not available"), "await calibration")?;
     let options = goals(new, revised)?;
     let changed = goals(old, revised)?;
@@ -645,8 +642,8 @@ fn revising_a_premise_requires_new_evidence_and_preserves_both_objectives() -> R
     let (cut, rev) = rounds::transfer(&s.db, next, policy, &revise(new), WORK)?;
     assert_eq!(rev.events[0], first.events[0]);
     assert!(
-        matches!(&rev.events[1].finding,ResearchResult::Revised{original,question,evidence,reason}
-        if *original==old && *question==new && evidence==&[thermal].into() && reason=="reference temperature changed")
+        matches!(&rev.events[1].finding,ResearchResult::Revised{original,question,evidence,at_basis,reason}
+        if *original==old && *question==new && evidence==&[thermal].into() && at_basis.is_empty() && reason=="reference temperature changed")
     );
     let branch = decision(new, rule, thermal, options, Some(rev.events[1].id));
     let (published, decision) = rounds::transfer(&s.db, cut, policy, &branch, WORK)?;
@@ -673,6 +670,197 @@ fn revising_a_premise_requires_new_evidence_and_preserves_both_objectives() -> R
         ResearchState::NeedEvidence
     );
     assert_eq!(peer.revisit(now, policy, previous, WORK)?, first);
+    Ok(())
+}
+
+#[test]
+fn a_new_interpretation_can_reuse_an_old_measurement_or_mix_it_with_later_evidence() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let [old, revised] = [s.above(qty, unit, 5)?, s.above(qty, unit, 2)?];
+    let [sample, control] = [s.number(unit, 4)?, s.number(unit, 7)?];
+    let q = s.put(
+        Kind::Question,
+        json!({"objective":"explain the residual","reading":"drift"}),
+        vec![link("test", old)],
+    )?;
+    let alternatives = |question| -> Result<_> {
+        Ok([
+            plan(&s, question, "repeat", "explain the residual")?,
+            plan(&s, question, "check units", "explain the residual")?,
+        ])
+    };
+    let policy = s.policy(None)?;
+    let receiver =
+        s.db.science_policy("second reader", &s.definitions, s.access)?;
+    let declined = s.policy(Some(old))?;
+    let choose = decision(q, old, sample, alternatives(q)?, None);
+    let prior = s.db.snapshot_id("data", Default::default())?;
+    let original = s.db.investigate(prior, policy, &choose, WORK)?;
+    let entry = original.events[0].id;
+    let branch = |ids: &[Id], why: Value| {
+        let links = [link("test", revised), link("revised-from", q)]
+            .into_iter()
+            .chain(ids.iter().map(|&id| link("revision-evidence", id)))
+            .collect();
+        s.put(
+            Kind::Question,
+            json!({"objective":"explain the residual",
+            "reading":"scale error","revision_reason":why}),
+            links,
+        )
+    };
+    let why = "The same residual exceeds the tolerance in the reference unit";
+    let reconsidered = branch(&[sample, control], json!(why))?;
+    let options = alternatives(reconsidered)?;
+    let no_new_data = s.db.snapshot_id("rereading", [prior].into())?;
+    let revise = |previous, question| ResearchStep::Revise { previous, question };
+    let (cut, reread) = rounds::transfer(
+        &s.db,
+        no_new_data,
+        policy,
+        &revise(entry, reconsidered),
+        WORK,
+    )?;
+    let result = &reread.events[1];
+    assert_eq!(reread.events[0], original.events[0]);
+    assert_eq!(reread.events[0].snapshot, prior);
+    assert_eq!(result.snapshot, no_new_data);
+    assert!(
+        matches!(&result.finding, ResearchResult::Revised {original, question, evidence, at_basis, reason}
+        if *original==q && *question==reconsidered && reason==why && evidence==at_basis && at_basis==&[sample,control].into())
+    );
+    assert!(s.db.revisit(cut, declined, result.id, WORK).is_err());
+    let revised_step = decision(reconsidered, revised, sample, options, Some(result.id));
+    let (continuation, changed) = rounds::transfer(&s.db, cut, policy, &revised_step, WORK)?;
+    assert!(
+        matches!(changed.events[2].finding, ResearchResult::Selected{plan,..} if plan == options[1])
+    );
+    assert_eq!(
+        s.db.read(continuation, q, "read")?.fields["reading"],
+        "drift"
+    );
+    assert_eq!(
+        s.db.read(continuation, reconsidered, "read")?.one("test")?,
+        revised
+    );
+    let later = s.number(unit, 8)?;
+    let mixed = branch(
+        &[later, sample],
+        json!("An additional reading supports the new scale"),
+    )?;
+    let at = s.db.snapshot_id("repeat", [continuation].into())?;
+    let (observed, report) = rounds::transfer(
+        &s.db,
+        at,
+        policy,
+        &ResearchStep::Observe {
+            decision: entry,
+            observation: later,
+        },
+        WORK,
+    )?;
+    let report_id = report.events[1].id;
+    let (sealed, combined) =
+        rounds::transfer(&s.db, observed, policy, &revise(report_id, mixed), WORK)?;
+    let last = &combined.events[2];
+    assert!(
+        matches!(&last.finding,ResearchResult::Revised {evidence,at_basis,..}
+        if evidence==&[sample,later].into() && at_basis==&[sample].into())
+    );
+    // A report remains in the history even when it did not motivate the revision.
+    let (both, alternate) = rounds::transfer(
+        &s.db,
+        observed,
+        policy,
+        &revise(report_id, reconsidered),
+        WORK,
+    )?;
+    assert_eq!(alternate.events[..2], report.events);
+    assert_eq!(alternate.events[2].finding, result.finding);
+    let mut changed_basis = s.db.read(sealed, last.id, "read")?;
+    changed_basis.fields.get_mut("finding").unwrap()["at_basis"] = json!([later]);
+    let forged = s.db.document(&changed_basis, s.access)?;
+    let final_cut = s.db.snapshot_id("both branches", [sealed, both].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, final_cut)?;
+    assert_eq!(peer.revisit(final_cut, receiver, last.id, WORK)?, combined);
+    assert_eq!(peer.revisit(final_cut, receiver, result.id, WORK)?, reread);
+    assert!(peer.revisit(final_cut, receiver, forged, WORK).is_err());
+    peer.withdraw(Id::blob(b"7"))?;
+    let blocked = peer.revisit(final_cut, receiver, result.id, WORK)?;
+    assert_eq!(blocked.state, ResearchState::NeedEvidence);
+    assert!(blocked.events.is_empty());
+    assert_eq!(peer.revisit(final_cut, receiver, last.id, WORK)?, combined);
+    assert_eq!(s.db.revisit(cut, receiver, result.id, WORK)?, reread);
+    Ok(())
+}
+
+#[test]
+fn a_revision_needs_clear_links_a_reason_and_readable_evidence() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let rule = s.above(qty, unit, 1)?;
+    let question = s.put(Kind::Question, json!({"objective":"date the text"}), vec![])?;
+    let old = s.number(unit, 2)?;
+    let plans = [
+        plan(&s, question, "compare", "date the text")?,
+        plan(&s, question, "sample", "date the text")?,
+    ];
+    let policy = s.policy(None)?;
+    let restricted =
+        s.db.blob(br#"{"purposes":["analyze"],"version":1}"#, s.access)?
+            .id;
+    let hidden = s.db.blob(b"undisclosed", restricted)?.id;
+    let pin = s.db.snapshot_id("reference", Default::default())?;
+    let first = s.db.investigate(
+        pin,
+        policy,
+        &decision(question, rule, old, plans, None),
+        WORK,
+    )?;
+    let from = link("revised-from", question);
+    let source = link("revision-evidence", old);
+    let why = json!({"revision_reason":"The two witnesses reflect a common exemplar"});
+    let request = |fields, links| -> Result<_> {
+        Ok(ResearchStep::Revise {
+            previous: first.events[0].id,
+            question: s.put(Kind::Question, fields, links)?,
+        })
+    };
+    let invalid = [
+        request(why.clone(), vec![from.clone()])?,
+        request(why.clone(), vec![source.clone()])?,
+        request(
+            why.clone(),
+            vec![from.clone(), named("revision-evidence", "ambiguous", old)],
+        )?,
+        request(
+            why.clone(),
+            vec![from.clone(), link("revised-from", plans[0]), source.clone()],
+        )?,
+        request(json!({}), vec![from.clone(), source.clone()])?,
+        request(
+            json!({"revision_reason":["either","or"]}),
+            vec![from.clone(), source.clone()],
+        )?,
+        request(
+            json!({"revision_reason":" \t\n\u{0000}"}),
+            vec![from.clone(), source.clone()],
+        )?,
+    ];
+    let private = request(why, vec![from, source, link("revision-evidence", hidden)])?;
+    let head = s.db.snapshot_id("questions", [pin].into())?;
+    for step in invalid {
+        rounds::blocked(&s.db, head, policy, &step, WORK, None)?;
+    }
+    rounds::blocked(
+        &s.db,
+        head,
+        policy,
+        &private,
+        WORK,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    assert_eq!(s.db.snapshot_id("questions", [pin].into())?, head);
     Ok(())
 }
 

@@ -133,6 +133,23 @@ def example(nao, directory):
     last = later["events"][-1]
     if last["finding"]["plan"] != plans["false"]:
         raise ValueError("the new measurement should change the next action")
+
+    def reinterpret(citations):
+        # A change in the interpretation does not require another reading.
+        revised = sender.record("question", dict(
+            objective="bound drift", reading="exceeds the reference tolerance",
+            revision_reason="The reference instrument has a tighter tolerance than the original"),
+            [edge("revised-from", question), edge("test", rules[1]),
+             *[edge("revision-evidence", citation) for citation in citations]])
+        trace = sender.call("science", "investigate", sender.seal(), policies[0], "-",
+                            data=dict(step="revise", previous=decision, question=revised))
+        finding = trace["events"][-1]["finding"]
+        if finding["at_basis"] != [initial] or set(finding["evidence"]) != set(citations):
+            raise ValueError("expected only the first reading at the choice cut")
+        return trace
+
+    rereading = reinterpret([initial])
+    combined = reinterpret([initial, result])
     final = sender.seal()
     sender.exchange(peer, final)
     if peer.call("science", "revisit", final, policies[1], last["id"]) != later:
@@ -143,11 +160,13 @@ def example(nao, directory):
     triggered = evaluated["events"][0]["id"]
     if peer.call("science", "revisit", final, policies[1], triggered) != evaluated:
         raise ValueError("the comparison with the registered boundary changed")
-    branch = revision["events"][-1]["id"]
-    if peer.call("science", "revisit", final, policies[1], branch) != revision:
-        raise ValueError("the revised question must preserve its basis")
+    branches = {}
+    for label, trace in [("revision", revision), ("reinterpretation", rereading), ("mixed", combined)]:
+        branches[label] = trace["events"][-1]["id"]
+        if peer.call("science", "revisit", final, policies[1], branches[label]) != trace:
+            raise ValueError("the revised question must preserve its basis")
     return dict(head=final, decision=decision, reassessment=triggered, report=resumed["events"][-1]["id"],
-                revision=branch, continuation=last["id"],
+                **branches, continuation=last["id"],
                 choices=[c["events"][0]["finding"]["plan"] for c in choices], state=resumed["state"])
 
 

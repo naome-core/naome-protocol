@@ -117,7 +117,8 @@ exact_enum! {
         },
         /// Withdraw a choice in response to a signed challenge to its basis.
         Reverse { adoption: Id, notice: Id, signature: Id, reason: String },
-        /// A new Question documents its own reason, evidence and predecessor.
+        /// A new Question explains the change and cites its basis. The
+        /// earlier evidence may be reinterpreted without another observation.
         Revise { previous: Id, question: Id },
     }
 }
@@ -178,7 +179,18 @@ exact_enum! {
             calculation: Box<Calculation>
         },
         Checked { rule: Id, explanation: String, calculation: Box<Calculation> },
-        Revised { original: Id, question: Id, evidence: IdSet, reason: String },
+        Revised {
+            original: Id,
+            question: Id,
+            /// All explicitly cited evidence, independent of when it was observed.
+            #[serde(deserialize_with = "unique_json::set")]
+            evidence: IdSet,
+            /// Direct citations in the earlier choice's input inventory.
+            /// Absence from that cut proves neither novelty nor concealment.
+            #[serde(default, skip_serializing_if = "IdSet::is_empty", deserialize_with = "unique_json::set")]
+            at_basis: IdSet,
+            reason: String,
+        },
     }
 }
 
@@ -836,26 +848,28 @@ impl Work {
                 let original = base.one("question").context(Problem::Invalid)?;
                 let reason = revision
                     .text_field("revision_reason")
-                    .filter(|text| !text.trim().is_empty())
+                    .filter(|text| text.chars().any(|c| !c.is_whitespace() && !c.is_control()))
                     .context(Problem::Invalid)?;
                 let evidence: IdSet = revision.roles("revision-evidence").collect();
                 ensure!(
                     revision.kind == Kind::Question
-                        && revision.unqualified("revised-from")? == Some(original)
+                        && revision
+                            .unqualified("revised-from")
+                            .context(Problem::Invalid)?
+                            == Some(original)
                         && get(&original)?.kind == Kind::Question
                         && !evidence.is_empty()
                         && evidence.len() <= science::MAX_ITEMS
                         && revision
                             .links("revision-evidence")
-                            .all(|l| l.qualifier.is_empty())
-                        && event.roles("observation").all(|id| evidence.contains(&id)),
+                            .all(|l| l.qualifier.is_empty()),
                     Problem::Invalid
                 );
                 let prior = self.horizon(view, base.one("snapshot")?)?;
-                ensure!(
-                    !prior.objects.contains(question) && evidence.is_disjoint(&prior.objects),
-                    Problem::Invalid
-                );
+                ensure!(!prior.objects.contains(question), Problem::Invalid);
+                // The verified history retains any report and its notices.
+                // Only the author decides which evidence motivated the change.
+                let at_basis = evidence.intersection(&prior.objects).copied().collect();
                 links.push(link("original-question", original));
                 (
                     revision,
@@ -863,6 +877,7 @@ impl Work {
                         original,
                         question: *question,
                         evidence,
+                        at_basis,
                         reason: reason.into(),
                     },
                 )

@@ -340,3 +340,28 @@ fn decision_operands_are_named_and_never_resolved_by_map_order() -> Result<()> {
     assert!(serde_json::from_str::<ResearchStep>(&repeated).is_err());
     Ok(())
 }
+
+#[test]
+fn revision_membership_round_trips_as_a_set_of_full_identifiers() -> Result<()> {
+    use naome_protocol::investigation::ResearchResult;
+    let [a, b] = [Id::blob(b"existing"), Id::blob(b"additional")];
+    let evidence = [a, b]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut revision = json!({"result":"revised","original":Id::record(b"before"),
+        "question":Id::record(b"after"),"reason":"New reading of the same inscription",
+        "evidence":evidence});
+    for basis in [vec![], vec![a]] {
+        if !basis.is_empty() {
+            revision["at_basis"] = json!(basis);
+        }
+        let value: ResearchResult = serde_json::from_slice(&serde_json::to_vec(&revision)?)?;
+        assert_eq!(json!(value), revision);
+        assert!(
+            matches!(value, ResearchResult::Revised{at_basis,..} if at_basis.iter().eq(&basis))
+        );
+    }
+    revision["at_basis"] = json!([a, a]);
+    assert!(serde_json::from_value::<ResearchResult>(revision).is_err());
+    Ok(())
+}

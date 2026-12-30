@@ -1,4 +1,4 @@
 kind: change
-body: New questions can branch from an earlier choice with a reason and newly available evidence. The earlier objective and calculation remain independently reproducible.
+body: Agents can revise a question by reinterpreting earlier evidence, citing additional sources or combining both. The reason and the two questions document the change. The at_basis set identifies citations already present at the earlier choice. An absent set is empty. The original objective and calculation remain reproducible.
 custom:
   area: Scientific workflows
