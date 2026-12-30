@@ -98,12 +98,21 @@ def example(nao, directory):
     result = value(8)
     outcome = sender.call("science", "investigate", sender.seal(), policies[0], "-",
                           data=dict(step="observe", decision=decision, observation=result))
+    revised = sender.record("question",
+                            dict(objective="explain variation", revision_reason="The repeat doubled"),
+                            [edge("revised-from", question), edge("revision-evidence", result)])
+    revision = sender.call("science", "investigate", sender.seal(), policies[0], "-",
+                           data=dict(step="revise", previous=outcome["events"][-1]["id"],
+                                     question=revised))
     final = sender.seal()
     sender.exchange(peer, final)
     resumed = peer.call("science", "revisit", final, policies[1], decision)
     if resumed != outcome or resumed["state"] != "continue":
         raise ValueError("missing report at the recipient")
-    return dict(head=final, decision=decision, report=resumed["events"][-1]["id"],
+    branch = revision["events"][-1]["id"]
+    if peer.call("science", "revisit", final, policies[1], branch) != revision:
+        raise ValueError("the revised question must preserve its basis")
+    return dict(head=final, decision=decision, report=resumed["events"][-1]["id"], revision=branch,
                 choices=[c["events"][0]["finding"]["plan"] for c in choices], state=resumed["state"])
 
 

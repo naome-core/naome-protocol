@@ -365,3 +365,94 @@ fn decisions_require_usable_evidence_even_after_a_successful_replay() -> Result<
     assert_eq!(s.db.revisit(second, policy, id, WORK)?, original);
     Ok(())
 }
+
+#[test]
+fn revising_a_premise_requires_new_evidence_and_preserves_both_objectives() -> Result<()> {
+    use support::fixture::{public_key, sign};
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let old = s.put(
+        Kind::Question,
+        json!({"objective":"estimate drift","constant_temperature":true}),
+        vec![],
+    )?;
+    let rule = s.above(qty, unit, 5)?;
+    let prior = s.number(unit, 4)?;
+    let goals = |q, objective| -> Result<[Id; 2]> {
+        Ok([
+            plan(&s, q, "repeat", objective)?,
+            plan(&s, q, "collect series", objective)?,
+        ])
+    };
+    let original = decision(old, rule, prior, goals(old, "estimate drift")?, None);
+    let policy = s.receive(Default::default(), json!({"notice":[public_key(9)]}))?;
+    let start = s.db.snapshot_id("initial assumption", Default::default())?;
+    let first = s.db.investigate(start, policy, &original, WORK)?;
+    let previous = first.events[0].id;
+    let revised = "separate thermal response";
+    let thermal = s.number(unit, 9)?;
+    let new_question = |source, why| {
+        s.put(
+            Kind::Question,
+            json!({"objective":revised,"revision_reason":why}),
+            vec![link("revised-from", old), link("revision-evidence", source)],
+        )
+    };
+    let new = new_question(thermal, "reference temperature changed")?;
+    let invalid = [
+        new_question(prior, "already known")?,
+        new_question(thermal, "  ")?,
+    ];
+    let absent = new_question(Id::blob(b"not available"), "await calibration")?;
+    let options = goals(new, revised)?;
+    let changed = goals(old, revised)?;
+    let next = s.db.snapshot_id("contrary evidence", [start].into())?;
+    let revise = |question| ResearchStep::Revise { previous, question };
+    for wrong in invalid {
+        assert!(
+            s.db.investigate(next, policy, &revise(wrong), WORK)
+                .is_err()
+        );
+    }
+    assert!(
+        s.db.investigate(next, policy, &revise(absent), WORK)?
+            .is_open()
+    );
+    for silent in [
+        decision(old, rule, thermal, changed, None),
+        decision(new, rule, thermal, options, None),
+    ] {
+        assert!(s.db.investigate(next, policy, &silent, WORK).is_err());
+    }
+    let (cut, rev) = rounds::transfer(&s.db, next, policy, &revise(new), WORK)?;
+    assert_eq!(rev.events[0], first.events[0]);
+    assert!(
+        matches!(&rev.events[1].finding,ResearchResult::Revised{original,question,evidence,reason}
+        if *original==old && *question==new && evidence==&[thermal].into() && reason=="reference temperature changed")
+    );
+    let branch = decision(new, rule, thermal, options, Some(rev.events[1].id));
+    let (published, decision) = rounds::transfer(&s.db, cut, policy, &branch, WORK)?;
+    assert_eq!(decision.events[2].request, branch);
+    assert!(
+        matches!(&decision.events[2].finding,ResearchResult::Selected{plan,calculation}
+        if *plan==options[1] && calculation.sources.contains(&(thermal,Id::blob(b"9"))) && !calculation.sources.iter().any(|(id,_)| *id==prior))
+    );
+    let last = decision.events[2].id;
+    let notice = s.withdraw(thermal, "wrong thermometer")?;
+    sign(&s.db, notice, SCOPE, "notice", 9)?;
+    let now = s.db.snapshot_id("corrected", [published].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, now)?;
+    assert_eq!(peer.revisit(now, policy, previous, WORK)?, first);
+    assert_eq!(
+        peer.revisit(now, policy, last, WORK)?.state,
+        ResearchState::Reassess
+    );
+    assert_eq!(s.db.revisit(published, policy, last, WORK)?, decision);
+    peer.withdraw(Id::blob(b"9"))?;
+    assert_eq!(
+        peer.revisit(now, policy, last, WORK)?.state,
+        ResearchState::NeedEvidence
+    );
+    assert_eq!(peer.revisit(now, policy, previous, WORK)?, first);
+    Ok(())
+}

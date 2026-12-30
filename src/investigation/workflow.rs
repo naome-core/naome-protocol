@@ -30,6 +30,8 @@ exact_enum! {
             decision: Id,
             observation: Id,
         },
+        /// A new Question documents its own reason, evidence and predecessor.
+        Revise { previous: Id, question: Id },
     }
 }
 
@@ -40,6 +42,7 @@ exact_enum! {
     pub enum ResearchResult {
         Selected { plan: Id, calculation: Box<Calculation> },
         Reported { observation: Id },
+        Revised { original: Id, question: Id, evidence: IdSet, reason: String },
     }
 }
 
@@ -104,6 +107,7 @@ impl ResearchStep {
         match self {
             Self::Choose { previous, .. } => *previous,
             Self::Observe { decision, .. } => Some(*decision),
+            Self::Revise { previous, .. } => Some(*previous),
         }
     }
 
@@ -147,6 +151,10 @@ impl ResearchStep {
             } => Ok(vec![
                 link("decision", *decision),
                 link("observation", *observation),
+            ]),
+            Self::Revise { previous, question } => Ok(vec![
+                link("previous-step", *previous),
+                link("question", *question),
             ]),
         }
     }
@@ -221,7 +229,9 @@ impl Work {
         let state = match events.first().map(|e| &e.finding) {
             _ if !notices.is_empty() => ResearchState::Reassess,
             Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
-            Some(ResearchResult::Reported { .. }) => ResearchState::Continue,
+            Some(ResearchResult::Reported { .. } | ResearchResult::Revised { .. }) => {
+                ResearchState::Continue
+            }
             None => ResearchState::NeedEvidence,
         };
         events.reverse();
@@ -269,16 +279,22 @@ impl Work {
             } => {
                 let target = get(question)?;
                 ensure!(target.kind == Kind::Question, Problem::Invalid);
-                if let Some(prior) = previous {
-                    let report = get(prior)?;
-                    let action = get(&report.one("decision")?)?;
-                    ensure!(
-                        action.one("question")? == *question
-                            && inputs
-                                .values()
-                                .any(|id| Some(*id) == report.one("observation").ok()),
-                        Problem::Invalid
-                    );
+                match previous {
+                    Some(prior) => {
+                        let event = get(prior)?;
+                        if event.has_role("original-question") {
+                            ensure!(event.one("question")? == *question, Problem::Invalid);
+                        } else {
+                            let observation = event.one("observation").context(Problem::Invalid)?;
+                            let action = get(&event.one("decision")?)?;
+                            ensure!(
+                                action.one("question")? == *question
+                                    && inputs.values().any(|id| *id == observation),
+                                Problem::Invalid
+                            );
+                        }
+                    }
+                    None => ensure!(!target.has_role("revised-from"), Problem::Invalid),
                 }
                 for id in alternatives.values() {
                     let plan = get(id)?;
@@ -354,6 +370,47 @@ impl Work {
                     chosen,
                     ResearchResult::Reported {
                         observation: *observation,
+                    },
+                )
+            }
+            ResearchStep::Revise { previous, question } => {
+                let revision = get(question)?;
+                let event = get(previous)?;
+                let base = match event.optional("decision")? {
+                    Some(choice) => get(&choice)?,
+                    None => event,
+                };
+                let original = base.one("question").context(Problem::Invalid)?;
+                let reason = revision
+                    .text_field("revision_reason")
+                    .filter(|text| !text.trim().is_empty())
+                    .context(Problem::Invalid)?;
+                let evidence: IdSet = revision.roles("revision-evidence").collect();
+                ensure!(
+                    revision.kind == Kind::Question
+                        && revision.unqualified("revised-from")? == Some(original)
+                        && get(&original)?.kind == Kind::Question
+                        && !evidence.is_empty()
+                        && evidence.len() <= science::MAX_ITEMS
+                        && revision
+                            .links("revision-evidence")
+                            .all(|l| l.qualifier.is_empty())
+                        && event.roles("observation").all(|id| evidence.contains(&id)),
+                    Problem::Invalid
+                );
+                let prior = self.horizon(view, base.one("snapshot")?)?;
+                ensure!(
+                    !prior.objects.contains(question) && evidence.is_disjoint(&prior.objects),
+                    Problem::Invalid
+                );
+                links.push(link("original-question", original));
+                (
+                    revision,
+                    ResearchResult::Revised {
+                        original,
+                        question: *question,
+                        evidence,
+                        reason: reason.into(),
                     },
                 )
             }

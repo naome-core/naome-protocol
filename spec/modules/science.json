@@ -904,6 +904,7 @@
       "cost": "Limit each request to the evaluation step ceiling. Charge one shared allowance for current records, loaded dependency nodes including source blobs, historical members on every nested cut, checked events and executed operations. Each event also limits a dependency walk and each interpreter run by its saved budget. Share the standard read byte limit with fresh permissions at each cut. Refuse an incomplete scan. These are bounded research chains, not an external job scheduler.",
       "event": "Record an investigation/1 Decision with the subject and scope of its anchor, fields method, budget, request (ResearchStep) and finding (ResearchResult). After the step links add policy and any selected plan, then snapshot. Each link has an empty qualifier unless specified. The snapshot is the input inventory, outside its own membership. Require the complete read closure for the derived grant. Seal before resuming. Decisions linked to a snapshot convey read access only.",
       "observe": "Anchor on the verified choice. Link decision and observation. Require a same-context Occurrence with a source-input absent as an observation from the choice cut. Any decision link must name that choice. An execution report must be observed. Reported outcomes do not prove physical execution. The choice ID is the external action key. Identical deposits on a pin are idempotent. At the selected current cut, revisit the unique linked report when present, reject ambiguity, and never execute any plan. A previous report for a different observation cannot be silently replaced.",
+      "revise": "Preserve the earlier choice or observed report via previous-step. Link question to a new Question and original-question to the earlier Question. For a report, use its choice as the basis. Require exactly one unqualified revised-from link on the new Question to the original, a nonblank revision_reason and one through max_items distinct unqualified revision-evidence links. Neither the new Question nor any revision evidence may occur in the basis input snapshot. Include any preceding reported observation in that evidence. Replay the earlier choices unchanged. The new objective governs its own plans. A choice for a Question with revised-from must continue from its verified revision or a report for that same Question. A change to a Plan alone never revises a question.",
       "verification": "Reproduce each complete document at its own linked cut inside the enclosing inventory with current read permission. Check the recipient policy independently, then the issuer policy when different. Require exact calculations under both. Return events in chronological order. Need_evidence withholds partial events on missing evidence. Scan the supplied cut for completions and notices. A potentially authoritative notice against any premise requires reassessment and blocks a new deposit. Historical reproduction is separate from recipient endorsement."
     },
     "machines": {
@@ -3459,6 +3460,34 @@
               "result"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "$ref": "#/$defs/IdSet"
+              },
+              "original": {
+                "$ref": "#/$defs/Id"
+              },
+              "question": {
+                "$ref": "#/$defs/Id"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "result": {
+                "const": "revised"
+              }
+            },
+            "required": [
+              "original",
+              "question",
+              "evidence",
+              "reason",
+              "result"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -3529,6 +3558,26 @@
             "required": [
               "decision",
               "observation",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "previous": {
+                "$ref": "#/$defs/Id"
+              },
+              "question": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "revise"
+              }
+            },
+            "required": [
+              "previous",
+              "question",
               "step"
             ],
             "type": "object"

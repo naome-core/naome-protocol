@@ -512,8 +512,13 @@
       },
       "ResearchResult": {
         "calculation": "Calculation",
+        "evidence": [
+          "member"
+        ],
         "observation": "member",
-        "plan": "member"
+        "original": "member",
+        "plan": "member",
+        "question": "member"
       },
       "ResearchStep": {
         "alternatives": {

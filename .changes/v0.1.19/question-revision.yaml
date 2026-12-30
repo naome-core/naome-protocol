@@ -1,0 +1,4 @@
+kind: change
+body: New questions can branch from an earlier choice with a reason and newly available evidence. The earlier objective and calculation remain independently reproducible.
+custom:
+  area: Scientific workflows
