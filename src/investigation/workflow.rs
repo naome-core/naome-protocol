@@ -563,11 +563,24 @@ impl Work {
         let mut remaining = allowance;
         let docs = science::extend_inputs(view, &roots, &mut remaining, &mut bytes)?;
         self.charge(allowance - remaining)?;
-        self.premises.extend(roots);
-        self.premises.extend(
-            docs.values()
-                .flat_map(|d| d.inputs.iter().map(|l| l.target)),
-        );
+        // The entire closure above must remain readable. An authority that
+        // admits another method or trial does not use it as evidence here.
+        // Verified ancestors have already contributed their own premises.
+        let mut active: IdSet = history.iter().map(|event| event.id).collect();
+        let mut pending: Vec<_> = links
+            .iter()
+            .filter(|l| l.role != "policy")
+            .map(|l| l.target)
+            .collect();
+        while let Some(id) = pending.pop() {
+            if active.insert(id)
+                && let Some(doc) = docs.get(&id)
+            {
+                pending.extend(doc.inputs.iter().map(|edge| edge.target));
+            }
+        }
+        self.premises.extend(active);
+        self.premises.extend([policy, self.policy, view.id()]);
         let get = |id: &Id| docs.get(id).context(Problem::Invalid);
         let issuer = get(&policy)?;
         if self.policy != policy {

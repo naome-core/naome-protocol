@@ -337,6 +337,7 @@ fn decisions_require_usable_evidence_even_after_a_successful_replay() -> Result<
     use support::fixture::{public_key, sign};
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let q = s.put(Kind::Question, json!({"objective":"count"}), vec![])?;
+    let unused = s.above(qty, unit, 7)?;
     let rule = s.above(qty, unit, 5)?;
     let x = s.number(unit, 4)?;
     let options = [
@@ -348,6 +349,10 @@ fn decisions_require_usable_evidence_even_after_a_successful_replay() -> Result<
     let first = s.db.snapshot_id("input", Default::default())?;
     let (second, original) = rounds::transfer(&s.db, first, policy, &choice, WORK)?;
     let id = original.events[0].id;
+    let unrelated = s.withdraw(unused, "the unused threshold was wrong")?;
+    sign(&s.db, unrelated, SCOPE, "notice", 9)?;
+    let independent = s.db.snapshot_id("other rule", [second].into())?;
+    assert_eq!(s.db.revisit(independent, policy, id, WORK)?, original);
     let notice = s.withdraw(x, "the reading was transposed")?;
     sign(&s.db, notice, SCOPE, "notice", 9)?;
     let later = s.db.snapshot_id("challenge", [second].into())?;
@@ -363,6 +368,13 @@ fn decisions_require_usable_evidence_even_after_a_successful_replay() -> Result<
         assert!(withheld.events.is_empty());
     }
     assert_eq!(s.db.revisit(second, policy, id, WORK)?, original);
+    let retired = s.withdraw(policy, "admission rescinded")?;
+    sign(&s.db, retired, SCOPE, "notice", 9)?;
+    let revoked = s.db.snapshot_id("new permissions", [later].into())?;
+    assert_eq!(
+        s.db.revisit(revoked, policy, id, WORK)?.notices,
+        [notice, retired].into()
+    );
     Ok(())
 }
 

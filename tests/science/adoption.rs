@@ -412,6 +412,14 @@ fn exercise(d: Discipline) -> Result<()> {
     let pending = db.revisit(challenge, adopt, id, WORK)?;
     assert_eq!(pending.state, ResearchState::Reassess);
     assert_eq!(pending.notices, [notice].into());
+    // A grant to inspect a second trial is not a use of the withdrawn log.
+    // These decisions concern the very same methods but disjoint observations.
+    for (_, independent) in &decisions[1..] {
+        assert_eq!(
+            &db.revisit(challenge, adopt, independent.events[0].id, WORK)?,
+            independent
+        );
+    }
     let blocked = db.investigate(challenge, adopt, &apply(id, question), WORK)?;
     assert_eq!(blocked.events.len(), 1);
     let retract = |signature| ResearchStep::Reverse {
