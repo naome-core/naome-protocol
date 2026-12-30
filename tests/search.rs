@@ -595,6 +595,40 @@ fn method_pairs_witnesses_corrections_and_independent_changes_follow_the_graph()
 }
 
 #[test]
+fn changes_from_a_restricted_pin_keep_the_gap_even_when_every_record_is_readable() -> Result<()> {
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let grant = db
+        .blob(br#"{"purposes":["read","observe"],"version":1}"#, public)?
+        .id;
+    let old = db.document(
+        &Document::new(Kind::Plan, "first", "lab", json!({}), vec![])?,
+        grant,
+    )?;
+    let baseline = db.snapshot_id("study", Default::default())?;
+    let new = record(&db, Kind::Plan, "second", json!({}), vec![])?;
+    let head = db.continue_snapshot("study")?;
+    for index in [SearchIndex::Missing, SearchIndex::Ready] {
+        if index == SearchIndex::Ready {
+            assert!(!db.index_search(head, false)?.limited);
+        }
+        let mut query = request(json!({"all":[]}))?;
+        let current = db.search(head, &query, None)?;
+        assert_eq!(current.index, index);
+        assert!(!current.limited);
+        assert_eq!(ids(&current.hits), [old, new].into());
+        query.since = Some(baseline);
+        let changes = db.search(head, &query, None)?;
+        assert_eq!(ids(&changes.hits), [new].into());
+        assert!(changes.limited && changes.stop.is_none());
+        query.filter = Filter::Id(old);
+        let absent = db.search(head, &query, None)?;
+        assert!(absent.limited && absent.hits.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn requests_reject_unknown_fields_duplicate_keys_and_invalid_boundaries() -> Result<()> {
     for input in [
         r#"{"filter":{"all":[]},"filter":{"all":[]}}"#,

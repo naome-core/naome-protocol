@@ -13,13 +13,13 @@
   "format": "naome-protocol/1",
   "modules": {
     "archive": {
-      "id": "1:1:310f58a3276b9491c2613cf1f76ecba87a909e0e4db0ca1483691f4cefd0cda9",
+      "id": "1:1:473a3c34e2b999bb93a31063fe5e8c6f6600ada7d3bfbd220f18f4312fd54d59",
       "path": "modules/archive.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "c20d03fb4f29dc8be36005ac779a3de5d488dff3fa11247b0bf3b2a142a3dbfd"
+      "sha256": "b66e8bb956697ca86b077caec2fb6e0b438a43c4641c6b16624eae8576cc7c87"
     },
     "assessment": {
       "id": "1:1:fffbde3bb6c95d46315a9d57141c7e48a1a43e81e7354664d497d93cf95f19de",
@@ -88,13 +88,13 @@
       "sha256": "e94fe30a7af73699a5ecb1bb4cfbaf5dc6ceb097ac26d5e77b08b8daa7539757"
     },
     "search": {
-      "id": "1:1:77d0f9bbd6767bdfabf65ad806a47c20b1033463062a7c796dca7ad88615eae2",
+      "id": "1:1:bff872dbe37c46731086ccacb96d4b5679bcf885c57fbedb01b58a8d2146f6cf",
       "path": "modules/search.json",
       "requires": [
         "archive"
       ],
       "resources": [],
-      "sha256": "fb6c243ca1134845736d96ba17049760aff2667cf29ae40c2a33246f3975a3b7"
+      "sha256": "d79e0d8c7f972199040626f9817227627c230b64da11424c3b939192bd54b7fe"
     }
   },
   "resources": {
