@@ -7,7 +7,7 @@ from bisect import bisect_right
 from contextlib import closing
 
 from custody import Archive, canonical, manifest, manifest_id, pin, validate_entry
-from wire import compact, envelope, identifier, read, require
+from wire import catalog, catalog_id, compact, envelope, expanded, identifier, member_bytes, read, require
 
 
 class Paths:
@@ -83,6 +83,7 @@ def decode_page(raw, limits):
         raw = decoder.decompress(raw[1:], maximum + 1)
         require(0 < len(raw) <= maximum and decoder.eof and not decoder.unused_data, "zlib bounds")
     if raw[0] not in (4, 5):
+        raw = expanded(raw, maximum)
         page = read(raw)
         require(compact(page) == raw, "noncanonical page")
         return page
@@ -151,35 +152,34 @@ def write(path, archive, *, omit=(), members=()):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute(f'PRAGMA application_id={p.caps["archive"]["application_id"]}')
         db.executescript(p.spec["generated"]["archive_schema"])
-        db.executemany("INSERT INTO custody_pages VALUES(?, ?)", ((k, compact(v)) for k, v in pages.items()))
+        db.executemany("INSERT INTO custody_pages VALUES(?, ?)", ((catalog(k), compact(v)) for k, v in pages.items()))
         for key, desc in history.items():
             rebuilt = -1 if members or (omit and key != head) else int(not omit)
             db.execute("INSERT INTO custody_heads VALUES(?, ?, ?)",
-                       (key, canonical(p, "Head", desc), rebuilt))
+                       (catalog(key), canonical(p, "Head", desc), rebuilt))
             if not (omit or members):
                 db.executemany("INSERT INTO custody_jumps VALUES(?, ?, ?)",
-                               ((key, i, ancestor) for i, ancestor in enumerate(desc["ancestors"])))
+                               ((catalog(key), i, catalog(ancestor)) for i, ancestor in enumerate(desc["ancestors"])))
         if members:
             db.executemany("INSERT INTO archive_point_access VALUES(?, ?, ?, 1)",
-                           ((head, key, item["access"]) for key, item in entries.items()))
+                           ((catalog(head), catalog(key), catalog(item["access"])) for key, item in entries.items()))
         else:
-            db.execute("INSERT INTO heads VALUES(?, ?, 0)", (head, canonical(p, "Manifest", manifest(p, archive.tip))))
-            db.executemany("INSERT INTO archive_omissions VALUES(?, ?)", ((head, key) for key in omit))
+            db.execute("INSERT INTO heads VALUES(?, ?, 0)", (catalog(head), canonical(p, "Manifest", manifest(p, archive.tip))))
+            db.executemany("INSERT INTO archive_omissions VALUES(?, ?)", ((catalog(head), catalog(key)) for key in omit))
         # These two local bootstrap objects exist even in a point disclosure.
         for value in [p.grants[p.public], p.resources["kits/research-profile.txt"]]:
             key = identifier(value)
             if key not in entries:
-                db.execute("INSERT INTO objects(id,data,access) VALUES(?,?,?)", (key, value, p.public))
+                db.execute("INSERT INTO objects(id,data,access) VALUES(?,?,?)", (catalog(key), value, catalog(p.public)))
         db.executemany("INSERT INTO objects(id,data,access,point_only) VALUES(?,?,?,?)", (
-            (k, item["data"], item["access"], bool(members) and k not in p.grants and k != p.profile)
+            (catalog(k), item["data"], catalog(item["access"]), bool(members) and k not in p.grants and k != p.profile)
             for k, item in entries.items()
         ))
 
 
 def schema(db):
-    # The only string literal is the empty scope of the archive-wide read view.
-    # Keep it as one token. Reject quoted names and all other literal text.
-    tokens = re.compile(r"--[^\n]*|/\*.*?\*/|[ \t\r\n\f]+|([A-Za-z0-9_]+|''|[.,();=])|(.)", re.S)
+    # This edition uses no quoted names or string literals.
+    tokens = re.compile(r"--[^\n]*|/\*.*?\*/|[ \t\r\n\f]+|([A-Za-z0-9_]+|[.,();=])|(.)", re.S)
     query = "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name COLLATE NOCASE"
     for sql, in db.execute(query):
         require(isinstance(sql, str), "missing schema definition")
@@ -219,25 +219,26 @@ def inspect(p, path, head, members=()):
             return row[0]
 
         for value in [p.grants[p.public], p.resources["kits/research-profile.txt"]]:
-            require(fetch("SELECT data FROM objects WHERE id=? AND access=? AND point_only=0",
-                          identifier(value), p.public) == value, "unsupported archive bootstrap")
+            require(fetch("SELECT data FROM objects WHERE id=? AND access=? AND point_only=0 AND unpacked IS NULL",
+                          catalog(identifier(value)), catalog(p.public)) == value, "unsupported archive bootstrap")
 
         def descriptor(key):
             raw = fetch("SELECT data FROM custody_heads WHERE id=? AND length(data)<=?",
-                        key, caps["descriptor_bytes"])
+                        catalog(key), caps["descriptor_bytes"])
+            raw = expanded(raw, caps["descriptor_bytes"])
             desc = read(raw)
             require(pin(p, desc) == key and raw == canonical(p, "Head", desc), "custody pin")
             return desc
 
         def content(key):
-            row = db.execute("SELECT data,access FROM objects WHERE id=?", (key,)).fetchone()
+            row = db.execute("SELECT data,access,unpacked FROM objects WHERE id=?", (catalog(key),)).fetchone()
             require(row is not None and row[0] is not None, "missing member")
-            return dict(id=key, data=row[0], access=row[1])
+            return dict(id=key, data=member_bytes(row[0], row[2], p.limits["bytes"]), access=catalog_id(row[1]))
 
         class Pages(dict):
             def __missing__(self, key):
                 data = fetch("SELECT data FROM custody_pages WHERE id=? AND length(data)<=?",
-                             key, caps["tree"]["node_bytes"])
+                             catalog(key), caps["tree"]["node_bytes"])
                 self[key] = decode_page(data, caps["tree"])
                 return self[key]
 
@@ -248,10 +249,11 @@ def inspect(p, path, head, members=()):
             for key, item in entries.items():
                 paths.permission(desc, item)
                 require(fetch("SELECT access FROM archive_point_access WHERE head=? AND member=? AND issued",
-                              head, key) == item["access"], "point scope")
+                              catalog(head), catalog(key)) == catalog(item["access"]), "point scope")
             ids = sorted(entries)
         else:
-            raw = fetch("SELECT manifest FROM heads WHERE id=? AND length(manifest)<=?", head, caps["manifest_bytes"])
+            raw = fetch("SELECT manifest FROM heads WHERE id=? AND length(manifest)<=?", catalog(head), caps["manifest_bytes"])
+            raw = expanded(raw, caps["manifest_bytes"])
             require(raw == canonical(p, "Manifest", manifest(p, desc)), "manifest pin")
             parents, visited = list(desc["origins"]), set()
             while parents:
@@ -259,10 +261,10 @@ def inspect(p, path, head, members=()):
                 if parent in visited:
                     continue
                 visited.add(parent)
-                row = db.execute("SELECT manifest FROM archive_groups WHERE id=?", (parent,)).fetchone()
+                row = db.execute("SELECT manifest FROM archive_groups WHERE id=?", (catalog(parent),)).fetchone()
                 if row is not None:
-                    raw = row[0]
-                    require(len(raw) <= caps["manifest_bytes"] and identifier(raw) == parent, "group pin")
+                    raw = expanded(row[0], caps["manifest_bytes"])
+                    require(identifier(raw) == parent, "group pin")
                     group = read(raw)
                     require(manifest_id(p, group) == parent, "noncanonical group")
                     parents.extend(group["parents"])
@@ -270,11 +272,11 @@ def inspect(p, path, head, members=()):
             for key in ids:
                 if paths.binding(desc, key) == identifier(b"naome-review-withheld"):
                     continue
-                if db.execute("SELECT 1 FROM archive_omissions WHERE head=? AND member=?", (head, key)).fetchone():
+                if db.execute("SELECT 1 FROM archive_omissions WHERE head=? AND member=?", (catalog(head), catalog(key))).fetchone():
                     continue
-                if db.execute("SELECT 1 FROM objects WHERE id=? AND data IS NULL", (key,)).fetchone():
+                if db.execute("SELECT 1 FROM objects WHERE id=? AND data IS NULL", (catalog(key),)).fetchone():
                     continue
-                require(not db.execute("SELECT 1 FROM objects WHERE id=? AND point_only", (key,)).fetchone(),
+                require(not db.execute("SELECT 1 FROM objects WHERE id=? AND point_only", (catalog(key),)).fetchone(),
                         "read-only point supplied as general evidence")
                 item = content(key)
                 validate_entry(p, item)
@@ -302,7 +304,7 @@ def inspect(p, path, head, members=()):
                         continue
                 except (ValueError, KeyError, TypeError):
                     continue
-                if db.execute("SELECT 1 FROM custody_heads WHERE id=? AND rebuilt IN (0,1)", (key,)).fetchone():
+                if db.execute("SELECT 1 FROM custody_heads WHERE id=? AND rebuilt IN (0,1)", (catalog(key),)).fetchone():
                     earlier = descriptor(key)
                     # Check all earlier bindings, including absences. A later
                     # grant cannot stand in for the earlier custody path.

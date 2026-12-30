@@ -4,8 +4,8 @@ import re
 from hashlib import sha256
 
 from custody import Archive, entry, manifest
-from wire import (Limit, cbor, compact, decode, envelope, from_hex, identifier, only, payload, read,
-                  recover_payload, require)
+from wire import (Limit, catalog, catalog_id, cbor, compact, decode, envelope, from_hex, identifier,
+                  member_bytes, only, payload, read, recover_payload, require)
 
 
 def tagged(value):
@@ -64,6 +64,16 @@ def rejects(function, *args):
 
 def verify(p):
     run_kit(p)
+    for kind in (0, 1):
+        key = f"1:{kind}:" + "ff00" * 16
+        stored = bytes([kind]) + b"\xff\x00" * 16
+        require(catalog(key) == stored and catalog_id(stored) == key, "catalog ID")
+        coded = b"\xff\xff\xff" + stored
+        require(member_bytes(coded, 69, 69) == b"\xff" + key.encode(), "packed bytes")
+        require(member_bytes(coded, None, 69) == coded, "raw bytes")
+        for size in (0, 1, 68, 70):
+            rejects(member_bytes, coded, size, 70)
+        rejects(member_bytes, coded, 69, 68)
     chunks = [b"a", b"bcd", b"a"]
     objects = {identifier(data): data for data in chunks}
     descriptor = p.document(p.write(payload("text/plain", chunks)))

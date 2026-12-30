@@ -110,23 +110,12 @@ impl InventoryReader<'_> {
     fn scope_proof(&self, head: Id, enclosing: bool) -> Result<Option<Head>> {
         // An explicitly absent member is both restricted and opaque. Check
         // its committed binding even in a locally constructed inventory.
-        let direct = self
+        let (descriptor, rebuilt) = self
             .archive
-            .lookup::<bool>(
-                "SELECT rebuilt AND NOT (json_extract(CAST(data AS TEXT),'$.restricted')
-                                   AND json_extract(CAST(data AS TEXT),'$.opaque')>0)
-             FROM custody_heads WHERE id=? AND rebuilt IN (0,1)",
-                [head],
-            )?
+            .descriptor_evidence(head, Descriptor::Inventory)?
             .context(NotVisible("missing custody commitment"))?;
-        if direct && !enclosing {
-            return Ok(None);
-        }
-        let descriptor = self
-            .archive
-            .descriptor(head, Descriptor::Inventory)?
-            .context(NotVisible("missing custody descriptor"))?;
-        Ok(Some(descriptor))
+        let proof = enclosing || !rebuilt || (descriptor.restricted && descriptor.opaque > 0);
+        Ok(proof.then_some(descriptor))
     }
 }
 

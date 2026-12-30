@@ -1273,7 +1273,7 @@ fn complementary_selections_restore_a_multi_page_study_without_a_source_catalog(
     )?;
     db.execute("INSERT INTO custody_tips VALUES('observe', ?)", [head])?;
     db.execute(
-        "INSERT INTO archive_seals VALUES(?,'observe','[]',1,0)",
+        "INSERT INTO archive_seals VALUES(?,'observe',zeroblob(0),1,0)",
         [head],
     )?;
     db.execute("UPDATE heads SET local=1", [])?;

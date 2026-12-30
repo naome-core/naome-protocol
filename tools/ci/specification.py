@@ -14,7 +14,7 @@ import tempfile
 
 from jsonschema import Draft202012Validator, ValidationError
 from independent.study_rules import COUNT, WITNESSES
-from independent.wire import Protocol, identifier, obj, require, resolve
+from independent.wire import Protocol, catalog, catalog_id, expanded, identifier, member_bytes, obj, require, resolve
 from study_inputs import blind_inputs, check_transcripts, generate
 
 
@@ -155,14 +155,18 @@ def verify(nao, directory):
             db.execute("PRAGMA trusted_schema = OFF")
             application = spec["generated"]["capabilities"]["archive"]["application_id"]
             require(db.execute("PRAGMA application_id").fetchone() == (application,), "wrong archive application ID")
-            manifest, = db.execute("SELECT manifest FROM heads WHERE id=?", (head,)).fetchone()
+            caps = spec["generated"]["capabilities"]["archive"]
+            manifest, = db.execute("SELECT manifest FROM heads WHERE id=?", (catalog(head),)).fetchone()
+            manifest = expanded(manifest, caps["manifest_bytes"])
             check("Manifest", json.loads(manifest))
             require(identifier(manifest) == head, "manifest identity mismatch")
-            data, = db.execute("SELECT data FROM custody_heads WHERE id=?", (head,)).fetchone()
+            data, = db.execute("SELECT data FROM custody_heads WHERE id=?", (catalog(head),)).fetchone()
+            data = expanded(data, caps["descriptor_bytes"])
             check("Head", json.loads(data))
             require(identifier(data) == json.loads(manifest)["custody"], "descriptor identity mismatch")
-            for key, raw in db.execute("SELECT id,data FROM objects WHERE data IS NOT NULL"):
-                require(key == identifier(raw, int(key.split(":")[1])), f"object identity mismatch in {path}")
+            for key, raw, size in db.execute("SELECT id,data,unpacked FROM objects WHERE data IS NOT NULL"):
+                raw = member_bytes(raw, size, client.protocol.limits["bytes"])
+                require(catalog_id(key) == identifier(raw, key[0]), f"object identity mismatch in {path}")
         db.close()
         return identifier(path.read_bytes())
 

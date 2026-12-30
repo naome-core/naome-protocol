@@ -69,14 +69,16 @@ impl Archive {
              FROM archive_groups WHERE id=?1",
             params![id, Manifest::MAX_BYTES as i64],
         )?;
-        bytes.map(|b| Manifest::decode(id, &b)).transpose()
+        bytes
+            .map(|b| Manifest::decode(id, &super::packing::read_json(b, Manifest::MAX_BYTES)?))
+            .transpose()
     }
 
     pub(super) fn keep_group(&self, manifest: &Manifest) -> Result<Id> {
         let id = manifest.id()?;
         self.db
             .prepare_cached("INSERT OR IGNORE INTO archive_groups VALUES(?,?)")?
-            .execute(params![id, manifest.bytes()?])?;
+            .execute(params![id, super::packing::json(manifest.bytes()?)])?;
         Ok(id)
     }
 

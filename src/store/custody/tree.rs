@@ -95,7 +95,7 @@ const COMPRESSED: u8 = 3;
 
 /// Physical encoding only. Inventory identity always commits the canonical JSON.
 fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
-    let bytes = packing::encode(page).unwrap_or(bytes);
+    let bytes = packing::encode(page).unwrap_or_else(|| crate::store::packing::json(bytes));
     if bytes.len() >= 64 {
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1);
         if compressed.len() + 1 < bytes.len() {
@@ -165,7 +165,7 @@ impl<'a> Tree<'a> {
         let bytes = if let Some(page) = &packed {
             serde_json::to_vec(page)?
         } else {
-            stored
+            crate::store::packing::read_json(stored, MAX_PAGE)?
         };
         ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
         id.verify(&bytes)?;

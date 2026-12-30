@@ -12,7 +12,7 @@ from archive import inspect, write
 from studies import (budget, calibrated, computed, disclosure, measurements, observations, portable, proof_trees,
                      reviewed, selected_rows, signed, survey)
 from vectors import rejects, verify, verify_modules
-from wire import Protocol, compact, from_hex, identifier, link, require
+from wire import Protocol, catalog, compact, from_hex, identifier, link, require
 
 
 def export(archive, name, members, cases, root, index):
@@ -47,7 +47,8 @@ def export(archive, name, members, cases, root, index):
         path = directory / (label + ".nao")
         shutil.copyfile(point if selected else full, path)
         with closing(sqlite3.connect(path)) as db, db:
-            require(db.execute(sql, args).rowcount == 1, "mutation did not change one row")
+            values = [catalog(arg) if isinstance(arg, str) else arg for arg in args]
+            require(db.execute(sql, values).rowcount == 1, "mutation did not change one row")
         rejects(inspect, p, path, head, selected)
         index["invalid"].append(dict(name=f"{name}-{label}", head=head,
                                      path=path.relative_to(root).as_posix(), members=selected))
@@ -60,6 +61,13 @@ def export(archive, name, members, cases, root, index):
     if archive.tip["parent"]:
         reject("missing-predecessor", "DELETE FROM custody_heads WHERE id=?", archive.tip["parent"])
     if name == "mixed":
+        reject("truncated-descriptor", "UPDATE custody_heads SET data=x'ff' WHERE id=?", head)
+        reject("unknown-escape", "UPDATE heads SET manifest=? WHERE id=?", b"\xff\x02" + bytes(32), head)
+        reject("short-object", "UPDATE objects SET data=x'ff00',unpacked=68 WHERE id=?", members[0])
+        reject("wrong-size", "UPDATE objects SET data=?,unpacked=67 WHERE id=?",
+               b"\xff" + catalog(members[0]), members[0])
+        reject("short-catalog-key", "UPDATE objects SET access=? WHERE id=?", bytes(32), members[0])
+        reject("long-catalog-key", "UPDATE objects SET access=? WHERE id=?", bytes(34), members[0])
         reject("wrong-bootstrap", "UPDATE objects SET data=? WHERE id=?",
                b'{"purposes":["read","train"],"version":1}', p.public)
         reject("missing-bootstrap", "DELETE FROM objects WHERE id=?", p.profile, selected=members)

@@ -162,7 +162,7 @@ fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Resu
         let chunk = Id::blob(&bytes).to_string();
         let changed = storage.execute(
             "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
-            [&chunk],
+            [Id::blob(&bytes)],
         )?;
         assert_eq!(changed, 1);
         let mut output = Vec::new();
@@ -208,7 +208,7 @@ fn payload_length_is_checked_before_the_next_chunk_is_read() -> Result<()> {
     assert_eq!(
         db.execute(
             "UPDATE objects SET data=CAST(data AS TEXT) WHERE id=?",
-            [Id::blob(&last).to_string()]
+            [Id::blob(&last)]
         )?,
         1
     );

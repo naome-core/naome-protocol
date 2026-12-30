@@ -1,5 +1,5 @@
 kind: upgrade
-body: Local archives now have separate search tables. An explicit index build can reuse a verified append history. Search reads the inventory when no usable projection is present. Withdrawal clears the cached pages and exchange omits them.
+body: Archives store complete identifiers in binary and keep search tables separate. Reading restores the original record and payload bytes. Physical file digests and suite pins change. An explicit index build can reuse a verified append history. Search reads the inventory when no usable projection is present. Withdrawal clears the cached pages and exchange omits them.
 custom:
   area: Archive storage
   action: Preserve older archives with their matching reader. Create a fresh archive with this edition and re-admit the original evidence before building a search index.

@@ -418,3 +418,120 @@ fn rejected_files_neither_create_nor_consume_neighboring_journals() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn binary_catalog_and_embedded_ids_recover_exact_bytes_and_full_exchange_costs() -> Result<()> {
+    use naome_protocol::{
+        profile::{Document, Kind, link},
+        store::{ArchiveFailure, ArchiveLimits, Selection},
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.nao");
+    let archive = Archive::open(&path)?;
+    let policy = Id::blob(PUBLIC);
+    let literal = format!(
+        "{}{}",
+        Id::record(b"notation"),
+        Id::from_blob_digest([255; 32])
+    );
+    let raw = [b"\x00\xff\xff".as_slice(), literal.as_bytes(), b"\x00\xff"].concat();
+    let blob = archive.blob(&raw, policy)?.id;
+    let doc = Document::new(
+        Kind::Claim,
+        &literal,
+        "catalog",
+        json!({literal.clone(): [literal, blob]}),
+        vec![link("original", blob)],
+    )?;
+    let record = archive.document(&doc, policy)?;
+    let head = archive.snapshot_id(&literal, Default::default())?;
+    let db = Connection::open(&path)?;
+    let expected_key = |id: Id| -> Result<Vec<u8>> {
+        let text = id.to_string();
+        Ok([vec![text[2..3].parse()?], hex::decode(&text[4..])?].concat())
+    };
+    for (id, original) in [(blob, raw.clone()), (record, doc.encode(policy)?.encode())] {
+        let (key, access, stored, logical): (Vec<u8>, Vec<u8>, Vec<u8>, i64) = db.query_row(
+            "SELECT id,access,data,unpacked FROM objects WHERE id=?",
+            [id],
+            |row| row.try_into(),
+        )?;
+        assert_eq!(key, expected_key(id)?);
+        assert_eq!(access, expected_key(policy)?);
+        assert_eq!(logical, original.len() as i64);
+        assert!(stored.len() < original.len());
+        assert!(!stored.windows(68).any(|s| s == &literal.as_bytes()[..68]));
+        assert_eq!(archive.resolve(head, id, "read")?, original);
+    }
+    assert_eq!(archive.read(head, record, "read")?, doc);
+    let exported = dir.path().join("cut.nao");
+    archive.extract(head, &exported, &Selection::All, Default::default())?;
+    let (other, receipt) = Archive::open_verified(&exported, head, Default::default())?;
+    assert_eq!(other.read(head, record, "read")?, doc);
+    assert_eq!(other.resolve(head, blob, "read")?, raw);
+    // A producer can also store verbatim binary. It commits and charges the same bytes.
+    Connection::open(&exported)?.execute(
+        "UPDATE objects SET data=?,unpacked=NULL WHERE id=?",
+        rusqlite::params![raw, blob],
+    )?;
+    let (_, plain) = Archive::open_verified(&exported, head, receipt.used)?;
+    assert_eq!(
+        serde_json::to_value(&plain)?,
+        serde_json::to_value(&receipt)?
+    );
+    let limit = ArchiveLimits {
+        bytes: receipt.used.bytes - 1,
+        ..receipt.used
+    };
+    assert!(matches!(
+        Archive::open_verified(&exported, head, limit)
+            .err()
+            .unwrap()
+            .downcast_ref(),
+        Some(ArchiveFailure::ByteLimit)
+    ));
+    assert_eq!(Archive::open(&exported)?.blob(&raw, policy)?.id, blob);
+    for (data, size) in [
+        (vec![255], 68),
+        (vec![255, 2, 0], 68),
+        (vec![255, 0, 1], 68),
+        ([vec![255, 0], vec![0; 32]].concat(), 67),
+        ([vec![255, 1], vec![0; 32]].concat(), 69),
+        (raw.clone(), 1),
+        (raw.clone(), (1 << 24) + 1),
+    ] {
+        db.execute(
+            "UPDATE objects SET data=?,unpacked=? WHERE id=?",
+            rusqlite::params![data, size, blob],
+        )?;
+        assert!(archive.resolve(head, blob, "read").is_err());
+    }
+    archive.withdraw(blob)?;
+    assert!(db.query_row(
+        "SELECT data IS NULL AND unpacked IS NULL FROM objects WHERE id=?",
+        [blob],
+        |r| r.get::<_, bool>(0)
+    )?);
+    Ok(())
+}
+
+#[test]
+fn a_checked_descriptor_never_hides_a_changed_header_or_level() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("local.nao");
+    let a = Archive::open(&path)?;
+    let id = a.blob(b"data", Id::blob(PUBLIC))?.id;
+    let h = a.snapshot_id("data", Default::default())?;
+    let db = Connection::open(path)?;
+    assert_eq!(a.resolve(h, id, "read")?, b"data");
+    db.execute("UPDATE custody_heads SET rebuilt=-1 WHERE id=?", [h])?;
+    assert!(a.custody_head(h).is_err());
+    assert!(a.resolve(h, id, "read").is_err());
+    db.execute("UPDATE custody_heads SET rebuilt=1 WHERE id=?", [h])?;
+    assert_eq!(a.resolve(h, id, "read")?, b"data");
+    db.execute("UPDATE custody_heads SET data=x'ff' WHERE id=?", [h])?;
+    assert!(a.custody_head(h).is_err());
+    assert!(a.resolve(h, id, "read").is_err());
+    Ok(())
+}

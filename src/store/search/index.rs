@@ -22,7 +22,7 @@ pub(super) fn visibility(db: &Connection, head: Id) -> Result<Id> {
     type Token = Option<[u8; 16]>;
     let state: (Token, Token) = db
         .prepare_cached(
-            "SELECT (SELECT token FROM archive_read_views WHERE scope=''),
+            "SELECT (SELECT token FROM archive_read_views WHERE scope=zeroblob(0)),
                 (SELECT token FROM archive_read_views WHERE scope=?)",
         )?
         .query_row([head], |row| row.try_into())?;

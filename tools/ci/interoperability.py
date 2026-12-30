@@ -19,7 +19,7 @@ sys.path.insert(0, str(IMPLEMENTATION))
 from assessment import Horizon, replay
 from archive import inspect, write
 from custody import Archive, canonical, entry, manifest
-from wire import Protocol, link, require
+from wire import Protocol, catalog, link, require
 from solve import solve
 from studies import Study
 from vectors import rejects
@@ -284,7 +284,7 @@ def historical_absence(p, invoke, work):
     db = sqlite3.connect(source)
     try:
         with db:
-            db.execute("DELETE FROM custody_pages WHERE id=?", (early.tip["tree"],))
+            db.execute("DELETE FROM custody_pages WHERE id=?", (catalog(early.tip["tree"]),))
     finally:
         db.close()
     rejects(inspect, p, source, now)

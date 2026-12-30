@@ -1558,7 +1558,7 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
     assert_eq!(
         storage.execute(
             "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
-            [second.to_string()]
+            [second]
         )?,
         1
     );
@@ -2811,6 +2811,9 @@ fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Resul
     cli.run(&["init"])?;
 
     for change in [
+        "ALTER TABLE objects DROP COLUMN unpacked",
+        "DROP TABLE custody_tips;
+         CREATE TABLE custody_tips(source TEXT,head TEXT,PRIMARY KEY(source,head)) WITHOUT ROWID",
         "ALTER TABLE archive_omissions ADD COLUMN obsolete TEXT",
         "CREATE TABLE attempts(id TEXT PRIMARY KEY,request BLOB)",
         "DELETE FROM objects WHERE access=id",
@@ -2824,8 +2827,7 @@ fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Resul
         "CREATE TABLE archive_exchange_sessions(head TEXT PRIMARY KEY)",
         "CREATE TABLE rep_search_selection(singleton INTEGER PRIMARY KEY,head TEXT)",
         "DROP INDEX archive_seals_lookup",
-        "DROP TRIGGER archive_seal_index_parents;
-         CREATE TRIGGER archive_seal_index_parents AFTER INSERT ON archive_seals
+        "CREATE TRIGGER archive_seal_index_parents AFTER INSERT ON archive_seals
          BEGIN INSERT OR IGNORE INTO archive_seal_parents SELECT NEW.source,value FROM json_each(NEW.parents,'$ '); END",
         "CREATE INDEX custody_restricted_heads ON custody_heads(id)",
         "CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=8));

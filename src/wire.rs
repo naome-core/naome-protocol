@@ -21,11 +21,7 @@ pub enum DecodeLimit {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct Id {
-    suite: u8,
-    class: u8,
-    digest: [u8; 32],
-}
+pub struct Id([u8; Id::PACKED_LEN]);
 
 /// A set of full identifiers in canonical order, as used in pinned inventories and receipts.
 pub type IdSet = std::collections::BTreeSet<Id>;
@@ -35,22 +31,47 @@ pub type IdSet = std::collections::BTreeSet<Id>;
 pub(crate) struct IdentityMismatch(pub(crate) Id);
 
 impl Id {
-    fn new(suite: u8, class: u8, tag: &[u8], bytes: &[u8]) -> Self {
+    pub(crate) const TEXT_LEN: usize = 68;
+    pub(crate) const PACKED_LEN: usize = 33;
+
+    pub(crate) fn from_text(text: &[u8]) -> Option<Self> {
+        let [b'1', b':', class @ (b'0' | b'1'), b':', hex @ ..] = text else {
+            return None;
+        };
+        let mut digest = [0; 32];
+        hex::decode_to_slice(hex, &mut digest).ok()?;
+        (!hex.iter().any(u8::is_ascii_uppercase)).then(|| Self::from_digest(class - b'0', &digest))
+    }
+
+    fn new(class: u8, tag: &[u8], bytes: &[u8]) -> Self {
         let mut hash = Sha256::new();
         hash.update(tag);
         hash.update([0]);
         hash.update(bytes);
-        Self {
-            suite,
-            class,
-            digest: hash.finalize().into(),
-        }
+        Self::from_digest(class, &hash.finalize().into())
+    }
+
+    fn from_digest(class: u8, digest: &[u8; 32]) -> Self {
+        let mut bytes = [class; Self::PACKED_LEN];
+        bytes[1..].copy_from_slice(digest);
+        Self(bytes)
+    }
+
+    /// The catalog and page dictionary use the same order as the canonical
+    /// IDs. Only suite 1 is admitted. Every byte of the digest is retained.
+    pub(crate) fn packed(&self) -> &[u8; Self::PACKED_LEN] {
+        &self.0
+    }
+
+    pub(crate) fn unpack(bytes: &[u8]) -> Result<Self> {
+        let (&class, digest) = bytes.split_first().context("empty reference")?;
+        Self::checked_reference(1, class.into(), digest)
     }
     pub fn record(bytes: &[u8]) -> Self {
-        Self::new(1, 0, b"REP-record", bytes)
+        Self::new(0, b"REP-record", bytes)
     }
     pub fn blob(bytes: &[u8]) -> Self {
-        Self::new(1, 1, b"REP-blob", bytes)
+        Self::new(1, b"REP-blob", bytes)
     }
     /// Compute the ordinary blob ID incrementally, without retaining the file.
     pub fn read_blob_id(mut reader: impl std::io::Read) -> Result<Self> {
@@ -59,17 +80,13 @@ impl Id {
         Ok(Self::from_blob_digest(hash.finalize().into()))
     }
     pub fn blob_digest(self) -> Option<[u8; 32]> {
-        (self.class == 1).then_some(self.digest)
+        (!self.is_record()).then_some(*self.reference_parts().2)
     }
     pub fn from_blob_digest(digest: [u8; 32]) -> Self {
-        Self {
-            suite: 1,
-            class: 1,
-            digest,
-        }
+        Self::from_digest(1, &digest)
     }
     pub fn is_record(self) -> bool {
-        self.class == 0
+        self.0[0] == 0
     }
     pub fn verify(self, bytes: &[u8]) -> Result<()> {
         let actual = if self.is_record() {
@@ -82,9 +99,10 @@ impl Id {
     }
     fn cbor(self, out: &mut Vec<u8>) {
         header(4, 3, out);
-        header(0, self.suite.into(), out);
-        header(0, self.class.into(), out);
-        cbor_string(2, &self.digest, out);
+        let (suite, class, digest) = self.reference_parts();
+        header(0, suite.into(), out);
+        header(0, class.into(), out);
+        cbor_string(2, digest, out);
     }
     fn read(t: Term) -> Result<Self> {
         let [Term::Uint(s), Term::Uint(c), Term::Bytes(d)] = t.fields("invalid reference")? else {
@@ -93,49 +111,33 @@ impl Id {
         Self::checked_reference(s, c, &d)
     }
     pub(crate) fn reference_parts(&self) -> (u8, u8, &[u8; 32]) {
-        (self.suite, self.class, &self.digest)
+        (1, self.0[0], self.0.last_chunk().unwrap())
     }
     pub(crate) fn checked_reference(suite: u64, class: u64, digest: &[u8]) -> Result<Self> {
         ensure!(
             matches!((suite, class), (1, 0) | (1, 1)),
             "unknown reference suite or class"
         );
-        Ok(Self {
-            suite: suite as u8,
-            class: class as u8,
-            digest: digest.try_into().context("invalid digest length")?,
-        })
+        Ok(Self::from_digest(
+            class as u8,
+            digest.try_into().context("invalid digest length")?,
+        ))
     }
 }
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut encoded = [0; 64];
-        hex::encode_to_slice(self.digest, &mut encoded).map_err(|_| fmt::Error)?;
+        let (suite, class, digest) = self.reference_parts();
+        hex::encode_to_slice(digest, &mut encoded).map_err(|_| fmt::Error)?;
         let digest = std::str::from_utf8(&encoded).map_err(|_| fmt::Error)?;
-        write!(f, "{}:{}:{digest}", self.suite, self.class)
+        write!(f, "{suite}:{class}:{digest}")
     }
 }
 impl FromStr for Id {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        let mut digest = [0; 32];
-        ensure!(s.len() == 4 + 2 * digest.len(), "invalid identifier length");
-        let mut parts = s.split(':');
-        let suite_text = parts.next().context("missing suite")?;
-        let suite = suite_text.parse()?;
-        let class_text = parts.next().context("missing class")?;
-        let class = class_text.parse()?;
-        let encoded = parts.next().context("missing digest")?;
-        hex::decode_to_slice(encoded, &mut digest)?;
-        let id = Self::checked_reference(suite, class, &digest)?;
-        ensure!(
-            suite_text.len() == 1
-                && class_text.len() == 1
-                && parts.next().is_none()
-                && !encoded.bytes().any(|byte| byte.is_ascii_uppercase()),
-            "noncanonical identifier"
-        );
-        Ok(id)
+        ensure!(s.len() == Self::TEXT_LEN, "invalid identifier length");
+        Self::from_text(s.as_bytes()).context("noncanonical identifier")
     }
 }
 impl Serialize for Id {

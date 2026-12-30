@@ -273,7 +273,7 @@ fn raw_ranges_restrictions_and_failed_admissions() -> Result<()> {
         ReviewOpenReason::IncompleteCoverage,
     );
     let root = a.custody_head(head)?.tree;
-    a.db.execute("DELETE FROM custody_pages WHERE id=?", [root.to_string()])?;
+    a.db.execute("DELETE FROM custody_pages WHERE id=?", [root])?;
     assert_open(
         &view(&[head]).review(&[(&a, head)], id, 50)?,
         ReviewOpenReason::InventoryUnavailable,
@@ -686,16 +686,17 @@ fn repeated_page_identifiers_fit_once_and_still_commit_the_full_page() -> Result
     assert_eq!(tree.io.backing_reads, 1);
     // One digest per distinct ID plus class, row and dictionary references.
     assert!(tree.io.backing_written_bytes <= 1 + 33 * 33 + 3 * 32);
-    let mut stored: Vec<u8> = archive.db.query_row(
-        "SELECT data FROM custody_pages WHERE id=?",
-        [root.to_string()],
-        |row| row.get(0),
-    )?;
+    let mut stored: Vec<u8> =
+        archive
+            .db
+            .query_row("SELECT data FROM custody_pages WHERE id=?", [root], |row| {
+                row.get(0)
+            })?;
     stored[4] ^= 1;
     for data in [&stored[..], &stored[..stored.len() - 1]] {
         archive.db.execute(
             "UPDATE custody_pages SET data=? WHERE id=?",
-            params![data, root.to_string()],
+            params![data, root],
         )?;
         assert!(tree.read(root).is_err());
     }

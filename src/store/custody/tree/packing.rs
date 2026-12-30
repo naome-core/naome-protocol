@@ -44,11 +44,7 @@ pub(super) fn encode(page: &Page) -> Option<Vec<u8>> {
             if let Some(index) = known.iter().position(|old| *old == id) {
                 out.push(FIRST_REF + index as u8);
             } else {
-                let (1, class @ (0 | 1), digest) = id.reference_parts() else {
-                    return None;
-                };
-                out.push(class);
-                out.extend_from_slice(digest);
+                out.extend_from_slice(id.packed());
                 known.push(id);
             }
         }

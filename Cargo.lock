@@ -609,6 +609,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
+ "memchr",
  "miniz_oxide",
  "num-bigint",
  "num-rational",

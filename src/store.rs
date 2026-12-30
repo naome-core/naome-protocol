@@ -5,6 +5,7 @@ mod portable;
 pub(crate) use portable::archive_capabilities;
 pub use portable::{ArchiveFailure, ArchiveInput, ArchiveLimits, ArchiveReport, Selection};
 mod inventory;
+mod packing;
 mod point;
 mod references;
 pub mod search;
@@ -337,20 +338,15 @@ failures! {
 #[error("{0}")]
 pub(crate) struct NotVisible(&'static str);
 
-// Catalog identifiers use the same canonical text as other external interfaces.
-// Decode borrowed SQLite text directly and reject malformed rows at the boundary.
 impl rusqlite::types::FromSql for Id {
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        value
-            .as_str()?
-            .parse()
-            .map_err(|e: Error| rusqlite::types::FromSqlError::Other(e.into()))
+        Self::unpack(value.as_blob()?).map_err(|e| rusqlite::types::FromSqlError::Other(e.into()))
     }
 }
 
 impl rusqlite::ToSql for Id {
     fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(self.to_string().into())
+        Ok(self.packed().as_slice().into())
     }
 }
 
@@ -364,6 +360,9 @@ pub(crate) fn scalar<T: rusqlite::types::FromSql>(
 
 pub struct Archive {
     pub(crate) db: Connection,
+    // At most one verified decoding of immutable custody metadata. Every read
+    // compares the exact stored bytes and checks the current admission level.
+    descriptor: std::cell::RefCell<Option<(Id, Vec<u8>, custody::Head)>>,
 }
 
 /// Dropping the owner on any error rolls the entire batch back.
@@ -413,7 +412,10 @@ impl Archive {
 
     fn checked_file(path: &Path, flags: OpenFlags) -> Result<Self> {
         let db = schema::existing(path, flags)?;
-        let archive = Self { db };
+        let archive = Self {
+            db,
+            descriptor: Default::default(),
+        };
         archive
             .with_read_view(|| archive.check_schema())
             .map_err(schema::opening_error)?;
@@ -447,7 +449,10 @@ impl Archive {
         Self::configure(&db)?;
         // BEGIN IMMEDIATE allocates the first page even on a new database.
         let empty = db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
-        let archive = Self { db };
+        let archive = Self {
+            db,
+            descriptor: Default::default(),
+        };
         archive.write_batch(|| {
             let db = &archive.db;
             // Another opener may have initialized the empty file before we took the lock.
@@ -553,9 +558,10 @@ impl Archive {
         );
         self.write_batch(|| {
             ensure!(
-                self.db
-                    .execute("UPDATE objects SET data=NULL WHERE id=?", [id])?
-                    == 1,
+                self.db.execute(
+                    "UPDATE objects SET data=NULL,unpacked=NULL WHERE id=?",
+                    [id]
+                )? == 1,
                 ArchiveError::UnavailableInput
             );
             Ok(())
@@ -582,7 +588,7 @@ impl Archive {
 
     pub(crate) fn size(&self, id: Id) -> Result<usize> {
         let length: Option<i64> = self.lookup(
-            "SELECT coalesce(length(data),0) FROM objects WHERE id=?",
+            "SELECT coalesce(unpacked,length(data)) FROM objects WHERE id=? AND data IS NOT NULL",
             [id],
         )?;
         Ok(length.unwrap_or(0).try_into()?)
@@ -595,15 +601,16 @@ impl Archive {
     }
 
     fn raw_catalog_bytes(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
-        let item: Option<(Vec<u8>, Id)> = self
-            .db
-            .prepare_cached("SELECT data,access FROM objects WHERE id=? AND data IS NOT NULL")?
-            .query_row([id], |row| row.try_into())
-            .optional()?;
-        if let Some((bytes, _)) = &item {
-            id.verify(bytes)?;
-        }
-        Ok(item)
+        let mut query = self.db.prepare_cached(
+            "SELECT data,unpacked,access FROM objects WHERE id=? AND data IS NOT NULL",
+        )?;
+        let mut rows = query.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let bytes = packing::object(row)?.context(ArchiveError::InvalidObject)?;
+        id.verify(&bytes)?;
+        Ok(Some((bytes.into_owned(), row.get(2)?)))
     }
     /// Return the verified member bytes. A point grant requires its exact head and read purpose.
     pub fn resolve<'a>(
@@ -845,21 +852,33 @@ fn insert_bytes(
     point_only: bool,
 ) -> Result<ObjectAvailability> {
     debug_assert!(!db.is_autocommit());
+    let packed = packing::pack(b);
     if db
-        .prepare_cached("INSERT OR IGNORE INTO objects(id,data,access,point_only) VALUES(?,?,?,?)")?
-        .execute(params![id, b, access, point_only])?
+        .prepare_cached(
+            "INSERT OR IGNORE INTO objects(id,data,access,point_only,unpacked) VALUES(?,?,?,?,?)",
+        )?
+        .execute(params![
+            id,
+            packed.as_deref().unwrap_or(b),
+            access,
+            point_only,
+            packed.as_ref().map(|_| b.len() as i64)
+        ])?
         != 0
     {
         return Ok(ObjectAvailability::Available);
     }
-    let (same, withdrawn, scoped): (bool, bool, bool) = db
-        .prepare_cached(
-            "SELECT access=?2 AND (data IS NULL OR data=?3),data IS NULL,point_only FROM objects WHERE id=?1",
-        )?
-        .query_row(params![id, access, b], |row| row.try_into())?;
-    if !same {
-        return Err(Error::new(ArchiveError::ObjectConflict).context(id));
-    }
+    let (withdrawn, scoped) = {
+        let mut query =
+            db.prepare_cached("SELECT data,unpacked,access,point_only FROM objects WHERE id=?")?;
+        let mut rows = query.query([id])?;
+        let row = rows.next()?.context(ArchiveError::InvalidObject)?;
+        let existing = packing::object(row)?;
+        if row.get::<_, Id>(2)? != access || existing.as_deref().is_some_and(|prior| prior != b) {
+            return Err(Error::new(ArchiveError::ObjectConflict).context(id));
+        }
+        (existing.is_none(), row.get::<_, bool>(3)?)
+    };
     if scoped && !point_only && !withdrawn {
         // Promotion is a new ordinary deposit, even if a full snapshot was
         // sealed between the original point read and independent admission.

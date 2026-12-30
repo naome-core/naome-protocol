@@ -333,7 +333,7 @@ impl Archive {
         let id = Id::blob(&data);
         self.db.execute(
             "INSERT OR IGNORE INTO custody_receipts VALUES(?,?)",
-            params![id, data],
+            params![id, crate::store::packing::json(data)],
         )?;
         Ok(id)
     }
@@ -341,6 +341,7 @@ impl Archive {
         let data: Vec<u8> = self
             .lookup("SELECT data FROM custody_receipts WHERE id=?", [id])?
             .context(crate::store::ArchiveError::UnknownCustodyReceipt)?;
+        let data = crate::store::packing::read_json(data, crate::wire::MAX_BYTES)?;
         id.verify(&data)?;
         Ok(data)
     }

@@ -639,7 +639,7 @@ impl Archive {
         inventory::validate_parents(&parents)?;
         self.with_writer(|| {
             let (water, withdrawal_serial) = self.archive_revision()?;
-            let encoded = serde_json::to_string(&parents)?;
+            let encoded: Vec<_> = parents.iter().flat_map(Id::packed).copied().collect();
             if let Some(id) = self.lookup(
                 "SELECT id FROM archive_seals
                  WHERE source=? AND parents=? AND high_water=? AND withdrawal_serial=?
@@ -680,6 +680,10 @@ impl Archive {
              ON CONFLICT(id) DO UPDATE SET high_water=excluded.high_water,withdrawal_serial=excluded.withdrawal_serial",
                 params![head, source, encoded, water, withdrawal_serial],
             )?;
+            for parent in &parents {
+                self.db.prepare_cached("INSERT OR IGNORE INTO archive_seal_parents VALUES(?,?)")?
+                    .execute(params![source, parent])?;
+            }
             Ok(head)
         })
     }
@@ -697,8 +701,7 @@ impl Archive {
         let mut tree = Tree::new(&self.db);
         let mut row = Some(first);
         while let Some(withdrawn) = row {
-            let id: String = withdrawn.get(0)?;
-            if tree.get(inventory, &id)?.is_some() {
+            if tree.contains_member(inventory, withdrawn.get(0)?)? {
                 return Ok(false);
             }
             row = rows.next()?;
@@ -799,7 +802,7 @@ impl Archive {
         Ok(self.db.execute(
             "INSERT INTO heads VALUES(?,?,?)
              ON CONFLICT(id) DO UPDATE SET local=1 WHERE excluded.local AND NOT local",
-            params![m.id()?, m.bytes()?, !imported],
+            params![m.id()?, super::packing::json(m.bytes()?), !imported],
         )? != 0)
     }
 
@@ -946,7 +949,7 @@ impl Archive {
             return h.manifest();
         }
         let b = b.context(ArchiveError::UnknownSnapshot)?;
-        Manifest::decode(id, &b)
+        Manifest::decode(id, &super::packing::read_json(b, Manifest::MAX_BYTES)?)
     }
 
     /// Resolve a linked receipt inventory using only evidence in the caller's view.
@@ -1052,7 +1055,7 @@ mod tests {
         let mut manifest = archive.snapshot("valid", BTreeSet::new())?.view.manifest;
         manifest.source = "cached".into();
         manifest.parents = [Id::record(b"question")].into();
-        let id = manifest.id()?.to_string();
+        let id = manifest.id()?;
         archive.register_snapshot(&manifest, false)?;
         archive
             .db
@@ -1063,7 +1066,7 @@ mod tests {
              VALUES(?,'cached',?,?,?)",
             params![
                 id,
-                serde_json::to_string(&manifest.parents)?,
+                manifest.parents.first().unwrap().packed(),
                 water,
                 withdrawal_serial
             ],

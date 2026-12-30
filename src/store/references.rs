@@ -101,6 +101,14 @@ fn navigation(id: Id, unique: impl FnOnce(&str) -> Result<bool>) -> Result<Strin
     }
 }
 
+// Both endpoints are inclusive, including odd nibble counts and an all-f prefix.
+fn bounds(prefix: &str) -> Result<[Id; 2]> {
+    Ok([
+        format!("{prefix:0<68}").parse()?,
+        format!("{prefix:f<68}").parse()?,
+    ])
+}
+
 impl Archive {
     pub(super) fn candidates(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Id>> {
         Ok(self
@@ -112,8 +120,8 @@ impl Archive {
 
     fn matching_heads(&self, prefix: &str) -> Result<Vec<Id>> {
         self.candidates(
-            "SELECT id FROM heads WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 2",
-            params![prefix, format!("{prefix}g")],
+            "SELECT id FROM heads WHERE id BETWEEN ?1 AND ?2 ORDER BY id LIMIT 2",
+            bounds(prefix)?,
         )
     }
 
@@ -131,17 +139,34 @@ impl Archive {
         self.with_read_view(|| {
             let (matches, missing) = match &selector.0 {
                 Head::Pin(Selector::Exact(id)) => return Ok(*id),
-                Head::Pin(Selector::Prefix(prefix)) => (self.matching_heads(prefix)?, ArchiveError::UnknownSnapshot),
+                Head::Pin(Selector::Prefix(prefix)) => {
+                    (self.matching_heads(prefix)?, ArchiveError::UnknownSnapshot)
+                }
                 Head::Tip(source) => {
                     // Partial imports are never allowed to displace a local working tip.
                     let sql = format!("{} LIMIT 2", super::snapshot::LIVE_TIPS);
                     let mut tips = self.candidates(&sql, [source])?;
                     if tips.is_empty() {
-                        tips = self.candidates(
-                            "SELECT id FROM heads WHERE NOT local AND
-                             (?1 IS NULL OR json_extract(CAST(manifest AS TEXT),'$.source')=?1) LIMIT 2",
-                            [source],
-                        )?;
+                        let mut q = self
+                            .db
+                            .prepare_cached("SELECT id FROM heads WHERE NOT local")?;
+                        let mut rows = q.query([])?;
+                        let bytes = ReadBudget::new(REFERENCE_BYTES);
+                        while tips.len() < 2
+                            && let Some(row) = rows.next()?
+                        {
+                            let candidate = row.get(0)?;
+                            if let Some(source) = source {
+                                let manifest = self.active_manifest(candidate)?;
+                                bytes
+                                    .charge(manifest.bytes()?.len())
+                                    .map_err(|_| ArchiveError::ReferenceLimit)?;
+                                if manifest.source != *source {
+                                    continue;
+                                }
+                            }
+                            tips.push(candidate);
+                        }
                     }
                     (tips, ArchiveError::NoSnapshot)
                 }
@@ -187,14 +212,11 @@ impl Archive {
             Selector::Prefix(prefix) => prefix,
         };
         self.with_read_view(|| {
+            let [first, last] = bounds(prefix)?;
             let candidates = self.candidates(
-                "SELECT id FROM objects WHERE id>=?1 AND id<?2 AND NOT point_only
+                "SELECT id FROM objects WHERE id BETWEEN ?1 AND ?2 AND NOT point_only
                  AND data IS NOT NULL ORDER BY id LIMIT ?3",
-                params![
-                    prefix,
-                    format!("{prefix}g"),
-                    MAX_PREFIX_CANDIDATES as i64 + 1
-                ],
+                params![first, last, MAX_PREFIX_CANDIDATES as i64 + 1],
             )?;
             unique_record(candidates, |id, bytes| {
                 let access = self
@@ -319,13 +341,10 @@ impl Archive {
             if let Some(cursor) = after {
                 ensure!(self.registered_head(cursor)?, ArchiveError::UnknownSnapshot);
             }
-            let mut q = self
-                .db
-                .prepare_cached("SELECT id,local FROM heads WHERE id>?1 ORDER BY id LIMIT ?2")?;
-            let mut rows = q.query(params![
-                after.map(|id| id.to_string()).unwrap_or_default(),
-                limit as i64 + 1
-            ])?;
+            let mut q = self.db.prepare_cached(
+                "SELECT id,local FROM heads WHERE id>coalesce(?1,zeroblob(0)) ORDER BY id LIMIT ?2",
+            )?;
+            let mut rows = q.query(params![after, limit as i64 + 1])?;
             let mut entries = Vec::new();
             let budget = ReadBudget::new(REFERENCE_BYTES);
             while entries.len() < limit

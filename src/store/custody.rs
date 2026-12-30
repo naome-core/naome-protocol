@@ -158,12 +158,33 @@ impl Archive {
         self.descriptor(id, Descriptor::Rebuilt)
     }
     pub(super) fn descriptor(&self, id: Id, minimum: Descriptor) -> Result<Option<Head>> {
-        self.lookup::<Vec<u8>>(
-            "SELECT CASE WHEN length(data)<=?3 THEN data END
+        Ok(self.descriptor_evidence(id, minimum)?.map(|(h, _)| h))
+    }
+
+    pub(super) fn descriptor_evidence(
+        &self,
+        id: Id,
+        minimum: Descriptor,
+    ) -> Result<Option<(Head, bool)>> {
+        let row: Option<(Vec<u8>, bool)> = self
+            .db
+            .prepare_cached(
+                "SELECT CASE WHEN length(data)<=?3 THEN data END,rebuilt=1
              FROM custody_heads WHERE id=?1 AND rebuilt BETWEEN ?2 AND 1",
-            params![id, minimum as i64, MAX_DESCRIPTOR_BYTES as i64],
-        )?
-        .map(|data| {
+            )?
+            .query_row(
+                params![id, minimum as i64, MAX_DESCRIPTOR_BYTES as i64],
+                |r| r.try_into(),
+            )
+            .optional()?;
+        row.map(|(stored, rebuilt)| {
+            if let Some((pin, bytes, head)) = &*self.descriptor.borrow()
+                && *pin == id
+                && bytes == &stored
+            {
+                return Ok((head.clone(), rebuilt));
+            }
+            let data = super::packing::read_json(stored.clone(), MAX_DESCRIPTOR_BYTES)?;
             let h: Head = serde_json::from_slice(&data)?;
             let (manifest, canonical) = h.commitment()?;
             manifest.verify(id)?;
@@ -184,7 +205,8 @@ impl Archive {
                     && canonical == data,
                 "invalid custody descriptor"
             );
-            Ok(h)
+            self.descriptor.replace(Some((id, stored, h.clone())));
+            Ok((h, rebuilt))
         })
         .transpose()
     }
@@ -193,10 +215,10 @@ impl Archive {
         super::inventory::validate_source(source)?;
         ensure!((1..=MAX_TIPS).contains(&limit), InvalidTipLimit);
         self.candidates(
-            "SELECT head FROM custody_tips WHERE source=? AND head>? ORDER BY head LIMIT ?",
+            "SELECT head FROM custody_tips WHERE source=? AND head>coalesce(?,zeroblob(0)) ORDER BY head LIMIT ?",
             params![
                 source,
-                after.map(|v| v.to_string()).unwrap_or_default(),
+                after,
                 limit as i64
             ],
         )
@@ -469,7 +491,7 @@ impl Archive {
                  ON CONFLICT(id) DO UPDATE SET rebuilt=excluded.rebuilt
                  WHERE rebuilt < excluded.rebuilt",
             )?
-            .execute(params![id, bytes, evidence as i64])?;
+            .execute(params![id, super::packing::json(bytes), evidence as i64])?;
         if changed != 0 && matches!(evidence, Descriptor::Rebuilt) {
             for (level, ancestor) in head.ancestors.iter().enumerate() {
                 self.db

@@ -171,7 +171,7 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     let public = crate::wire::Id::blob(crate::profile::PUBLIC);
     for bytes in [crate::profile::PUBLIC, crate::profile::PROFILE] {
         let found: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?1 AND access=?2 AND point_only=0 AND data=?3)",
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?1 AND access=?2 AND point_only=0 AND unpacked IS NULL AND data=?3)",
             rusqlite::params![crate::wire::Id::blob(bytes), public, bytes],
             |row| row.get(0),
         )?;

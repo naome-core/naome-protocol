@@ -272,3 +272,24 @@ fn show_selects_the_same_permitted_member_for_decoding_and_publication() -> Resu
     assert!(archive.resolve(&snapshot, second, "analyze").is_err());
     Ok(())
 }
+
+#[test]
+fn binary_prefix_ranges_include_both_nibbles_and_never_round() -> Result<()> {
+    let a = Archive::memory()?;
+    let head = a.snapshot_id("numbers", Default::default())?;
+    for end in 8..=68 {
+        let text = head.to_string();
+        for input in [&text[4..end], &text[..end]] {
+            assert_eq!(a.resolve_head_ref(&input.parse()?)?, head);
+        }
+    }
+    for absent in ["0000", "ffff", "fffff", "1:1:fffffffffffffff"] {
+        assert_eq!(
+            a.resolve_head_ref(&absent.parse()?)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&ArchiveError::UnknownSnapshot)
+        );
+    }
+    Ok(())
+}
