@@ -14,6 +14,10 @@ pub(crate) const RECEIPT: &str = "receipt";
 pub(super) const ASSESSOR: &str = "assessor";
 
 impl Document {
+    pub(crate) fn reading(&self) -> bool {
+        matches!(self.kind, Kind::Occurrence | Kind::Projection)
+    }
+
     /// Structural routing never grants authority. A policy can narrow the
     /// signer, and an unsigned checker input has no implicit signature edge.
     pub(super) fn uses_signature(
@@ -510,6 +514,20 @@ impl<'a> MeasurementUse<'a> {
                 _ => Self::default(),
             }
         })
+    }
+
+    /// A target signature carries its original's use. Unlike an enclosing
+    /// premise, a claim on its own does not assert a measured observation.
+    pub(crate) fn for_target(target: Id, docs: &'a Documents) -> Self {
+        let lookup = |id| docs.get(&id);
+        let owner = lookup(target).and_then(|doc| match doc.kind {
+            Kind::Attestation => lookup(doc.one("signed-original").ok()?),
+            _ => Some(doc),
+        });
+        owner
+            .filter(|doc| doc.kind == Kind::Argument || doc.reading())
+            .map(|doc| Self::for_document(doc, lookup))
+            .unwrap_or_default()
     }
 
     /// An argument supplies the coordinates of its checked inputs. A reading

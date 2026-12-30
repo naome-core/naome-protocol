@@ -7,8 +7,7 @@ use crate::{
         EvidenceView, ReadInventory, RebuiltReceipt, assess_with_inventory,
         correction::Notice,
         dependency_correction::{
-            CorrectionImpact, CorrectionKeys, DependencyCorrection, admitted_corrections,
-            correction_keys,
+            CorrectionImpact, CorrectionKeys, admitted_corrections, correction_keys,
         },
         rebuild_receipt,
         usage::{EvidenceUse, MeasurementUse},
@@ -248,13 +247,13 @@ struct ReviewInputs<'a> {
 }
 
 impl ReviewInputs<'_> {
-    fn input_notice_blocks(
-        &self,
-        roots: &[Id],
-        members: &IdSet,
-        notices: &BTreeMap<Id, Vec<Id>>,
-        trust: &ReviewTrust,
-    ) -> bool {
+    fn input_notice_blocks(&self, roots: &[Id], members: &IdSet, trust: &ReviewTrust) -> bool {
+        if !members
+            .iter()
+            .any(|&id| trust.inventory.ordinary_notices(id).next().is_some())
+        {
+            return false;
+        }
         let document = |id| {
             members.get(&id)?;
             trust
@@ -269,15 +268,13 @@ impl ReviewInputs<'_> {
         while let Some((id, enclosing)) = pending.pop() {
             // A collection cannot impose its own scope or measurement on a member.
             // A scientific use can supply coordinates for its same-scope premises.
-            let reading = |kind| matches!(kind, Kind::Occurrence | Kind::Projection);
             let context = match document(id) {
                 Some(doc) => enclosing
                     .filter(|&parent| {
                         document(parent).is_some_and(|p| {
                             p.scope == doc.scope
                                 && doc.kind != Kind::Argument
-                                && (p.kind == Kind::Argument
-                                    || reading(p.kind) && !reading(doc.kind))
+                                && (p.kind == Kind::Argument || p.reading() && !doc.reading())
                         })
                     })
                     .or(Some(id)),
@@ -287,17 +284,17 @@ impl ReviewInputs<'_> {
             if !visited.insert((id, context)) {
                 continue;
             }
-            if let Some(notices) = notices.get(&id) {
+            // The same input can have a different use under a different owner.
+            for (notice, _) in trust.inventory.ordinary_notices(id) {
                 let owner = context.and_then(document);
                 let usage = uses
                     .entry(context)
                     .or_insert_with(|| EvidenceUse::resolve(owner, document));
                 let scope = owner.map(|doc| doc.scope.as_str());
-                if usage.measurements(id).any(|usage| {
-                    notices
-                        .iter()
-                        .any(|&id| trust.blocks(&trust.inventory, id, scope, usage))
-                }) {
+                if usage
+                    .measurements(id)
+                    .any(|usage| trust.blocks(&trust.inventory, notice, scope, usage))
+                {
                     return true;
                 }
             }
@@ -374,6 +371,7 @@ impl<'a> Reviewer<'a> {
         };
         let mut roots = case.inputs.clone();
         roots.extend(c.plan);
+        roots.extend(c.bindings.iter().map(|e| e.target));
         if c.bindings.is_empty() && c.concealed_roles.is_empty() {
             return Ok(roots);
         }
@@ -381,7 +379,6 @@ impl<'a> Reviewer<'a> {
             pins.len() == c.bindings.len(),
             "duplicate commitment binding",
         )?;
-        roots.extend(c.bindings.iter().map(|e| e.target));
         require_case(
             c.concealed_roles.is_empty() || c.plan.is_some(),
             "concealed roles need a controlled release",
@@ -416,7 +413,7 @@ impl<'a> Reviewer<'a> {
         Ok(roots)
     }
 
-    fn validate(&mut self, ex: &Case) -> Result<(Axes<'a>, ReviewRow)> {
+    fn validate(&mut self, ex: &Case) -> Result<(Axes<'a>, origin::Verified, IdSet)> {
         let request = self.request;
         let store = self.after.reader.archive;
         let after = self.after.snapshot;
@@ -500,9 +497,8 @@ impl<'a> Reviewer<'a> {
         let origins = self
             .origins(ex, &receipt, &rebuilt)
             .map_err(|error| OriginUnverified.reason(error))?;
-        let roots: Vec<_> = std::iter::once(receipt_id)
-            .chain(origins.witnesses.iter().copied())
-            .collect();
+        let mut roots = vec![receipt_id];
+        roots.extend(&origins.witnesses);
         let inputs = self.committed_inputs(ex, &origins)?;
         let witnesses = prospective::witnesses(self, &receipt, &rebuilt)?;
         let mut original = rebuilt.query;
@@ -554,12 +550,10 @@ impl<'a> Reviewer<'a> {
                 },
             )
         };
-        let earlier = self
-            .before
-            .as_ref()
-            .map(|b| walk(&b.view, &inputs, true))
-            .transpose()?
-            .unwrap_or_default();
+        let earlier = match &self.before {
+            Some(b) => walk(&b.view, &inputs, true)?,
+            None => Default::default(),
+        };
         let closure = walk(&self.after, &roots, false)?;
         ensure!(
             earlier.frontier.is_empty() && closure.frontier.is_empty(),
@@ -567,10 +561,10 @@ impl<'a> Reviewer<'a> {
         );
         let mut evidence_inputs = |roots: &[Id]| {
             crate::store::reachable(roots.iter().copied(), |id, pending| {
+                if let Some(error) = active.opaque.get(&id) {
+                    return Err(InvalidEvidence.reason(error).into());
+                }
                 if id.is_record() {
-                    if let Some(error) = active.opaque.get(&id) {
-                        return Err(InvalidEvidence.reason(error).into());
-                    }
                     for &(target, role) in &active.edges[&id] {
                         if let Some(role) = role {
                             axes.insert((role, target));
@@ -584,10 +578,10 @@ impl<'a> Reviewer<'a> {
         if !roles.is_empty() {
             evidence_inputs(&inputs)?;
         }
-        let dependencies = if check_notices || !roles.is_empty() {
-            evidence_inputs(&roots)?
+        let dependencies = if active.edges.is_empty() {
+            IdSet::new()
         } else {
-            BTreeSet::new()
+            evidence_inputs(&roots)?
         };
         if request.standing == ReviewStanding::Current {
             let trust = &mut self.trust;
@@ -649,62 +643,35 @@ impl<'a> Reviewer<'a> {
                     )
                 );
             }
-            let mut input_notices = BTreeMap::<Id, Vec<Id>>::new();
-            let targets = earlier.visited.union(&dependencies);
-            for (id, notice, hits) in trust.inventory.matching_notices(targets) {
-                if DependencyCorrection::is_correction(notice) {
-                    continue;
-                }
-                // A warrant's exclusion applies to the evidence's use. A
-                // separate cutoff input cannot reuse that exclusion.
-                let correction = Notice(notice);
-                // A notice already applied to the argument can independently
-                // withdraw the signature selected for this review.
-                let affects_target = |&target: &Id| {
-                    let origin = origins.witnesses.contains(&target);
-                    if !origin
-                        && (!dependencies.contains(&target)
-                            || current.applicable_notices.contains(&id)
-                            || trace.excludes_target(id, target))
+            // A warrant's exclusion belongs only to its particular use.
+            // Check cutoff dependencies against their own coordinates below.
+            let affected =
+                ReassessmentRequired.reason("an admitted notice affects a review dependency");
+            for target in dependencies {
+                let origin = origins.witnesses.contains(&target);
+                let mut usage = None;
+                for (id, notice) in trust.inventory.ordinary_notices(target) {
+                    // Applied notices can independently withdraw a selected signature.
+                    if !notice.in_scope(&receipt.scope)
+                        || !origin
+                            && (current.applicable_notices.contains(&id)
+                                || trace.excludes_target(id, target))
                     {
-                        return false;
+                        continue;
                     }
-                    let docs = &trust.inventory.documents;
-                    let lookup = |id| docs.get(&id);
-                    let item = lookup(target).and_then(|doc| match doc.kind {
-                        Kind::Attestation => lookup(doc.one("signed-original").ok()?),
-                        _ => Some(doc),
+                    let usage = *usage.get_or_insert_with(|| {
+                        MeasurementUse::for_target(target, &trust.inventory.documents)
                     });
-                    let measurement = item
-                        .filter(|d| {
-                            matches!(d.kind, Kind::Argument | Kind::Occurrence | Kind::Projection)
-                        })
-                        .map(|doc| MeasurementUse::for_document(doc, lookup))
-                        .unwrap_or_default();
-                    (!origin || correction.blocks_use(&receipt.scope, measurement))
-                        && trust
-                            .inventory
-                            .may_have_authority(id, &trust.keys, measurement)
-                };
-                let affects_evidence =
-                    correction.in_scope(&receipt.scope) && hits.iter().any(affects_target);
-                ensure!(
-                    !affects_evidence,
-                    ReassessmentRequired.reason("an admitted notice affects a review dependency")
-                );
-                for target in hits.into_iter().filter(|id| earlier.visited.contains(id)) {
-                    input_notices.entry(target).or_default().push(id);
+                    ensure!(
+                        (origin && !notice.blocks_use(&receipt.scope, usage))
+                            || !trust.inventory.may_have_authority(id, &trust.keys, usage),
+                        affected
+                    );
                 }
             }
             ensure!(
-                input_notices.is_empty()
-                    || !active.input_notice_blocks(
-                        &inputs,
-                        &earlier.visited,
-                        &input_notices,
-                        trust
-                    ),
-                ReassessmentRequired.reason("an admitted notice affects a review dependency")
+                !check_notices || !active.input_notice_blocks(&inputs, &earlier.visited, trust),
+                affected
             );
         }
         for axis in &request.independent_roles {
@@ -713,16 +680,7 @@ impl<'a> Reviewer<'a> {
                 MissingIndependenceAxis.reason(format!("unknown independence axis {axis}"))
             );
         }
-        Ok((
-            axes,
-            ReviewRow {
-                receipt: ex.receipt,
-                rejection: None,
-                argument_origins: origins.arguments,
-                origin_attestations: origins.witnesses,
-                release_attestations: witnesses,
-            },
-        ))
+        Ok((axes, origins, witnesses))
     }
 }
 
@@ -809,18 +767,18 @@ impl Archive {
             cases.sort_unstable_by_key(|&ex| (heads[&ex.receipt], ex));
             cases.dedup();
             for ex in cases {
-                let (axes, row) = review.validate(ex).unwrap_or_else(|error| {
-                    (
-                        Axes::new(),
-                        ReviewRow {
-                            receipt: ex.receipt,
-                            argument_origins: BTreeMap::new(),
-                            origin_attestations: BTreeSet::new(),
-                            release_attestations: BTreeSet::new(),
-                            rejection: Some(Rejection::from_error(error)),
-                        },
-                    )
-                });
+                let (result, rejection) = match review.validate(ex) {
+                    Ok(result) => (result, None),
+                    Err(error) => (Default::default(), Some(Rejection::from_error(error))),
+                };
+                let (axes, origins, release_attestations) = result;
+                let row = ReviewRow {
+                    receipt: ex.receipt,
+                    argument_origins: origins.arguments,
+                    origin_attestations: origins.witnesses,
+                    release_attestations,
+                    rejection,
+                };
                 if let Some(name) = ex.group.as_deref() {
                     for &axis in &axes {
                         let assigned = assignments.entry(axis).or_insert(Some(name));

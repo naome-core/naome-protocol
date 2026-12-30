@@ -185,6 +185,23 @@ impl ReadInventory {
         .filter(move |_| target.is_record())
     }
 
+    /// One review target at a time. Each notice posts all its positions
+    /// together. Corrections use their own selector against both closures.
+    pub(crate) fn ordinary_notices(
+        &self,
+        target: Id,
+    ) -> impl Iterator<Item = (Id, super::Notice<'_>)> {
+        let postings = self
+            .notice_targets
+            .get(&target)
+            .map_or(&[][..], Vec::as_slice);
+        postings.chunk_by(|a, b| a.0 == b.0).filter_map(|entries| {
+            let id = entries[0].0;
+            let doc = &self.documents[&id];
+            (!super::DependencyCorrection::is_correction(doc)).then_some((id, super::Notice(doc)))
+        })
+    }
+
     pub(crate) fn matching_notices<'i>(
         &self,
         premises: impl IntoIterator<Item = &'i Id>,
