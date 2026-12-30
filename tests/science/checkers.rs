@@ -720,6 +720,60 @@ fn a_forwarded_verdict_requires_the_issuers_own_application_and_capacity() -> Re
 }
 
 #[test]
+fn forwarding_a_native_calculation_keeps_the_issuers_query_budget() -> Result<()> {
+    use naome_protocol::evaluation::ReceiptBranch;
+
+    let (mut s, ticks, unit) = Study::with_unit([1, 1])?;
+    // Use enough steps for calculation cost to exceed both inventory and premise counts.
+    let mut steps = vec![
+        json!({"op":"input","name":"x"}),
+        json!({"op":"equal","left":0,"right":0}),
+    ];
+    steps.extend((1..=64).map(|input| json!({"op":"not","input":input})));
+    let rule = s.program(
+        &[("x", ticks)],
+        json!({"type":"rule","steps":steps}),
+        vec![],
+    )?;
+    let claim = s.put(Kind::Claim, json!({"predicate":"counts"}), vec![])?;
+    let argument = s.application(claim, rule, s.number(unit, 3)?)?;
+    let policy = s.receive(
+        Permissions {
+            arguments: vec![argument],
+            ..Default::default()
+        },
+        json!({"assessor":[public_key(3)]}),
+    )?;
+    let head = s.db.snapshot_id("data", Default::default())?;
+    let mut query = assessment(claim, policy, &[argument])?;
+    let sample = naome_protocol::evaluation::assess(&s.db, &s.db.head(head)?, &query)?;
+    let [ReceiptBranch::Calculation { calculation }] = sample.branches.as_slice() else {
+        panic!("{sample:?}")
+    };
+    query.budget = calculation.operations;
+    let (id, issued) = s.db.assess_and_deposit(head, &query)?;
+    assert_eq!(issued.result, Some(Standing::Supported));
+    assert!(s.db.replay_local_assessment(id)?.matches);
+    let sealed = s.db.snapshot_id("issued", [head].into())?;
+    let mut short = s.db.read(&s.db.head(sealed)?, id, "read")?;
+    short.fields.get_mut("original_query").unwrap()["budget"] = json!(query.budget - 1);
+    let short = s.db.document(&short, s.access)?;
+    for (record, expected) in [(id, Standing::Supported), (short, Standing::Unresolved)] {
+        sign(&s.db, record, SCOPE, "assessor", 3)?;
+        let forwarded = s.put(
+            Kind::Argument,
+            json!({"method":"delegated"}),
+            vec![link("claim", claim), link("receipt", record)],
+        )?;
+        let current = s.db.snapshot_id("received", [sealed].into())?;
+        let receiving = assessment(claim, policy, &[forwarded])?;
+        assert!(receiving.budget > query.budget);
+        checked(&s.db, current, &receiving, expected)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_computation_in_two_signed_reports_keeps_each_issuers_resource_grant() -> Result<()> {
     let (mut s, ticks, unit) = Study::with_unit([1, 1])?;
     let rule = s.above(ticks, unit, 0)?;
@@ -752,8 +806,15 @@ fn shared_computation_in_two_signed_reports_keeps_each_issuers_resource_grant() 
         )
     };
     let first = delegate(source)?;
-    for policy in [second, limited] {
-        let alternative = substitute_issuer(&document, &original, issuer, policy);
+    for policy in [second, limited, issuer] {
+        let alternative = if policy == issuer {
+            // Same policy and same calculation, but a different, insufficient query budget.
+            let mut short = document.clone();
+            short.fields.get_mut("original_query").unwrap()["budget"] = json!(1);
+            short
+        } else {
+            substitute_issuer(&document, &original, issuer, policy)
+        };
         let other = delegate(s.db.document(&alternative, s.access)?)?;
         let contributions = s.db.snapshot_id("contributions", [sealed].into())?;
         for arguments in [[first, other], [other, first]] {
@@ -784,7 +845,7 @@ fn shared_computation_in_two_signed_reports_keeps_each_issuers_resource_grant() 
                 &assessment(claim, recipient, &[outer])?,
                 expected,
             )?;
-            if policy == limited {
+            if expected == Standing::Unresolved {
                 assert!(
                     r.checks.iter().any(|c| c.basis
                         == "recorded computation differs from the checked evidence; reassess"),

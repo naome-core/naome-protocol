@@ -79,13 +79,13 @@
       "sha256": "66e93383720dede5c2e4f99d472655339c439d7341a70565a02fa9c69dd011f5"
     },
     "science": {
-      "id": "1:1:9ee84206e7e897d9ccfe63fea6b69d540ade3a5e44a946abea32fe7ceb377c22",
+      "id": "1:1:0d646aad9b65a7557a32dfab96baac6238c1996378e17f30beb3ca8e2deb2988",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "e94fe30a7af73699a5ecb1bb4cfbaf5dc6ceb097ac26d5e77b08b8daa7539757"
+      "sha256": "add1752b1a810916a5705acf590cb76f8f002ef4e9772b9b2cc19cd6510bad89"
     },
     "search": {
       "id": "1:1:bff872dbe37c46731086ccacb96d4b5679bcf885c57fbedb01b58a8d2146f6cf",

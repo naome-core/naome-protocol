@@ -19,6 +19,11 @@ use crate::{
 use std::rc::Rc;
 
 impl ReportedAssessment {
+    // A cached calculation can be reused across reports, never a query's allowance.
+    fn operation_limit(&self, receiver: &EvaluationContext<'_, '_>) -> usize {
+        self.scope.budget.min(receiver.query.budget)
+    }
+
     fn issuer<'a>(
         &self,
         context: &'a EvaluationContext<'_, '_>,
@@ -309,7 +314,7 @@ impl EvaluationContext<'_, '_> {
                         id,
                         grants,
                         requirements,
-                        self.query.budget,
+                        signed.operation_limit(self),
                         view.branches,
                         reports
                     )?,
@@ -353,7 +358,7 @@ impl EvaluationContext<'_, '_> {
         ensure!(view.covers(&head)?, Unavailable(scope.evidence_head));
         let original = InventoryReader::materialized(view.archive, &head);
         let mut budget = assessment.read_budget.shared_allowance();
-        let limit = scope.budget.min(self.query.budget);
+        let limit = report.operation_limit(self);
         ensure!(expected.calculation.operations <= limit, Budget);
         // Any completed assessment had to inspect the whole original record set.
         let scan = ReadBudget::new(scope.byte_limit);

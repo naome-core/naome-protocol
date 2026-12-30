@@ -1,0 +1,4 @@
+kind: change
+body: A forwarded verdict remains open when a calculation exceeds the operation budget of its signed query. Recipients check each report independently, even when two reports share a policy and a calculation.
+custom:
+  area: Resource accounting
