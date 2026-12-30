@@ -1,8 +1,6 @@
 use super::{
-    EvaluationContext, IntervalTest, Receipt, SignedEvidence, Status, Trace,
-    correction::Notice,
-    dependency_correction::{CorrectionImpact, DependencyCorrection},
-    usage::MeasurementUse,
+    EvaluationContext, IntervalTest, Receipt, SignedEvidence, Status, Trace, correction::Notice,
+    dependency_correction::CorrectionImpact, usage::MeasurementUse,
 };
 use crate::prelude::*;
 use crate::science::Problem;
@@ -23,14 +21,6 @@ impl Receipt {
 }
 
 impl EvaluationContext<'_, '_> {
-    fn calibration_notices(&self) -> impl Iterator<Item = (Id, Notice<'_>)> {
-        let inventory = self.evidence.inventory;
-        inventory.notices.iter().filter_map(|&id| {
-            let doc = &inventory.documents[&id];
-            (!DependencyCorrection::is_correction(doc)).then_some((id, Notice(doc)))
-        })
-    }
-
     /// A signed judgement may use a different calibration policy even at the same horizon.
     pub(super) fn calibration_requires_reassessment(
         &self,
@@ -43,7 +33,7 @@ impl EvaluationContext<'_, '_> {
         let evidence = self.evidence;
         let mut pending = false;
         let mut uses = None;
-        for (id, notice @ Notice(doc)) in self.calibration_notices() {
+        for (id, notice @ Notice(doc)) in evidence.inventory.calibration_notices() {
             if !notice.in_scope(&self.claim.scope)
                 || !doc.roles("calibration").any(|cal| lineage.contains(&cal))
             {
@@ -111,14 +101,13 @@ impl EvaluationContext<'_, '_> {
             pending = true;
         }
         let inventory = evidence.inventory;
-        // Only measurement arguments in the delegated lineage establish actual use.
         let arguments = lineage.iter().copied().filter(|id| {
             inventory
                 .documents
                 .get(id)
                 .is_some_and(|doc| doc.kind == Kind::Argument)
         });
-        for (id, Notice(notice)) in self.calibration_notices() {
+        for (id, Notice(notice)) in inventory.calibration_notices() {
             let previous = decisions.linked.get(&id);
             let mut uses = self.calibration_identities.affected_uses(
                 &evidence,
@@ -246,7 +235,7 @@ impl EvaluationContext<'_, '_> {
         let direct_keys = self.trusted("calibration");
         let mut branches = Vec::new();
         let mut correction_applies = false;
-        for (id, notice @ Notice(n)) in self.calibration_notices() {
+        for (id, notice @ Notice(n)) in self.evidence.inventory.calibration_notices() {
             let (source, identity, keys) = if n.links_to("calibration", target) {
                 (target, None, direct_keys.as_ref().ok().copied())
             } else {

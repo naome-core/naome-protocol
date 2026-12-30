@@ -1,6 +1,6 @@
 use super::{
-    Assessment, MeasurementUse, NoticeSearch, Query, coverage_session::CoverageCache,
-    notice_coverage,
+    Assessment, DependencyCorrection, MeasurementUse, Notice, NoticeSearch, Query,
+    coverage_session::CoverageCache, notice_coverage,
 };
 use crate::prelude::*;
 use crate::{
@@ -137,8 +137,7 @@ impl ReadInventory {
         for signature in self.verified_signatures(id, scope, "notice", keys) {
             let intact = super::correction::survives::<IdSet>(signature, |witness| {
                 let mut blockers = vec![];
-                for (other, doc, _) in self.matching_notices(&[witness]) {
-                    let notice = super::Notice(doc);
+                for (other, notice) in self.ordinary_notices(witness) {
                     if notice.in_scope(scope)
                         && let Some(effect) = notice.signature_challenge(other, measurement)
                     {
@@ -185,21 +184,23 @@ impl ReadInventory {
         .filter(move |_| target.is_record())
     }
 
-    /// One review target at a time. Each notice posts all its positions
-    /// together. Corrections use their own selector against both closures.
-    pub(crate) fn ordinary_notices(
-        &self,
-        target: Id,
-    ) -> impl Iterator<Item = (Id, super::Notice<'_>)> {
-        let postings = self
-            .notice_targets
+    // Corrections use their own selector against both closures.
+    fn ordinary(&self, id: Id) -> Option<(Id, Notice<'_>)> {
+        let doc = &self.documents[&id];
+        (!DependencyCorrection::is_correction(doc)).then_some((id, Notice(doc)))
+    }
+
+    pub(super) fn calibration_notices(&self) -> impl Iterator<Item = (Id, Notice<'_>)> {
+        self.notices.iter().filter_map(|&id| self.ordinary(id))
+    }
+
+    // One notice posts all its positions together, even on a repeated target.
+    pub(crate) fn ordinary_notices(&self, target: Id) -> impl Iterator<Item = (Id, Notice<'_>)> {
+        self.notice_targets
             .get(&target)
-            .map_or(&[][..], Vec::as_slice);
-        postings.chunk_by(|a, b| a.0 == b.0).filter_map(|entries| {
-            let id = entries[0].0;
-            let doc = &self.documents[&id];
-            (!super::DependencyCorrection::is_correction(doc)).then_some((id, super::Notice(doc)))
-        })
+            .into_iter()
+            .flat_map(|postings| postings.chunk_by(|a, b| a.0 == b.0))
+            .filter_map(|entries| self.ordinary(entries[0].0))
     }
 
     pub(crate) fn matching_notices<'i>(
