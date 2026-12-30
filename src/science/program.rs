@@ -328,21 +328,19 @@ impl Body {
     }
 
     pub fn bind(mut self, ctx: &mut Binder<'_, '_>, method: bool) -> Result<Type> {
+        let meter = &ctx.engine.meter;
+        let size = self.steps.len().max(self.requires.len());
         check_record(
             !self.steps.is_empty()
-                && ctx
-                    .engine
-                    .meter
-                    .program_steps
-                    .permits(self.steps.len().max(self.requires.len()))
-                && ctx.engine.meter.arity.permits(self.parameters.len())
+                && meter.program_steps.permits(size)
+                && meter.arity.permits(self.parameters.len())
                 && method == ctx.links.contains("result-type"),
         )?;
         let mut predicate = if let Some(name) = self.predicate.take() {
             check_record(!method && label(&name) && self.parameters.is_empty())?;
             Some(Box::new(Predicate {
                 name,
-                observations: self.take_roles(&ctx.engine.meter.arity)?,
+                observations: self.take_roles(&meter.arity)?,
                 ..Predicate::default()
             }))
         } else {

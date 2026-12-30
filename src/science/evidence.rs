@@ -921,6 +921,7 @@ pub(super) struct Ranges {
 
 impl Ranges {
     pub fn bind(&self, ctx: &mut Binder<'_, '_>, predicate: &mut Predicate) -> Result<()> {
+        let width = 1 + self.args.len() + self.context.len();
         check_record(
             operand(&self.role)
                 && !predicate.observations.recorded.contains(&self.role)
@@ -928,11 +929,7 @@ impl Ranges {
                 && self.distinct.as_deref().is_none_or(label)
                 && self.minimum > 0
                 && !self.context.contains(&self.field)
-                && ctx
-                    .engine
-                    .meter
-                    .arity
-                    .permits(1 + self.args.len() + self.context.len()),
+                && ctx.engine.meter.arity.permits(width),
         )?;
         let [lower, upper, unit] = match &predicate.endpoints {
             Some(([a, b], unit)) => [a.id, b.id, unit.id],
@@ -947,7 +944,7 @@ impl Ranges {
             if !self.context.is_empty() {
                 let parameters = &program.signature.parameters;
                 check_type(
-                    parameters.len() == 1 + self.context.len() + self.args.len()
+                    parameters.len() == width
                         && parameters[1..=self.context.len()]
                             .iter()
                             .map(|(name, _)| name)
