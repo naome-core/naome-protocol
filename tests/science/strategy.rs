@@ -100,6 +100,15 @@ fn a_strategy_selects_new_questions_without_replenishing_its_budget() -> Result<
     let missing = run(pin, &decide(first, Id::blob(b"missing"), None))?;
     assert_eq!(missing.state, ResearchState::NeedEvidence);
     assert!(missing.events.is_empty());
+    rounds::blocked(
+        &s.db,
+        pin,
+        policy,
+        &decide(first, Id::blob(b"missing"), None),
+        WORK,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    rounds::blocked(&s.db, pin, policy, &initial, 1, None)?;
     let signal = s.number(unit, 4)?;
     let valid = report(&s, first_id, signal, json!({"reads":1,"samples":1}))?;
     let frozen_report = report(&s, frozen, signal, json!({"reads":1,"samples":1}))?;

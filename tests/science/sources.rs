@@ -1034,5 +1034,21 @@ fn material_effects_recompute_both_results_without_dismissing_the_correction() -
     )?;
     assert!(trace.events.is_empty());
     assert_eq!(trace.notices, [withdrawn, correction].into());
+    rounds::blocked(
+        &s.db,
+        after,
+        reader,
+        &step(difference, stable, changed, signature),
+        10000,
+        Some(ResearchState::Reassess),
+    )?;
+    rounds::blocked(
+        &s.db,
+        head,
+        reader,
+        &step(direct, stable, changed, signature),
+        10000,
+        None,
+    )?;
     Ok(())
 }

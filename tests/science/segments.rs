@@ -94,7 +94,15 @@ fn two_checkpoints_resume_in_a_third_archive_without_trusting_the_partials() -> 
         db.investigate(both, policy, &part(alternative, root, &[ia, ib]), RUN)
             .is_err()
     );
-    assert!(db.investigate(both, declined, &resume, RUN).is_err());
+    rounds::blocked(
+        &db,
+        both,
+        policy,
+        &part(contract, root, &[ia]),
+        RUN,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    rounds::blocked(&db, both, declined, &resume, RUN, None)?;
     assert!(db.investigate(both, policy, &resume, 10).is_err());
     let (result, complete) = rounds::transfer(&db, both, policy, &resume, RUN)?;
     assert_eq!(db.investigate(both, policy, &resume, RUN)?, complete);

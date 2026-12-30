@@ -18,7 +18,7 @@ pub(super) fn transfer(
     } else {
         assert!(!recorded.is_open(), "{recorded:?}");
     }
-    let id = recorded.events.last().unwrap().id;
+    let id = recorded.recorded(step).unwrap().id;
     let sealed = db.snapshot_id("hand-off", [head].into())?;
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("peer.nao");
@@ -42,6 +42,15 @@ pub(super) fn transfer(
             &limit,
         ];
         assert_eq!(local.run(&inspect)?, json!(recorded));
+        let peer = Archive::open_for_read(&file)?;
+        let names = peer.references(Some(sealed), "read");
+        let entry = names.compact("member", &id)?;
+        let mut compact = inspect;
+        compact[4] = entry.as_str().unwrap();
+        assert!(compact[4].len() < inspect[4].len());
+        let shown = cli::data(&local.local().args(compact).output()?)?;
+        assert_eq!(shown, names.compact("ResearchTrace", &recorded)?);
+        assert_eq!(names.expand("ResearchTrace", shown)?, json!(recorded));
         // Recreate the deposit in a file containing only the original cut.
         let copy = directory.path().join("copy.nao");
         Archive::open(&copy)?.merge_head(db, head)?;
@@ -56,9 +65,88 @@ pub(super) fn transfer(
             &limit,
         ];
         let request = serde_json::to_vec(step)?;
-        assert_eq!(cli::data(&caller.stdin(&args, &request)?)?, json!(recorded));
+        let sent = cli::report(&caller.stdin(&args, &request)?)?;
+        assert_eq!(sent["effect"], "deposited");
+        assert_eq!(sent["data"], json!(recorded));
+        let input = Archive::open_for_read(&copy)?;
+        let selector = input.references(Some(head), "read");
+        let short = serde_json::to_vec(&selector.compact("ResearchStep", step)?)?;
+        assert!(short.len() < request.len());
+        assert_eq!(
+            selector.decode::<ResearchStep>("ResearchStep", &short)?,
+            *step
+        );
+        drop(input);
+        let compact = cli::data(&cli::pipe(caller.local().args(args), &short)?)?;
+        let input = Archive::open_for_read(&copy)?;
+        assert_eq!(
+            input
+                .references(None, "read")
+                .expand("ResearchTrace", compact)?,
+            json!(recorded)
+        );
     }
     Ok((sealed, recorded))
+}
+
+/// A failed request and a successful open result are distinct. Neither
+/// deposits the requested transition. Check both envelopes on the same input.
+pub(super) fn blocked(
+    db: &Archive,
+    head: Id,
+    policy: Id,
+    step: &ResearchStep,
+    budget: usize,
+    expected: Option<naome_protocol::investigation::ResearchState>,
+) -> Result<()> {
+    let checked = db.investigate(head, policy, step, budget);
+    assert_eq!(
+        checked.as_ref().ok().map(|trace| &trace.state),
+        expected.as_ref()
+    );
+    if let Ok(ref trace) = checked {
+        assert!(trace.is_open() && trace.recorded(step).is_none())
+    }
+    #[cfg(feature = "cli")]
+    {
+        use support::cli;
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("independent.nao");
+        let client = cli::Cli(&file, dir.path());
+        let local = Archive::open(&file)?;
+        local.merge_head(db, head)?;
+        let before = local.snapshot_id("unchanged", [head].into())?;
+        drop(local);
+        let args = [
+            "science",
+            "investigate",
+            &head.to_string(),
+            &policy.to_string(),
+            "-",
+            "--budget",
+            &budget.to_string(),
+        ];
+        let response = client.stdin(&args, &serde_json::to_vec(step)?)?;
+        let envelope = match checked {
+            Ok(trace) => {
+                let frame = cli::report(&response)?;
+                assert_eq!(frame["status"], "open");
+                assert_eq!(frame["data"], json!(trace));
+                frame
+            }
+            Err(_) => {
+                let frame = cli::failure(&response)?;
+                assert_ne!(frame["code"], "command_failed");
+                frame
+            }
+        };
+        assert_eq!(envelope["effect"], "none");
+        assert_eq!(
+            Archive::open(&file)?.snapshot_id("unchanged", [head].into())?,
+            before
+        );
+    }
+    Ok(())
 }
 
 /// Check a scientific receipt at both ends of a real archive exchange.

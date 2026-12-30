@@ -248,7 +248,15 @@ fn two_workflows_for_one_question_resume_after_the_report_and_replay_both_pins()
     let open = s.db.investigate(first, policy, &absent, WORK)?;
     assert_eq!(open.state, ResearchState::NeedEvidence);
     assert!(open.events.is_empty());
-    assert!(s.db.investigate(first, unapproved, &start, WORK).is_err());
+    rounds::blocked(
+        &s.db,
+        first,
+        policy,
+        &absent,
+        WORK,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    rounds::blocked(&s.db, first, unapproved, &start, WORK, None)?;
     assert!(s.db.investigate(first, policy, &start, 1).is_err());
     assert_eq!(s.db.snapshot_id("prior", Default::default())?, first);
     let selected = s.db.investigate(first, policy, &start, WORK)?;
@@ -425,10 +433,15 @@ fn revising_a_premise_requires_new_evidence_and_preserves_both_objectives() -> R
                 .is_err()
         );
     }
-    assert!(
-        s.db.investigate(next, policy, &revise(absent), WORK)?
-            .is_open()
-    );
+    rounds::blocked(
+        &s.db,
+        next,
+        policy,
+        &revise(absent),
+        WORK,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    rounds::blocked(&s.db, next, policy, &revise(invalid[0]), WORK, None)?;
     for silent in [
         decision(old, rule, thermal, changed, None),
         decision(new, rule, thermal, options, None),
@@ -510,7 +523,22 @@ fn executable_conditions_preserve_the_boundary_and_the_triggering_evidence() -> 
             ResearchState::NeedEvidence
         );
     }
-    assert!(run(non_boolean, policy, Some(values[0])).is_err());
+    rounds::blocked(
+        &s.db,
+        head,
+        policy,
+        &step(registration, None),
+        WORK,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    rounds::blocked(
+        &s.db,
+        head,
+        policy,
+        &step(non_boolean, Some(values[0])),
+        WORK,
+        None,
+    )?;
     assert!(run(registration, withheld, Some(values[0])).is_err());
     assert_eq!(
         s.db.snapshot_id("operating range", Default::default())?,

@@ -422,6 +422,15 @@ fn exercise(d: Discipline) -> Result<()> {
     }
     let blocked = db.investigate(challenge, adopt, &apply(id, question), WORK)?;
     assert_eq!(blocked.events.len(), 1);
+    rounds::blocked(
+        db,
+        challenge,
+        adopt,
+        &apply(id, question),
+        WORK,
+        Some(ResearchState::Reassess),
+    )?;
+    rounds::blocked(db, future, adopt, &apply(id, other), WORK, None)?;
     let retract = |signature| ResearchStep::Reverse {
         adoption: id,
         notice,

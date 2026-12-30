@@ -184,10 +184,15 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
         ResearchState::NeedEvidence
     );
     let observed = s.db.snapshot_id("observed", [initial].into())?;
-    assert!(
-        s.db.investigate(observed, unapproved, &prior, WORK)
-            .is_err()
-    );
+    rounds::blocked(
+        &s.db,
+        initial,
+        policy,
+        &prior,
+        WORK,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    rounds::blocked(&s.db, observed, unapproved, &prior, WORK, None)?;
     assert_eq!(
         s.db.investigate(observed, policy, &adapt(expensive, None), WORK)
             .unwrap_err()

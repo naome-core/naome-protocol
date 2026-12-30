@@ -111,7 +111,11 @@ pub(super) fn run(command: Command, out: Output) -> Result<()> {
             out.at(head, "read", |db, pin, scope| {
                 let step = scope.decode("ResearchStep", &bytes)?;
                 let trace = db.investigate(pin, policy, &step, budget)?;
-                out.prepare(
+                let mut reply = out;
+                if trace.recorded(&step).is_none() {
+                    reply.effect = super::Effect::None;
+                }
+                reply.prepare(
                     db.references(None, "read"),
                     &trace,
                     super::Decision::check_results(trace.is_open()),

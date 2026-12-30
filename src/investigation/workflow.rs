@@ -195,6 +195,12 @@ impl ResearchTrace {
         )
     }
 
+    /// The requested event, including an idempotent redelivery. A blocked
+    /// request may still carry earlier decisions for reassessment.
+    pub fn recorded(&self, step: &ResearchStep) -> Option<&ResearchEvent> {
+        self.events.last().filter(|event| &event.request == step)
+    }
+
     fn checked(run: impl FnOnce() -> Result<Self>) -> Result<Self> {
         match run() {
             Err(error)
