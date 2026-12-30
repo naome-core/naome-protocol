@@ -870,6 +870,7 @@ impl Work {
             saved: crate::store::Snapshot,
             request: ResearchStep,
             start: usize,
+            before_predecessors: usize,
         }
         let mut events = Vec::new();
         let mut stack: Vec<Frame> = Vec::new();
@@ -894,6 +895,7 @@ impl Work {
                         saved,
                         request,
                         start: events.len(),
+                        before_predecessors: self.left,
                     })
                 };
                 let frame = match stack.last() {
@@ -911,6 +913,7 @@ impl Work {
                 saved,
                 request,
                 start,
+                before_predecessors,
             }) = stack.pop()
             else {
                 break;
@@ -924,6 +927,14 @@ impl Work {
                 budget,
                 &events[start..],
             )?;
+            // The original request paid for its scan, all earlier frames
+            // and this calculation. A larger replay budget cannot replace it.
+            // Every saved member was charged when loading the bounded cut.
+            let scan = saved.objects.iter().filter(|id| id.is_record()).count();
+            ensure!(
+                scan + (before_predecessors - self.left) <= budget,
+                Problem::Budget
+            );
             ensure!(expected == record, Problem::ConclusionMismatch);
             self.premises.insert(id);
             events.push(ResearchEvent {

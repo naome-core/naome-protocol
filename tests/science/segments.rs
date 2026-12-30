@@ -114,6 +114,39 @@ fn two_checkpoints_resume_in_a_third_archive_without_trusting_the_partials() -> 
     assert_eq!(total, ra + rb);
     assert!(total >= 12 && combined.source_reads.is_empty());
     assert_eq!(db.revisit(result, peer, id, RUN)?, complete);
+    // Determine the exact issuance boundary independently through the public
+    // API. The final step alone is cheaper than verifying its predecessors.
+    let other = Archive::memory()?;
+    other.merge_head(&db, both)?;
+    let (mut low, mut high) = (0, RUN);
+    while high - low > 1 {
+        let n = low + (high - low) / 2;
+        match other.investigate(both, policy, &resume, n) {
+            Ok(trace) => {
+                assert_eq!(trace.state, ResearchState::Continue);
+                high = n;
+            }
+            Err(error) => {
+                assert_eq!(error.downcast::<Problem>()?, Problem::Budget);
+                low = n;
+            }
+        }
+    }
+    let at_limit = other.investigate(both, policy, &resume, high)?;
+    let exact = last(&at_limit, true).0;
+    let cut = other.snapshot_id("exact", [both].into())?;
+    assert_eq!(other.revisit(cut, peer, exact, RUN)?, at_limit);
+    let mut underreported = other.read(cut, exact, "read")?;
+    underreported.fields.insert("budget".into(), json!(low));
+    let under = other.document(&underreported, s.access)?;
+    let rejected = other.snapshot_id("understated work", [cut].into())?;
+    assert_eq!(
+        other
+            .revisit(rejected, peer, under, RUN)
+            .unwrap_err()
+            .downcast::<Problem>()?,
+        Problem::Budget
+    );
     let repeated = db.investigate(both, peer, &part(contract, a, &[]), RUN)?;
     let duplicate = part(contract, root, &[ia, ib, last(&repeated, false).0]);
     let mut forged = db.read(result, ia, "read")?;
