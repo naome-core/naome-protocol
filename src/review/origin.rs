@@ -149,14 +149,16 @@ pub(super) fn attestations(
     origin: &OriginExpectation,
     verified: &RebuiltReceipt,
 ) -> Result<Verified> {
-    let budget = &mut ReadBudget::new(verified.bytes_left);
-    let mut steps = verified.query.budget;
-    let mut required = |id| {
-        steps = steps
-            .checked_sub(1)
-            .context("origin record budget exhausted")?;
-        view.read_bounded(id, budget)
+    // One allowance covers the required records, candidate searches and
+    // fresh coordinate checks. Exhausting it can never turn into a miss.
+    let budget =
+        std::cell::RefCell::new((verified.query.budget, ReadBudget::new(verified.bytes_left)));
+    let lookup = |id| {
+        let (steps, bytes) = &mut *budget.borrow_mut();
+        *steps = steps.checked_sub(1)?;
+        Some(view.read_bounded(id, bytes))
     };
+    let required = |id| lookup(id).context("origin record budget exhausted")?;
     let policy = required(receipt.one("policy")?)?;
     let keys = super::policy_keys(&policy)?;
     let admitted = keys
@@ -166,18 +168,10 @@ pub(super) fn attestations(
     let arguments = declared_arguments(required, receipt, origin)?;
     let mut remaining = arguments.keys().copied().collect();
 
-    // Nested witness searches share the remaining allowance, not a cursor.
-    let remaining_budget = std::cell::RefCell::new((steps, budget));
-    let read = |id| {
-        let (steps, bytes) = &mut *remaining_budget.borrow_mut();
-        *steps = steps
-            .checked_sub(1)
-            .context("origin candidate budget exhausted")?;
-        match view.read_bounded(id, bytes) {
-            Ok(doc) => Ok(Some(doc)),
-            Err(error) if error.is::<InventoryBudgetExceeded>() => Err(error),
-            Err(_) => Ok(None),
-        }
+    let read = |id| match lookup(id).context("origin candidate budget exhausted")? {
+        Ok(doc) => Ok(Some(doc)),
+        Err(error) if error.is::<InventoryBudgetExceeded>() => Err(error),
+        Err(_) => Ok(None),
     };
     // Only an unindexed horizon with notice keys needs a complete scan
     // before selection. Coordinate reads always spend their own allowance.
