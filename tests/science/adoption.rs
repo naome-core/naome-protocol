@@ -299,6 +299,9 @@ fn exercise(d: Discipline) -> Result<()> {
         }
         series.push((plan, cases));
     }
+    let reference = series[0].1[0].2;
+    let second = series[0].1[1].2;
+    let unrelated = series[1].1[0].2;
     let cut = recipient.db.deposit_manifest(
         &recipient
             .db
@@ -359,6 +362,10 @@ fn exercise(d: Discipline) -> Result<()> {
         json!([public_key(4)])
     );
     acceptance.fields.get_mut("keys").unwrap()["notice"] = json!([public_key(9)]);
+    acceptance.fields.insert(
+        "input_correction_keys".into(),
+        json!({SCOPE:{(reference.to_string()):[public_key(6)],(unrelated.to_string()):[public_key(6)]}}),
+    );
     let adopt = db.document(&acceptance, recipient.access)?;
     let head = db.snapshot_id("observations", [sent].into())?;
     let consider = |trial| ResearchStep::Consider {
@@ -517,6 +524,104 @@ fn exercise(d: Discipline) -> Result<()> {
     }
     assert_eq!(*method, new);
     assert_eq!(d.output(calculation), d.answer(27, true));
+    // A reference correction and a log withdrawal are separate branches.
+    let revised = Study::new()?;
+    revised.db.merge_head(db, *sealed)?;
+    revised.db.merge_head(db, used)?;
+    let revise = |source, answer: Value| -> Result<_> {
+        let task = db.read(used, source, "read")?;
+        assert_ne!(task.fields["reference"], answer);
+        let replacement = revised.put(Kind::Question, json!({"reference":answer}), task.inputs)?;
+        let evidence = revised
+            .db
+            .blob(&serde_json::to_vec(&answer)?, revised.access)?
+            .id;
+        let notice = revised.put(
+            Kind::Notice,
+            json!({"action":"correct-input","reason":"the reference was transcribed incorrectly"}),
+            vec![
+                link("source-version", source),
+                link("replacement", replacement),
+                link("evidence", evidence),
+            ],
+        )?;
+        let signature = sign(&revised.db, notice, SCOPE, "input-correction", 6)?;
+        Ok((notice, signature))
+    };
+    let retract = |(notice, signature)| ResearchStep::Reverse {
+        adoption: id,
+        notice,
+        signature,
+        reason: "correcting one of the two references removes the sole advantage".into(),
+    };
+    let separate = revise(unrelated, d.answer(12, true))?;
+    let unaffected = revised.db.snapshot_id("different panel", [used].into())?;
+    assert_eq!(revised.db.revisit(unaffected, adopt, id, WORK)?, *accepted);
+    rounds::blocked(
+        &revised.db,
+        unaffected,
+        adopt,
+        &retract(separate),
+        WORK,
+        None,
+    )?;
+    let change = revise(reference, d.answer(10, false))?;
+    let wrong = sign(&revised.db, change.0, SCOPE, "input-correction", 9)?;
+    let corrected = revised
+        .db
+        .snapshot_id("corrected reference", [unaffected].into())?;
+    // Check the reason for reversal independently of the notice and of the
+    // comparison program. Only the reference changes, never the input.
+    let replacement = revised
+        .db
+        .read(corrected, change.0, "read")?
+        .one("replacement")?;
+    let errors = |first| -> Result<_> {
+        let mut errors = [0; 2];
+        for case in [first, second] {
+            let item = revised.db.read(corrected, case, "read")?;
+            let sample = item.one("sample")?;
+            for (i, method) in [old, new].into_iter().enumerate() {
+                let input = revised.derive(method, &[("x", sample)])?;
+                let output = revised.db.compute(corrected, policy, input, None, WORK)?;
+                errors[i] += i32::from(d.output(&output) != item.fields["reference"]);
+            }
+        }
+        Ok(errors)
+    };
+    assert_eq!(errors(reference)?, [2, 0]);
+    assert_eq!(errors(replacement)?, [1, 1]);
+    let reopen = revised.db.revisit(corrected, adopt, id, WORK)?;
+    assert_eq!(reopen.notices, [change.0].into());
+    assert_eq!(reopen.state, ResearchState::Reassess);
+    rounds::blocked(
+        &revised.db,
+        corrected,
+        adopt,
+        &apply(id, question),
+        WORK,
+        Some(ResearchState::Reassess),
+    )?;
+    rounds::blocked(
+        &revised.db,
+        corrected,
+        adopt,
+        &retract((change.0, wrong)),
+        WORK,
+        None,
+    )?;
+    let (review, changed) =
+        rounds::transfer(&revised.db, corrected, adopt, &retract(change), WORK)?;
+    assert!(
+        matches!(changed.events[1].finding,ResearchResult::Reversed{method,notice} if method==new && notice==change.0)
+    );
+    assert_eq!(revised.db.revisit(*sealed, adopt, id, WORK)?, *accepted);
+    assert!(
+        revised
+            .db
+            .revisit(review, policy, changed.events[1].id, WORK)
+            .is_err()
+    );
     let notice = recipient.withdraw(
         recorded[0].observation,
         "the independent reference was corrected",

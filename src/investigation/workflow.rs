@@ -463,6 +463,44 @@ impl Work {
             .collect())
     }
 
+    /// Discovery accepts any trusted witness. A recorded response must
+    /// justify its exact witness and replacement under both policies.
+    fn correction(
+        &self,
+        docs: &Documents,
+        grants: (Id, &Document),
+        notice: Id,
+        signature: Id,
+    ) -> Result<(Id, Id)> {
+        let source = *self.corrections.get(&notice).context(Problem::Invalid)?;
+        let change = docs.get(&notice).context(Problem::Invalid)?;
+        let replacement = change
+            .unqualified("replacement")?
+            .context(Problem::Invalid)?;
+        ensure!(
+            change.unqualified("source-version")? == Some(source)
+                && change.unqualified("evidence")?.is_some()
+                && replacement != source,
+            Problem::Invalid
+        );
+        let policies = self.policies(grants.0, grants.1);
+        for author in [Some(policies.receiver), policies.issuer]
+            .into_iter()
+            .flatten()
+        {
+            let keys = correction_keys(author)?;
+            let trust = keys
+                .get(&change.scope)
+                .and_then(|set| set.get(&source))
+                .context(Problem::Invalid)?;
+            docs.get(&signature)
+                .context(Problem::Invalid)?
+                .attested_by(notice, &change.scope, "input-correction", Some(&trust.0))
+                .context(Problem::Invalid)?;
+        }
+        Ok((source, replacement))
+    }
+
     fn report(&self, events: Vec<ResearchEvent>) -> Result<ResearchTrace> {
         let notices = self.notices()?;
         let state = match events.last().map(|e| &e.finding) {
@@ -727,29 +765,11 @@ impl Work {
             } => {
                 let correction = get(notice)?;
                 let prior = get(before)?;
-                let source = DependencyCorrection::substitution(correction, prior, get(after)?)?;
-                ensure!(
-                    self.corrections.get(notice) == Some(&source),
-                    Problem::Invalid
-                );
+                let change = self.correction(&docs, (policy, issuer), *notice, *signature)?;
+                DependencyCorrection::substitution(correction, prior, get(after)?, change)?;
                 let inputs = [("before".to_owned(), *before), ("after".to_owned(), *after)].into();
                 let calculation = RuleInputs::bind(&inputs, |inputs| {
                     self.reproduce(policy, issuer, budget, |grants, allowance| {
-                        for author in [Some(grants.receiver), grants.issuer].into_iter().flatten() {
-                            let keys = correction_keys(author)?;
-                            let trust = keys
-                                .get(&correction.scope)
-                                .and_then(|set| set.get(&source))
-                                .context(Problem::Invalid)?;
-                            get(signature)?
-                                .attested_by(
-                                    *notice,
-                                    &correction.scope,
-                                    "input-correction",
-                                    Some(&trust.0),
-                                )
-                                .context(Problem::Invalid)?;
-                        }
                         science::decision_rule(
                             &docs,
                             &mut (view, &mut bytes),

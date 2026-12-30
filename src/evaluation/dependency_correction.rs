@@ -112,21 +112,15 @@ impl<'a> DependencyCorrection<'a> {
         notice: &Document,
         before: &Document,
         after: &Document,
-    ) -> Result<Id> {
+        (source, replacement): (Id, Id),
+    ) -> Result<()> {
         use crate::science::Problem::Invalid;
         ensure!(
-            Self::is_correction(notice)
-                && before.kind == Kind::Derivation
+            before.kind == Kind::Derivation
                 && before.scope == notice.scope
                 && before.same_context(after)
                 && before.unqualified("method")?.is_some()
-                && notice.unqualified("evidence")?.is_some(),
-            Invalid
-        );
-        let source = notice.unqualified("source-version")?.context(Invalid)?;
-        let replacement = notice.unqualified("replacement")?.context(Invalid)?;
-        ensure!(
-            source != replacement && before.links_to("input", source),
+                && before.links_to("input", source),
             Invalid
         );
         let mut expected = before.clone();
@@ -136,7 +130,7 @@ impl<'a> DependencyCorrection<'a> {
             }
         }
         ensure!(&expected == after, Invalid);
-        Ok(source)
+        Ok(())
     }
 
     /// A failed or unavailable comparison leaves the signed correction in

@@ -239,35 +239,50 @@ impl Work {
                 notice, signature, ..
             } => {
                 let challenge = docs.get(notice).context(Problem::Invalid)?;
-                let target = challenge.unqualified("target")?.context(Problem::Invalid)?;
                 ensure!(
                     grants.0 == event.policy
-                        && challenge.kind == Kind::Notice
-                        && challenge.text_field("action") == Some("withdraw")
                         && challenge.scope == docs[question].scope
-                        && [
-                            method,
-                            *proposal,
-                            trial.plan,
-                            trial.observation,
-                            trial.signature
-                        ]
-                        .contains(&target)
                         && self.notices()?.contains(notice)
                         && !self.horizon(view, event.snapshot)?.objects.contains(notice),
                     Problem::Invalid
                 );
-                for policy in [&self.recipient, grants.1] {
-                    let keys = policy.role_keys()?;
-                    docs.get(signature)
-                        .context(Problem::Invalid)?
-                        .attested_by(
-                            *notice,
-                            &challenge.scope,
-                            "notice",
-                            Some(keys.get("notice").context(Problem::Invalid)?),
-                        )
-                        .context(Problem::Invalid)?;
+                if DependencyCorrection::is_correction(challenge) {
+                    let (source, _) = self.correction(docs, grants, *notice, *signature)?;
+                    let manifest = docs[&trial.plan].one("protected")?;
+                    ensure!(
+                        trial.observation == source
+                            || docs
+                                .get(&manifest)
+                                .is_some_and(|doc| doc.links_to("task", source)),
+                        Problem::Invalid
+                    );
+                } else {
+                    let target = challenge.unqualified("target")?.context(Problem::Invalid)?;
+                    ensure!(
+                        challenge.kind == Kind::Notice
+                            && challenge.text_field("action") == Some("withdraw")
+                            && [
+                                method,
+                                *proposal,
+                                trial.plan,
+                                trial.observation,
+                                trial.signature
+                            ]
+                            .contains(&target),
+                        Problem::Invalid
+                    );
+                    for policy in [&self.recipient, grants.1] {
+                        let keys = policy.role_keys()?;
+                        docs.get(signature)
+                            .context(Problem::Invalid)?
+                            .attested_by(
+                                *notice,
+                                &challenge.scope,
+                                "notice",
+                                Some(keys.get("notice").context(Problem::Invalid)?),
+                            )
+                            .context(Problem::Invalid)?;
+                    }
                 }
                 Ok(ResearchResult::Reversed {
                     method,
