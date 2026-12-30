@@ -166,6 +166,7 @@ impl Dimension {
 }
 
 pub(super) struct Unit {
+    pub id: Id,
     pub symbol: String,
     pub quantity: Id,
     factor: Fraction,
@@ -173,6 +174,12 @@ pub(super) struct Unit {
 }
 
 impl Unit {
+    /// A bound unit carries its identity so each use still pays for admission.
+    pub fn apply(&self, engine: &mut Engine<'_>, n: Fraction, depth: usize) -> Result<Value> {
+        engine.request_definition(self.id, depth, false)?;
+        self.normalize(n)
+    }
+
     pub fn normalize(&self, n: Fraction) -> Result<Value> {
         Ok(Value::normalized(
             self.quantity,
@@ -223,7 +230,7 @@ impl Type {
         self.accepts_document() || matches!(self, Self::Text { .. })
     }
 
-    pub fn unit(&self) -> Result<&Rc<Unit>> {
+    pub fn unit(self) -> Result<Rc<Unit>> {
         let Self::Unit(unit) = self else {
             bail!(Incompatible)
         };
@@ -440,6 +447,7 @@ impl Engine<'_> {
                 check_record(label(&symbol) && factor > Fraction::ZERO)?;
                 check_type(point.is_some() || offset == Fraction::ZERO)?;
                 Type::Unit(Rc::new(Unit {
+                    id,
                     symbol,
                     quantity,
                     factor,
@@ -559,10 +567,8 @@ impl Engine<'_> {
     }
 
     pub(super) fn linear_ratio(&mut self, [source, target]: [Id; 2]) -> Result<Fraction> {
-        let from = self.definition(source, 0)?;
-        let from = from.unit()?;
-        let to = self.definition(target, 0)?;
-        let to = to.unit()?;
+        let from = self.definition(source, 0)?.unit()?;
+        let to = self.definition(target, 0)?.unit()?;
         check_type(
             from.quantity == to.quantity && self.types[&from.quantity].scalar()?.1.is_none(),
         )?;
@@ -575,8 +581,7 @@ impl Engine<'_> {
 
     pub(super) fn convert(&mut self, value: Value, id: Id) -> Result<Value> {
         let amount = value.number()?;
-        let definition = self.definition(id, 0)?;
-        let unit = definition.unit()?;
+        let unit = self.definition(id, 0)?.unit()?;
         Ok(Value::Number {
             quantity: unit.quantity,
             value: unit.express(amount)?,

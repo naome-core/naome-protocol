@@ -683,8 +683,14 @@ impl Engine<'_> {
             }
             Read(input) => {
                 let (schema, ty) = bind("result-kind")?;
-                Step::new(Some(input.output(schema, &ty)), move |e, f| {
-                    f.evidence.context(Invalid)?.read(e, &input, schema)
+                let unit = match ty {
+                    Type::Unit(unit) if !input.convert => Some(unit),
+                    _ => None,
+                };
+                let output = unit.as_ref().map_or(schema, |u| u.quantity);
+                Step::new(Some(output), move |e, f| {
+                    let evidence = f.evidence.context(Invalid)?;
+                    evidence.read(e, &input, schema, unit.as_deref())
                 })
             }
             Ranges(spec) => {
@@ -736,11 +742,9 @@ impl Engine<'_> {
             })
             .requiring(kind(condition).is_none()),
             Constant { value } => {
-                let (id, ty) = bind("unit")?;
-                let unit = ty.unit()?.clone();
+                let unit = bind("unit")?.1.unit()?;
                 Step::new(Some(unit.quantity), move |e, f| {
-                    e.request_definition(id, f.depth + 1, false)?;
-                    unit.normalize(value)
+                    unit.apply(e, value, f.depth + 1)
                 })
             }
             Symbol { term } => {

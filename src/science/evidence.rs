@@ -1,7 +1,8 @@
 //! Evidence operands are read only inside an assessment at its checked horizon.
 //! Roles select records, never locators or policy grants as additional observations.
 use super::{
-    Bindings, Engine, Fraction, Problem::*, Receipt, Type, Value, check_record, check_type, label,
+    Bindings, Engine, Fraction, Problem::*, Receipt, Value, check_record, check_type,
+    definition::Unit, label,
 };
 use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
@@ -17,8 +18,8 @@ use std::rc::Rc;
 pub(super) struct Predicate {
     pub name: String,
     pub observations: ObservationRoles,
-    pub units: BTreeMap<String, Id>,
-    pub(super) endpoints: Option<([Rc<super::program::Program>; 2], Id)>,
+    pub units: BTreeMap<String, Rc<Unit>>,
+    pub(super) endpoints: Option<([Rc<super::program::Program>; 2], Rc<Unit>)>,
 }
 
 /// Registration witnesses and tests of mere presence are not observations.
@@ -95,19 +96,12 @@ pub(super) struct RecordInput {
     #[serde(default)]
     links: Vec<String>,
     #[serde(default)]
-    convert: bool,
+    pub convert: bool,
     #[serde(default)]
     int64: bool,
 }
 
 impl RecordInput {
-    pub(super) fn output(&self, schema: Id, ty: &Type) -> Id {
-        match ty {
-            Type::Unit(unit) if !self.convert => unit.quantity,
-            _ => schema,
-        }
-    }
-
     pub fn field_operand(&self, roles: &mut ObservationRoles) -> Result<Option<&String>> {
         if self.kind == Kind::Occurrence {
             if self.field.is_some() && self.links.is_empty() {
@@ -133,15 +127,16 @@ impl RecordInput {
         )?;
         if self.convert {
             if predicate.units.is_empty() {
-                predicate.units = links
-                    .take("source-unit")
-                    .into_iter()
-                    .map(|(name, id)| (name.to_owned(), id))
-                    .collect();
+                for (symbol, id) in links.take("source-unit") {
+                    let unit = engine.definition(id, depth)?.unit()?;
+                    check_record(unit.symbol == symbol)?;
+                    predicate.units.insert(symbol.to_owned(), unit);
+                }
                 check_record(!predicate.units.is_empty())?;
-            }
-            for (symbol, &id) in &predicate.units {
-                check_record(&engine.definition(id, depth)?.unit()?.symbol == symbol)?;
+            } else {
+                for unit in predicate.units.values() {
+                    engine.request_definition(unit.id, depth, false)?;
+                }
             }
         }
         check_record(match self.kind {
@@ -451,6 +446,7 @@ impl Evidence<'_> {
         engine: &mut Engine<'_>,
         input: &RecordInput,
         schema: Id,
+        declared: Option<&Unit>,
     ) -> Result<Value> {
         let role = &input.role;
         let claim = engine.target;
@@ -489,22 +485,19 @@ impl Evidence<'_> {
             None => raw,
         };
         check_record(!input.int64 || raw.as_i64().is_some())?;
-        if input.convert || matches!(engine.types[&schema], Type::Unit(_)) {
-            let actual = source.text_field("unit").context(Invalid)?;
-            let unit = if input.convert {
-                *self.predicate.units.get(actual).context(UnsupportedUnit)?
-            } else {
-                ensure!(
-                    actual == engine.types[&schema].unit()?.symbol,
-                    UnsupportedUnit
-                );
-                schema
-            };
-            let value = engine.normalize(unit, Fraction::deserialize(raw).context(Invalid)?, 1)?;
-            check_type(!input.convert || value.kind() == Some(schema))?;
-            return Ok(value);
+        if declared.is_none() && !input.convert {
+            return engine.reported(schema, raw, 1);
         }
-        engine.reported(schema, raw, 1)
+        let symbol = source.text_field("unit").context(Invalid)?;
+        let unit = if let Some(unit) = declared {
+            ensure!(symbol == unit.symbol, UnsupportedUnit);
+            unit
+        } else {
+            self.predicate.units.get(symbol).context(UnsupportedUnit)?
+        };
+        let value = unit.apply(engine, Fraction::deserialize(raw).context(Invalid)?, 1)?;
+        check_type(!input.convert || value.kind() == Some(schema))?;
+        Ok(value)
     }
 
     fn operand<'a>(
@@ -621,8 +614,7 @@ impl Evidence<'_> {
                 }
                 // A free program can use the same checked change as a quantity.
                 // A point unit would add its offset to a displacement.
-                let definition = engine.definition(reference.context(Invalid)?, 1)?;
-                let scale = definition.unit()?;
+                let scale = engine.definition(reference.context(Invalid)?, 1)?.unit()?;
                 ensure!(scale.symbol == symbol, UnsupportedUnit);
                 check_type(engine.types[&scale.quantity].scalar()?.1.is_none())?;
                 return scale.normalize(Fraction::integer(delta));
@@ -951,7 +943,7 @@ impl Ranges {
                     .permits(1 + self.args.len() + self.context.len()),
         )?;
         let [lower, upper, unit] = match &predicate.endpoints {
-            Some(([a, b], unit)) => [a.id, b.id, *unit],
+            Some(([a, b], unit)) => [a.id, b.id, unit.id],
             None => [
                 links.one("lower")?,
                 links.one("upper")?,
@@ -972,8 +964,8 @@ impl Ranges {
             }
             Ok(program)
         };
-        predicate.endpoints = Some(([endpoint(lower)?, endpoint(upper)?], unit));
-        engine.definition(unit, depth)?.unit()?;
+        let programs = [endpoint(lower)?, endpoint(upper)?];
+        predicate.endpoints = Some((programs, engine.definition(unit, depth)?.unit()?));
         Ok(())
     }
 }
@@ -997,7 +989,6 @@ impl Evidence<'_> {
         self.bind_role(claim, &spec.role)?;
         let quantity = engine.types[&schema].item()?;
         let ([lower, upper], unit) = self.predicate.endpoints.as_ref().context(Invalid)?;
-        let unit = engine.types[unit].unit()?.clone();
         check_type(
             unit.quantity == quantity
                 && (!spec.difference || engine.types[&quantity].scalar()?.1.is_none()),
