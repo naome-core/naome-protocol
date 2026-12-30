@@ -147,7 +147,10 @@ impl<'a> Engine<'a> {
             }
             args.push(self.group_value(*sequence, signature, values));
         }
-        ensure!(self.call(checker, &args, depth)?.truth()?, AuditFailed(id));
+        ensure!(
+            self.invoke(&definition, &args, depth)?.truth()?,
+            AuditFailed(id)
+        );
         self.trace.audits.entry(id).or_default().insert(checker);
         Ok(value)
     }
@@ -289,12 +292,10 @@ impl<'a> Engine<'a> {
         let source = self.cite(id, links)?;
         let method = links.one("interpret")?;
         let program = self.function(method, depth)?;
-        let [(_, schema)] = program.signature.parameters.as_slice() else {
-            return Err(Incompatible.into());
-        };
         let result = program.signature.output.context(Incompatible)?;
+        let schema = program.signature.unary(Some(result))?;
         let window = self.read_source(id, doc, source, Some(method))?;
-        let input = self.source_argument(id, *schema, window, depth)?;
+        let input = self.source_argument(id, schema, window, depth)?;
         let value = self.run(&program, &[input], depth, None)?;
         if let Some(expected) = doc.fields.get("value") {
             let expected = self.reported(result, expected, 0)?;

@@ -86,9 +86,9 @@ impl Registration {
                 args
             }
         };
-        if let Some(check) = check {
+        if check.is_some() {
             ensure!(!args.contains(&Value::Unknown), IncompleteStudy);
-            let verdict = engine.call(check, &args, 0)?;
+            let verdict = engine.invoke(&program, &args, 0)?;
             check_type(program.signature.output.is_none())?;
             ensure!(verdict == Value::Truth { value: true }, IncompleteStudy);
             let metric = engine.function(method, 0)?;
@@ -115,11 +115,9 @@ impl Registration {
         let result = if let Some(rule) = criterion {
             let kind = program.signature.output.context(Incompatible)?;
             let judge = engine.function(rule, 0)?;
-            let [(_, expected)] = judge.signature.parameters_for(None)? else {
-                return Err(Incompatible.into());
-            };
             check_type(
-                *expected == kind && (metric.closed() || named && metric == Value::Unknown),
+                judge.signature.unary(None)? == kind
+                    && (metric.closed() || named && metric == Value::Unknown),
             )?;
             let value = engine.run_bound(&judge, std::slice::from_ref(&metric), 0)?;
             Some(if named && value == Value::Unknown {

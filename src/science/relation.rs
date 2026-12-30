@@ -56,7 +56,7 @@ pub(super) struct Relation {
     #[serde(default)]
     arguments: Vec<Operand>,
     #[serde(skip)]
-    condition: Option<Id>,
+    condition: Option<Rc<super::program::Program>>,
 }
 
 #[derive(Deserialize)]
@@ -92,7 +92,7 @@ impl Relation {
                             || matches!(engine.types[ty], Type::Vocabulary(_))
                     }),
             )?;
-            self.condition = Some(id);
+            self.condition = Some(p);
         }
         Ok(self)
     }
@@ -110,10 +110,10 @@ impl Relation {
         if self.role != role || self.from != from.kind || self.to != to.kind {
             return Ok(false);
         }
-        let Some(id) = self.condition else {
+        let Some(program) = &self.condition else {
             return Ok(true);
         };
-        let program = engine.function(id, 0)?;
+        engine.request_definition(program.id, 0, false)?;
         let mut args = Vec::new();
         for (operand, (_, kind)) in self.arguments.iter().zip(&program.signature.parameters) {
             let literal;
@@ -145,7 +145,7 @@ impl Relation {
             };
             args.push(engine.reported(*kind, field, 0)?);
         }
-        engine.run(&program, &args, 0, None)?.truth()
+        engine.run(program, &args, 0, None)?.truth()
     }
 }
 

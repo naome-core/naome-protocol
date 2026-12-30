@@ -79,8 +79,8 @@ impl Engine<'_> {
             );
         }
         check_record(members.is_empty())?;
-        if let Some(check) = schema.validator {
-            ensure!(self.call(check, &values, depth)?.truth()?, Prerequisite);
+        if let Some(check) = &schema.validator {
+            ensure!(self.invoke(check, &values, depth)?.truth()?, Prerequisite);
         }
         Ok(values)
     }

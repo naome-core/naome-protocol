@@ -69,9 +69,7 @@ impl Engine<'_> {
         id: Id,
     ) -> Result<Vec<ReceiptBranch>> {
         let claim = self.target;
-        let &[(_, schema)] = program.signature.parameters_for(None)? else {
-            return Err(Incompatible.into());
-        };
+        let schema = program.signature.unary(None)?;
         self.data_fields(
             claim,
             &[

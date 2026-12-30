@@ -103,13 +103,14 @@ impl Engine<'_> {
                     data: canonical.into(),
                 });
             }
-            Type::Format { validator, raw } => {
+            Type::Format { ref validator, raw } => {
+                let validator = validator.clone();
                 let input = Value::Bytes {
                     schema: raw,
                     data: data.clone(),
                 };
                 ensure!(
-                    self.call(validator, &[input], depth + 1)?.truth()?,
+                    self.invoke(&validator, &[input], depth + 1)?.truth()?,
                     InvalidEncoding(schema)
                 );
             }

@@ -529,7 +529,7 @@ pub(crate) struct Engine<'a> {
     contexts: IdSet,
     // A projected series can supply different declared types to several parameters.
     groups: BTreeMap<(Id, Id), Rc<Vec<Value>>>,
-    registers: Vec<program::Register>,
+    registers: Vec<Value>,
     budget: usize,
     result_limit: usize,
     trace: Calculation,

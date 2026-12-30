@@ -63,7 +63,7 @@ impl<'a> SelectorRule<'a> {
                     check_record(!doc.has_source_window(engine.docs))?;
                     let value = engine.reported(kind, usage, 0)?;
                     engine
-                        .call(method, &[correction.clone(), value], 0)?
+                        .invoke(&definition, &[correction.clone(), value], 0)?
                         .truth()
                 })
             }
@@ -111,7 +111,7 @@ impl<'a> SelectorRule<'a> {
                         ))
                     };
                     let args = [correction.clone(), offset(start)?, offset(end)?];
-                    engine.call(method, &args, 0)?.truth()
+                    engine.invoke(&definition, &args, 0)?.truth()
                 })
             }
             _ => bail!(Incompatible),

@@ -2,7 +2,6 @@
 //! Roles select records, never locators or policy grants as additional observations.
 use super::{
     Bindings, Engine, Fraction, Problem::*, Receipt, Type, Value, check_record, check_type, label,
-    program::Register,
 };
 use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
@@ -19,7 +18,7 @@ pub(super) struct Predicate {
     pub name: String,
     pub observations: ObservationRoles,
     pub units: BTreeMap<String, Id>,
-    pub endpoints: Option<[Id; 3]>,
+    pub(super) endpoints: Option<([Rc<super::program::Program>; 2], Id)>,
 }
 
 /// Registration witnesses and tests of mere presence are not observations.
@@ -102,6 +101,13 @@ pub(super) struct RecordInput {
 }
 
 impl RecordInput {
+    pub(super) fn output(&self, schema: Id, ty: &Type) -> Id {
+        match ty {
+            Type::Unit(unit) if !self.convert => unit.quantity,
+            _ => schema,
+        }
+    }
+
     pub fn field_operand(&self, roles: &mut ObservationRoles) -> Result<Option<&String>> {
         if self.kind == Kind::Occurrence {
             if self.field.is_some() && self.links.is_empty() {
@@ -541,7 +547,7 @@ impl Evidence<'_> {
         test: &Test,
         reference: Option<Id>,
         engine: &mut Engine<'_>,
-    ) -> Result<Register> {
+    ) -> Result<Value> {
         use Identities::*;
         use Test::*;
         let claim = engine.target;
@@ -612,7 +618,7 @@ impl Evidence<'_> {
                 };
                 self.report(json!({"difference":delta}));
                 if let Some(test) = compare {
-                    return Ok(Register::truth(test.resolve(claim)?.test([delta; 2], true)));
+                    return Ok(Value::decision(test.resolve(claim)?.test([delta; 2], true)));
                 }
                 // A free program can use the same checked change as a quantity.
                 // A point unit would add its offset to a displacement.
@@ -620,7 +626,7 @@ impl Evidence<'_> {
                 let scale = definition.unit()?;
                 ensure!(scale.symbol == symbol, UnsupportedUnit);
                 check_type(engine.types[&scale.quantity].scalar()?.1.is_none())?;
-                return Ok(Register::Known(scale.normalize(Fraction::integer(delta))?));
+                return scale.normalize(Fraction::integer(delta));
             }
             Present { role } => {
                 // Checking membership never witnesses a read under this role.
@@ -706,7 +712,7 @@ impl Evidence<'_> {
                 self.report(report);
                 let bounds = [distinct as i128, (distinct + missing.len()) as i128];
                 let (test, closed) = match selection {
-                    Count { compare: None, .. } => return Ok(Register::truth(Some(true))),
+                    Count { compare: None, .. } => return Ok(Value::decision(Some(true))),
                     Count {
                         role,
                         compare: Some(test),
@@ -716,7 +722,7 @@ impl Evidence<'_> {
                         (IntervalTest::Within([roles.len() as i128; 2]), true)
                     }
                 };
-                return Ok(Register::truth(test.test(bounds, closed)));
+                return Ok(Value::decision(test.test(bounds, closed)));
             }
             Shared { role, parent } => {
                 check_record(!audit_role(parent))?;
@@ -759,7 +765,7 @@ impl Evidence<'_> {
                     other_lineages.extend(lineage.seen);
                 }
                 self.report(json!({"records":roots.len(),"parents":direct.len(),"shared":shared}));
-                return Ok(Register::truth(
+                return Ok(Value::decision(
                     shared.map(|_| true).or(complete.then_some(false)),
                 ));
             }
@@ -822,7 +828,7 @@ impl Evidence<'_> {
                     } else {
                         json!({"mapping":"partial","domain_ticks":[0,n],"first_excluded_tick":n+1})
                     });
-                    return Ok(Register::truth(Some(m <= n)));
+                    return Ok(Value::decision(Some(m <= n)));
                 }
                 // Validate the boundary witness with the same selectors as the samples.
                 if counter.is_none() && n < m {
@@ -847,13 +853,13 @@ impl Evidence<'_> {
                 let Some(witness) = counter else {
                     self.receipt
                         .open_named("definition-equivalence", &[], "different projections");
-                    return Ok(Register::Pending(None));
+                    return Ok(Value::Unknown);
                 };
                 self.report(json!({"mapping":"counterexample","witness":witness}));
                 false
             }
         };
-        Ok(Register::truth(Some(value)))
+        Ok(Value::decision(Some(value)))
     }
 }
 
@@ -945,15 +951,15 @@ impl Ranges {
                     .arity
                     .permits(1 + self.args.len() + self.context.len()),
         )?;
-        let [lower, upper, unit] = match predicate.endpoints {
-            Some(ids) => ids,
-            None => *predicate.endpoints.insert([
+        let [lower, upper, unit] = match &predicate.endpoints {
+            Some(([a, b], unit)) => [a.id, b.id, *unit],
+            None => [
                 links.one("lower")?,
                 links.one("upper")?,
                 links.one("range-unit")?,
-            ]),
+            ],
         };
-        for id in [lower, upper] {
+        let mut endpoint = |id| -> Result<_> {
             let program = engine.function(id, depth)?;
             if !self.context.is_empty() {
                 let parameters = &program.signature.parameters;
@@ -965,7 +971,9 @@ impl Ranges {
                             .eq(&self.context),
                 )?;
             }
-        }
+            Ok(program)
+        };
+        predicate.endpoints = Some(([endpoint(lower)?, endpoint(upper)?], unit));
         engine.definition(unit, depth)?.unit()?;
         Ok(())
     }
@@ -989,8 +997,8 @@ impl Evidence<'_> {
         let argument = self.argument;
         self.bind_role(claim, &spec.role)?;
         let quantity = engine.types[&schema].item()?;
-        let [lower, upper, unit] = self.predicate.endpoints.context(Invalid)?;
-        let unit = engine.types[&unit].unit()?.clone();
+        let ([lower, upper], unit) = self.predicate.endpoints.as_ref().context(Invalid)?;
+        let unit = engine.types[unit].unit()?.clone();
         check_type(
             unit.quantity == quantity
                 && (!spec.difference || engine.types[&quantity].scalar()?.1.is_none()),
@@ -1011,7 +1019,6 @@ impl Evidence<'_> {
             .transpose()?;
         let mut distinct = BTreeSet::new();
         let mut intervals = Vec::new();
-        let model = engine.types[&lower].clone().function()?;
         args.splice(
             ..0,
             std::iter::repeat_n(Value::Unknown, 1 + spec.context.len()),
@@ -1038,12 +1045,14 @@ impl Evidence<'_> {
             };
             args[0] = unit.normalize(value)?;
             for (index, field) in spec.context.iter().enumerate() {
-                let schema = model.signature.parameters[index + 1].1;
+                let schema = lower.signature.parameters[index + 1].1;
                 args[index + 1] =
                     engine.reported(schema, doc.raw_field(field).context(Invalid)?, 1)?;
             }
-            let mut endpoint = |id| -> Result<i128> {
-                let [n, d] = unit.express(engine.call(id, &args, 1)?.number()?)?.into();
+            let mut endpoint = |program: &Rc<_>| -> Result<i128> {
+                let [n, d] = unit
+                    .express(engine.invoke(program, &args, 1)?.number()?)?
+                    .into();
                 check_type(d == 1)?;
                 Ok(n)
             };

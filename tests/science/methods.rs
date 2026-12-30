@@ -289,6 +289,36 @@ fn empty_and_pending_folds_check_the_step_without_executing_it() -> Result<()> {
 }
 
 #[test]
+fn an_unexecuted_step_keeps_its_signature_without_charging_the_body() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let seq = s.sequence(qty)?;
+    // The accumulator signature fits. Its body tries to conjoin two numbers.
+    let step = s.binary("and", qty, qty, qty)?;
+    let fold = s.fold_method(seq, qty, step, None)?;
+    let initial = s.number(unit, 1)?;
+    let inspect = s.policy(Some(step))?;
+    let execute = s.policy(None)?;
+    for (items, empty) in [(json!([]), true), (json!([2]), false)] {
+        let data = s.typed_reading(seq, s.source, json!({"value":items}))?;
+        let id = s.derive(fold, &[("xs", data), ("y", initial)])?;
+        let head = s.db.snapshot_id("fold use", Default::default())?;
+        let compute = |policy, budget| s.db.compute(head, policy, id, None, budget);
+        if empty {
+            let result = compute(inspect, 19)?;
+            assert_eq!(json!(result.value)["value"], json!([1, 1]));
+            assert_eq!(result.unadmitted_imports, [step].into());
+            assert_eq!(result.operations, 19);
+        } else {
+            // One element read, the call, two inputs and the invalid operation.
+            rejects(compute(inspect, 24), Problem::Unadmitted(step))?;
+            rejects(compute(execute, 23), Problem::Budget)?;
+            rejects(compute(execute, 24), Problem::Incompatible)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn aligned_folds_keep_fixed_operands_in_order_even_with_a_pending_parameter() -> Result<()> {
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let seq = s.sequence(qty)?;

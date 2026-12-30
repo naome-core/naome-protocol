@@ -21,7 +21,7 @@ pub(super) type Named<'a> = BTreeMap<&'a str, Id>;
 /// A structure is an ordered, typed argument list. Its validator receives it unchanged.
 pub(super) struct Structure {
     pub fields: Vec<(String, Id)>,
-    pub validator: Option<Id>,
+    pub validator: Option<Rc<Program>>,
     pub relations: BTreeMap<String, Id>,
 }
 
@@ -201,7 +201,7 @@ pub(super) enum Type {
         allow_empty: bool,
     },
     Format {
-        validator: Id,
+        validator: Rc<Program>,
         raw: Id,
     },
     Structure(Rc<Structure>),
@@ -298,13 +298,18 @@ impl Engine<'_> {
         self.resolve_definition(id, depth, true)
     }
 
-    fn resolve_definition(&mut self, id: Id, depth: usize, import: bool) -> Result<Type> {
+    pub(super) fn request_definition(&mut self, id: Id, depth: usize, import: bool) -> Result<()> {
         self.charge(depth)?;
         if !import {
             self.require_admission(id)?;
         } else if self.grants.require_all_imports {
             ensure!(self.grants.definitions.contains(&id), Unadmitted(id));
         }
+        Ok(())
+    }
+
+    fn resolve_definition(&mut self, id: Id, depth: usize, import: bool) -> Result<Type> {
+        self.request_definition(id, depth, import)?;
         if let Some(t) = self.types.get(&id) {
             return Ok(t.clone());
         }
@@ -453,13 +458,11 @@ impl Engine<'_> {
                 check_record(label(&encoding))?;
                 let validator = links.one("validator")?;
                 let check = self.function(validator, child)?;
-                let [(_, raw)] = check.signature.parameters_for(None)? else {
-                    bail!(Incompatible)
-                };
-                check_type(matches!(&self.types[raw], Type::Bytes))?;
+                let raw = check.signature.unary(None)?;
+                check_type(matches!(&self.types[&raw], Type::Bytes))?;
                 Type::Format {
-                    validator,
-                    raw: *raw,
+                    raw,
+                    validator: check,
                 }
             }
             Definition::Structure {} => {
@@ -470,9 +473,11 @@ impl Engine<'_> {
                 for (name, kind) in declared {
                     fields.push(self.slot(name.into(), kind, child)?);
                 }
-                let validator = links.optional("validator")?;
-                if let Some(check) = validator {
-                    let p = self.function(check, child)?;
+                let validator = links
+                    .optional("validator")?
+                    .map(|id| self.function(id, child))
+                    .transpose()?;
+                if let Some(p) = &validator {
                     check_type(p.signature.parameters_for(None)? == fields)?;
                 }
                 let mut relations = BTreeMap::new();
@@ -520,14 +525,15 @@ impl Engine<'_> {
                 if !inspect_only {
                     ensure!(self.grants.wasm.contains_key(&id), UnapprovedModule(id));
                 }
-                signature.program(Code::Wasm(super::portable::Module::bind(
-                    id, &module, self,
-                )?))
+                signature.program(
+                    id,
+                    Code::Wasm(super::portable::Module::bind(id, &module, self)?),
+                )
             }
             Definition::Relation(body) => {
                 Type::Relation(body.bind(&mut links, self, child)?.into())
             }
-            Definition::Method(body) => body.bind(&mut links, true, self, child)?,
+            Definition::Method(body) => body.bind(id, &mut links, true, self, child)?,
             Definition::Checker(checker) => {
                 let program = self.function(links.one("method")?, child)?;
                 let parameters = &program.signature.parameters;
@@ -546,7 +552,7 @@ impl Engine<'_> {
                 check_type(program.signature.output.is_some())?;
                 Type::Checker(checker.into(), program)
             }
-            Definition::Rule(body) => body.bind(&mut links, false, self, child)?,
+            Definition::Rule(body) => body.bind(id, &mut links, false, self, child)?,
         };
         links.finish()?;
         Ok(spec)

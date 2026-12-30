@@ -5,10 +5,11 @@ use super::{
     Problem::*,
     Value, check_record, check_type,
     definition::{Bindings, Type, label},
-    program::{Code, Signature},
+    program::{Code, Program, Signature},
 };
 use crate::prelude::*;
 use serde_json::Value as Json;
+use std::rc::Rc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,8 +47,9 @@ enum Expr {
     Variable(usize),
     Truth(bool),
     Construct(Id, String, Vec<Expr>),
-    Assume(Id, std::rc::Rc<Value>),
-    Call(Id, Vec<Expr>),
+    Assume(Id, Rc<Value>),
+    // None refers to the current program without forming an ownership cycle.
+    Call(Option<Rc<Program>>, Vec<Expr>),
 }
 
 impl Equations {
@@ -63,7 +65,6 @@ impl Equations {
         )?;
         let signature = Signature::bind(self.parameters, links, engine, depth)?;
         let mut compiler = Compiler {
-            id,
             signature: &signature,
             links,
             imports: BTreeMap::new(),
@@ -96,13 +97,12 @@ impl Equations {
                 }
             }
         }
-        Ok(signature.program(Code::Cases { id, clauses }))
+        Ok(signature.program(id, Code::Cases(clauses)))
     }
 }
 
 /// Each name is local to one definition. Pattern variables are local to one case.
 struct Compiler<'a, 'doc> {
-    id: Id,
     signature: &'a Signature,
     links: &'a mut Bindings<'doc>,
     imports: BTreeMap<(&'static str, &'a str), Id>,
@@ -182,18 +182,15 @@ impl<'a> Compiler<'a, '_> {
             Json::Object(map) if map.len() == 2 => {
                 let name = map.get("call").and_then(Json::as_str).context(Invalid)?;
                 let args = map.get("args").and_then(Json::as_array).context(Invalid)?;
-                let definition;
-                let (id, signature) = if name == "self" {
-                    (self.id, self.signature)
-                } else {
-                    let id = self.import("function", name)?;
-                    definition = engine.import_function(id, depth)?;
-                    (id, &definition.signature)
-                };
+                let callee = (name != "self")
+                    .then(|| engine.import_function(self.import("function", name)?, depth))
+                    .transpose()?;
+                let signature = callee.as_ref().map_or(self.signature, |p| &p.signature);
                 let params = signature.parameters_for(expected)?;
                 check_record(args.len() == params.len())?;
                 let typed = args.iter().zip(params).map(|(arg, (_, kind))| (arg, *kind));
-                Ok(Expr::Call(id, self.operands(engine, typed, depth)?))
+                let args = self.operands(engine, typed, depth)?;
+                Ok(Expr::Call(callee, args))
             }
             _ => bail!(Invalid),
         }
@@ -210,14 +207,17 @@ impl<'a> Compiler<'a, '_> {
     }
 }
 
-type Variables<'a> = Vec<&'a Value>;
+struct Frame<'a> {
+    current: &'a Program,
+    vars: Vec<&'a Value>,
+}
 
 impl Pattern {
     fn matches<'a>(
         &'a self,
         engine: &mut Engine<'_>,
         value: &'a Value,
-        vars: &mut Variables<'a>,
+        vars: &mut Vec<&'a Value>,
         depth: usize,
     ) -> Result<bool> {
         engine.charge(depth)?;
@@ -249,92 +249,88 @@ impl Pattern {
     }
 }
 
-impl Expr {
+impl Frame<'_> {
     fn arguments(
-        args: &[Self],
+        &self,
+        args: &[Expr],
         engine: &mut Engine<'_>,
-        vars: &Variables<'_>,
         depth: usize,
     ) -> Result<Vec<Value>> {
         args.iter()
-            .map(|arg| arg.evaluate(engine, vars, depth + 1))
+            .map(|arg| self.evaluate(arg, engine, depth + 1))
             .collect()
     }
 
-    fn evaluate(
-        &self,
-        engine: &mut Engine<'_>,
-        vars: &Variables<'_>,
-        depth: usize,
-    ) -> Result<Value> {
+    fn evaluate(&self, expr: &Expr, engine: &mut Engine<'_>, depth: usize) -> Result<Value> {
         engine.charge(depth)?;
-        match self {
-            Self::Variable(i) => Ok(vars[*i].clone()),
-            Self::Truth(value) => Ok(Value::Truth { value: *value }),
-            Self::Construct(schema, name, args) => {
-                let args = Self::arguments(args, engine, vars, depth)?;
-                if args.contains(&Value::Unknown) {
-                    return Ok(Value::Unknown);
-                }
-                engine.construct(*schema, name, args)
-            }
-            Self::Assume(id, value) => {
+        Ok(match expr {
+            Expr::Variable(i) => self.vars[*i].clone(),
+            Expr::Truth(value) => Value::Truth { value: *value },
+            Expr::Assume(id, value) => {
                 engine.require_admission(*id)?;
                 engine.trace.assumptions.insert(*id);
-                Ok(value.as_ref().clone())
+                value.as_ref().clone()
             }
-            Self::Call(id, args) => {
-                let args = Self::arguments(args, engine, vars, depth)?;
+            Expr::Construct(schema, name, args) => {
+                let args = self.arguments(args, engine, depth)?;
                 if args.contains(&Value::Unknown) {
-                    // The expression was type-checked at binding. Charge the
-                    // signature request without executing the dependent body.
-                    engine.inspect_import(*id, depth + 1)?;
                     return Ok(Value::Unknown);
                 }
-                engine.call(*id, &args, depth + 1)
+                engine.construct(*schema, name, args)?
             }
-        }
+            Expr::Call(callee, args) => {
+                let program = callee.as_deref().unwrap_or(self.current);
+                let args = self.arguments(args, engine, depth)?;
+                // Charge a pending call's signature even if its body is skipped.
+                if args.contains(&Value::Unknown) {
+                    engine.request_definition(program.id, depth + 1, true)?;
+                    return Ok(Value::Unknown);
+                }
+                engine.invoke(program, &args, depth + 1)?
+            }
+        })
     }
 }
 
 impl Clause {
     pub fn evaluate(
         clauses: &[Self],
-        program: Id,
+        program: &Program,
         engine: &mut Engine<'_>,
         inputs: &[Value],
         depth: usize,
     ) -> Result<Value> {
         let mut args = std::borrow::Cow::Borrowed(inputs);
         'restart: loop {
-            let mut vars = Variables::new();
+            let mut frame = Frame {
+                current: program,
+                vars: Vec::new(),
+            };
             'select: for case in clauses {
-                vars.clear();
+                frame.vars.clear();
                 for (pattern, value) in case.when.iter().zip(args.iter()) {
-                    if !pattern.matches(engine, value, &mut vars, depth)? {
+                    if !pattern.matches(engine, value, &mut frame.vars, depth)? {
                         continue 'select;
                     }
                 }
-                match case.guard.evaluate(engine, &vars, depth)? {
+                match frame.evaluate(&case.guard, engine, depth)? {
                     Value::Unknown => return Ok(Value::Unknown),
                     Value::Truth { value: false } => continue,
                     _ => {}
                 }
                 // A direct self call replaces the current arguments. It consumes
                 // the same finite budget without growing the host call stack.
-                if let Expr::Call(id, next) = &case.then
-                    && *id == program
-                {
+                if let Expr::Call(None, next) = &case.then {
                     engine.charge(depth)?;
-                    args = std::borrow::Cow::Owned(Expr::arguments(next, engine, &vars, depth)?);
+                    args = std::borrow::Cow::Owned(frame.arguments(next, engine, depth)?);
                     if args.contains(&Value::Unknown) {
                         return Ok(Value::Unknown);
                     }
                     continue 'restart;
                 }
-                return case.then.evaluate(engine, &vars, depth);
+                return frame.evaluate(&case.then, engine, depth);
             }
-            bail!(NoCase(program))
+            bail!(NoCase(program.id))
         }
     }
 }
