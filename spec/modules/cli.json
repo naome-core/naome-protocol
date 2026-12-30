@@ -528,6 +528,7 @@
         "notice": "member",
         "observation": "member",
         "original": "member",
+        "outcome": "member",
         "plan": "member",
         "question": "member",
         "retained": {
@@ -560,6 +561,7 @@
         "question": "member",
         "rule": "member",
         "signature": "member",
+        "strategy": "member",
         "trial": "ComparisonRequest"
       },
       "ResearchTrace": {

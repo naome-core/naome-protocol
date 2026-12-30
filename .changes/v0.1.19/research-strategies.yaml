@@ -1,0 +1,4 @@
+kind: change
+body: A versioned strategy can choose a question and an action, reserve a spending limit and use the reported outcome to select the next step. A revision preserves earlier decisions and the remaining budget. Frozen strategies reject revision.
+custom:
+  area: Research strategy

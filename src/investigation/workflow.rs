@@ -1,6 +1,7 @@
 //! A decision is a reproducible selection, never an instruction to execute.
 //! The archived decision ID is the stable key for an external worker.
 mod adoption;
+mod strategy;
 mod study;
 
 use crate::{
@@ -41,6 +42,14 @@ exact_enum! {
             #[serde(deserialize_with = "unique_json::named")]
             alternatives: BTreeMap<String, Id>,
             reason: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            previous: Option<Id>,
+        },
+        /// Choose a question and an action under a versioned resource contract.
+        Strategize {
+            strategy: Id,
+            #[serde(deserialize_with = "unique_json::named")]
+            inputs: BTreeMap<String, Id>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             previous: Option<Id>,
         },
@@ -92,6 +101,28 @@ exact_enum! {
     pub enum ResearchResult {
         Selected { plan: Id, calculation: Box<Calculation> },
         Reported { observation: Id },
+        Assigned {
+            question: Id, plan: Id, exploratory: bool,
+            #[serde(deserialize_with = "unique_json::named")]
+            available: Costs,
+            #[serde(deserialize_with = "unique_json::named")]
+            limits: Costs,
+            calculation: Box<Calculation>
+        },
+        Halted {
+            exploratory: bool,
+            #[serde(deserialize_with = "unique_json::named")]
+            remaining: Costs,
+            calculation: Box<Calculation>
+        },
+        Accounted {
+            observation: Id,
+            outcome: Id,
+            #[serde(deserialize_with = "unique_json::named")]
+            reported: Costs,
+            #[serde(deserialize_with = "unique_json::named")]
+            remaining: Costs,
+        },
         /// Operation and program counters include all constituent calculations.
         Computed { calculation: Box<Calculation>, read_bytes: usize, complete: bool },
         Effect { calculation: Box<Calculation> },
@@ -187,7 +218,9 @@ impl ResearchTrace {
 impl ResearchStep {
     fn predecessors(&self) -> IdSet {
         let parent = match self {
-            Self::Choose { previous, .. } | Self::Adapt { previous, .. } => *previous,
+            Self::Choose { previous, .. }
+            | Self::Strategize { previous, .. }
+            | Self::Adapt { previous, .. } => *previous,
             Self::Observe { decision, .. } => Some(*decision),
             Self::Revise { previous, .. } => Some(*previous),
             Self::Compute { contributions, .. } => return contributions.clone(),
@@ -229,6 +262,22 @@ impl ResearchStep {
                             .map(|(name, &id)| qualified_link(role, name, id)),
                     );
                 }
+                Ok(links)
+            }
+            Self::Strategize {
+                strategy,
+                inputs,
+                previous,
+            } => {
+                ensure!(
+                    !inputs.contains_key("context")
+                        && inputs.len() <= science::MAX_ITEMS
+                        && inputs.keys().all(|n| science::label(n)),
+                    Problem::Invalid
+                );
+                let mut links = vec![link("strategy", *strategy)];
+                links.extend(previous.map(|id| link("previous-step", id)));
+                links.extend(inputs.iter().map(|(n, &id)| qualified_link("input", n, id)));
                 Ok(links)
             }
             Self::Observe {
@@ -419,12 +468,21 @@ impl Work {
                 decision: Adoption::Inconclusive,
                 ..
             }) => ResearchState::NeedEvidence,
-            Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
+            Some(ResearchResult::Selected { .. } | ResearchResult::Assigned { .. }) => {
+                ResearchState::AwaitReport
+            }
+            Some(ResearchResult::Halted { .. }) => ResearchState::Stopped,
+            Some(ResearchResult::Accounted { remaining, .. })
+                if remaining.values().all(|&n| n == 0) =>
+            {
+                ResearchState::Stopped
+            }
             Some(ResearchResult::Adapted { retained, .. }) if retained.is_empty() => {
                 ResearchState::Stopped
             }
             Some(
                 ResearchResult::Reported { .. }
+                | ResearchResult::Accounted { .. }
                 | ResearchResult::Revised { .. }
                 | ResearchResult::Applied { .. }
                 | ResearchResult::Considered { .. }
@@ -516,6 +574,17 @@ impl Work {
             science::Grants::read(issuer)?;
         }
         let (anchor, finding) = match step {
+            ResearchStep::Strategize { strategy, .. } => {
+                let result =
+                    self.strategize(view, &docs, step, (policy, issuer), history, budget)?;
+                let anchor = if let ResearchResult::Assigned { question, plan, .. } = &result {
+                    links.extend([link("question", *question), link("plan", *plan)]);
+                    get(question)?
+                } else {
+                    get(strategy)?
+                };
+                (anchor, result)
+            }
             ResearchStep::Choose {
                 question,
                 rule,
@@ -545,17 +614,7 @@ impl Work {
                 }
                 for id in alternatives.values() {
                     let plan = get(id)?;
-                    ensure!(
-                        plan.kind == Kind::Plan
-                            && plan.one("question")? == *question
-                            && plan.scope == target.scope
-                            && plan.subject == target.subject
-                            && target
-                                .fields
-                                .get("objective")
-                                .is_none_or(|o| plan.fields.get("objective") == Some(o)),
-                        Problem::Invalid
-                    );
+                    strategy::action(plan, *question, target)?;
                 }
                 let context = || {
                     json!({"question":target.fields,
@@ -634,12 +693,8 @@ impl Work {
                             .is_none_or(|s| s == crate::execution::OBSERVED),
                     Problem::Invalid
                 );
-                (
-                    chosen,
-                    ResearchResult::Reported {
-                        observation: *observation,
-                    },
-                )
+                let event = history.last().context(Problem::Invalid)?;
+                (chosen, strategy::account(event, *observation, value)?)
             }
             ResearchStep::Consequence {
                 notice,

@@ -567,6 +567,15 @@
           "output": "ResearchTrace",
           "record": "investigate",
           "standing": false,
+          "strategize": {
+            "charges": "spent",
+            "choices": "alternative",
+            "history": "previous",
+            "outcome": "source-input",
+            "report": "observe",
+            "revision": "previous-version",
+            "strategy_role": "strategy"
+          },
           "verify": "revisit"
         },
         "judgment_role": "judgment",
@@ -964,6 +973,12 @@
       "observe": "Anchor on the verified choice. Link decision and observation. Require a same-context Occurrence with a source-input absent as an observation from the choice cut. Any decision link must name that choice. An execution report must be observed. Reported outcomes do not prove physical execution. The choice ID is the external action key. Identical deposits on a pin are idempotent. At the selected current cut, revisit the unique linked report when present, reject ambiguity, and never execute any plan. A previous report for a different observation cannot be silently replaced.",
       "reverse": "Anchor on a reproduced adopt decision. Link adoption, notice and signature. Require a nonblank reason, the original issuing policy and a later same-scope withdrawal of the candidate, proposal, registration, observation or trial signature. Verify the notice signature under both policies and check inclusion in the current notices. Record reversed with the method and notice. Retain all notices and reassess. The notice itself already blocks a fresh application. Neither reversal nor the notice automatically reinstates another method.",
       "revise": "Preserve the earlier choice or observed report via previous-step. Link question to a new Question and original-question to the earlier Question. For a report, use its choice as the basis. Require exactly one unqualified revised-from link on the new Question to the original, a nonblank revision_reason and one through max_items distinct unqualified revision-evidence links. Neither the new Question nor any revision evidence may occur in the basis input snapshot. Include any preceding reported observation in that evidence. Replay the earlier choices unchanged. The new objective governs its own plans. A choice for a Question with revised-from must continue from its verified revision or a report for that same Question. A change to a Plan alone never revises a question.",
+      "strategize": {
+        "registration": "A strategy is a Plan with unqualified question and method links, a version label, a Boolean frozen field and nonempty limits by named unit. Use the same subject and scope as the overall Question. Between one and max_items alternative links bind distinct labels to distinct action Plans. Each has limits and one unqualified question link to its own Question. Each action matches that Question in subject, scope and any objective. The optional stop field is a distinct label. The protocol assigns no meaning to the action text.",
+        "report": "Apply observe. Also require an unqualified decision link to this assignment and one unqualified source-input to an outcome record. The report declares spent in exactly the assigned units. Reject a charge above any assigned limit. Emit accounted with observation ID, outcome ID, reported charges and the balance after subtracting them. Stop if all units are exhausted. The outcome is a mandatory operand on continuation. The report alone does not validate its scientific content, costs or independent origin.",
+        "revision": "A first strategy starts with its total limits, no previous-version or revision-evidence and exploratory false. Continue from an accounted Decision, retaining its balance. The identical strategy retains its exploratory status. A new one must cite the previous unfrozen strategy by unqualified previous-version, supply a different version label and a nonblank revision_reason, and link the report by unqualified revision-evidence. Keep the overall Question ID, context and total limits. Mark this and all subsequent steps exploratory. Each branch has its own accounting. External workers control actual execution and pooled spending across branches.",
+        "selection": "Link strategy, optional previous-step and input links by ascending label. Use choose input limits, typed bindings and result selection on the overall Question. Reserve the context parameter for a document containing question (overall fields), alternatives (each label maps to its question and plan fields), available and exploratory. For stop, anchor on the strategy and emit halted with the calculation and remaining balance. Otherwise require the selected limits to fit the balance with exactly matching units. Anchor on the selected Question, append question and plan after policy and emit assigned with both IDs, available, limits, exploratory and the calculation. Await the report. An exhausted balance permits no further assignment."
+      },
       "trial": "Use a ComparisonRequest for a defined-study under the issuer and independently selected recipient policy. Require the exact signed trial under each policy's trial-controller keys and identical outputs. Link plan, sealed-head, observation, signature and optional previous-step in that order. Use the linked manifest, not an unlinked local head. Apply rules.study with comparison, study-check and criterion included in the method separation walk. Include every protected task ID and every target of the declared independent roles in the freshness check. Charge control record reads, every visited dependency per walk, each row and all interpreter work to the remaining request and byte allowances. Limit each check to its saved budget. Reported costs have the controller's provenance. They do not measure actual resource use.",
       "verification": "Reproduce each complete document at its own linked cut inside the enclosing inventory with current read permission. Check the recipient policy independently, then the issuer policy when different. Require exact calculations under both. Return events in chronological order. Need_evidence withholds partial events on missing evidence. Scan the supplied cut for completions and notices. A potentially authoritative notice against any premise requires reassessment and blocks a new deposit. Historical reproduction is separate from recipient endorsement."
     },
@@ -3647,6 +3662,94 @@
           {
             "additionalProperties": false,
             "properties": {
+              "available": {
+                "$ref": "#/$defs/Costs"
+              },
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "exploratory": {
+                "type": "boolean"
+              },
+              "limits": {
+                "$ref": "#/$defs/Costs"
+              },
+              "plan": {
+                "$ref": "#/$defs/Id"
+              },
+              "question": {
+                "$ref": "#/$defs/Id"
+              },
+              "result": {
+                "const": "assigned"
+              }
+            },
+            "required": [
+              "question",
+              "plan",
+              "exploratory",
+              "available",
+              "limits",
+              "calculation",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "exploratory": {
+                "type": "boolean"
+              },
+              "remaining": {
+                "$ref": "#/$defs/Costs"
+              },
+              "result": {
+                "const": "halted"
+              }
+            },
+            "required": [
+              "exploratory",
+              "remaining",
+              "calculation",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "observation": {
+                "$ref": "#/$defs/Id"
+              },
+              "outcome": {
+                "$ref": "#/$defs/Id"
+              },
+              "remaining": {
+                "$ref": "#/$defs/Costs"
+              },
+              "reported": {
+                "$ref": "#/$defs/Costs"
+              },
+              "result": {
+                "const": "accounted"
+              }
+            },
+            "required": [
+              "observation",
+              "outcome",
+              "reported",
+              "remaining",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "calculation": {
                 "$ref": "#/$defs/Calculation"
               },
@@ -3919,6 +4022,32 @@
               "inputs",
               "alternatives",
               "reason",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "inputs": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              "previous": {
+                "$ref": "#/$defs/NullableId"
+              },
+              "step": {
+                "const": "strategize"
+              },
+              "strategy": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "strategy",
+              "inputs",
               "step"
             ],
             "type": "object"

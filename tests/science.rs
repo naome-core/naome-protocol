@@ -1514,3 +1514,6 @@ mod adaptation;
 
 #[path = "science/adoption.rs"]
 mod adoption;
+
+#[path = "science/strategy.rs"]
+mod strategy;

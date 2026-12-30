@@ -45,9 +45,7 @@ class Lab:
         peer.call("merge", "--source", "exchange.nao", head)
 
 
-def example(nao, directory):
-    sender = Lab(nao, directory, "laboratory.nao")
-    peer = Lab(nao, directory, "replication.nao")
+def thresholds(sender, limits):
     source = sender.blob(b"calibration protocol")
     author = sender.blob(b"laboratory A")
     definitions = []
@@ -63,17 +61,25 @@ def example(nao, directory):
     count = define(dict(type="quantity"), edge("dimension", dim))
     unit = define(dict(type="unit", symbol="tick", factor=[1, 1]), edge("quantity", count))
 
-    def value(n):
-        raw = sender.blob(str(n).encode())
-        return sender.record("occurrence", dict(value=[n, 1]), [edge("source-input", raw), edge("unit", unit)])
-
     def limit(n):
         return define(dict(type="rule", parameters=["x"], steps=[
             dict(op="input", name="x"), dict(op="constant", value=[n, 1]),
             dict(op="greater", left=0, right=1)]),
             edge("parameter", count, "x"), edge("unit", unit, "1"))
 
-    rules = [limit(5), limit(2)]
+    rules = [limit(n) for n in limits]
+    return definitions, unit, rules
+
+
+def example(nao, directory):
+    sender = Lab(nao, directory, "laboratory.nao")
+    peer = Lab(nao, directory, "replication.nao")
+    definitions, unit, rules = thresholds(sender, [5, 2])
+
+    def value(n):
+        raw = sender.blob(str(n).encode())
+        return sender.record("occurrence", dict(value=[n, 1]), [edge("source-input", raw), edge("unit", unit)])
+
     policies = [sender.call("science", "admit", "-", data=dict(receiver=who, definitions=definitions))
                 for who in ("proposer", "independent recipient")]
     question = sender.record("question", dict(objective="bound drift"))
