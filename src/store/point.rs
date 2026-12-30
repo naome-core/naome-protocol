@@ -19,6 +19,23 @@ impl Archive {
         self.exists("SELECT 1 FROM objects WHERE point_only AND id=?", [id])
     }
 
+    /// The binding proof differs for an isolated point and a complete
+    /// inventory. Both use the same verified bytes and purpose checks.
+    pub(super) fn scoped_member(
+        &self,
+        id: Id,
+        usage: super::AccessUse<'_>,
+        scope: impl FnOnce(Id) -> Result<()>,
+    ) -> Result<(Vec<u8>, Id)> {
+        let (bytes, access) = self
+            .catalog_read(id, None)?
+            .context(NotVisible("unavailable"))?;
+        scope(access)?;
+        self.check_scoped_access(access, usage.purpose(), None)?;
+        usage.check_derivative(id, &bytes)?;
+        Ok((bytes, access))
+    }
+
     pub(super) fn member(
         &self,
         pin: Inventory<'_>,
@@ -30,16 +47,13 @@ impl Archive {
             && !self.registered_head(head)?
         {
             ensure!(purpose == "read", super::ArchiveFailure::PointScope);
-            let (bytes, access) = self
-                .raw_catalog_bytes(id)?
-                .context(NotVisible("unavailable point member"))?;
-            ensure!(access == proved, "point access changed");
-            let descriptor = self
-                .descriptor(head, Descriptor::Header)?
-                .context("missing point descriptor")?;
-            Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))?;
-            self.check_scoped_access(access, purpose)?;
-            return Ok((bytes, access));
+            return self.scoped_member(id, super::AccessUse::Purpose(purpose), |access| {
+                ensure!(access == proved, "point access changed");
+                let descriptor = self
+                    .descriptor(head, Descriptor::Header)?
+                    .context("missing point descriptor")?;
+                Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))
+            });
         }
         self.inventory(pin)?.resolve_for(id, purpose)
     }

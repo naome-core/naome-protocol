@@ -421,7 +421,7 @@ impl Admission<'_> {
 
     fn load(&mut self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
         self.limits.charge(self.src.size(id)?)?;
-        self.src.raw_catalog_bytes(id)
+        self.src.catalog_read(id, None)
     }
 
     fn check(&self, id: Id, bytes: &[u8], access: Id) -> Result<Option<Record>> {
@@ -475,11 +475,7 @@ impl Admission<'_> {
             self.tree.prove_member(h, id, access, |key, page| {
                 self.limits.copy_page(&self.dst.db, key, page)
             })?;
-            let (policy, outer) = self.load(access)?.context("missing point policy")?;
-            ensure!(
-                outer == *PUBLIC_ID && allows(&policy, "read"),
-                "point access denied"
-            );
+            ensure!(self.policy_issue(access)?.is_none(), "point access denied");
             if let Some(record) = self.check(id, &bytes, access)? {
                 ensure!(
                     ids.contains(&id) && !record.profile.is_record(),
@@ -639,14 +635,16 @@ impl Admission<'_> {
             }
             ensure!(binding == *PUBLIC_ID, "invalid policy binding");
         }
-        let Some((policy, outer)) = self.load(access)? else {
-            return Ok(Some(Gap::UNAVAILABLE_POLICY));
-        };
-        ensure!(outer == *PUBLIC_ID, "invalid policy access");
-        if !allows(&policy, "read") {
-            return Ok(Some(Gap::WITHHELD));
-        }
-        Ok(None)
+        self.policy_issue(access)
+    }
+
+    fn policy_issue(&mut self, access: Id) -> Result<Option<Gap>> {
+        self.limits.charge(self.src.size(access)?)?;
+        Ok(match self.src.policy_bytes(access, None)? {
+            None => Some(Gap::UNAVAILABLE_POLICY),
+            Some(bytes) if !allows(&bytes, "read") => Some(Gap::WITHHELD),
+            _ => None,
+        })
     }
 
     fn copy_member(&mut self, h: &Head, id: Id, access: Id) -> Result<Option<Gap>> {

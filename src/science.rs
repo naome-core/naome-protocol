@@ -47,7 +47,6 @@ use definition::{Bindings, Type};
 #[cfg(feature = "cli")]
 pub(crate) use evidence::OBSERVATIONS;
 pub(crate) use evidence::{Comparison, IntervalTest, ObservationRoles};
-pub(crate) use inputs::SourceAccess;
 pub use number::Fraction;
 pub(crate) use policy::{Grants, Interpretation};
 pub use policy::{MachineUse, Permissions, ScienceLimits, WasmGrant, WasmUse};
@@ -1005,7 +1004,8 @@ fn extend_inputs(
         .walk_sources(
             roots,
             budget,
-            SourceAccess::Budgeted(bytes),
+            crate::store::AccessUse::Purpose("read"),
+            Some(bytes),
             |_| true,
             |id, _, doc| {
                 docs.insert(id, doc?);

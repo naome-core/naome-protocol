@@ -639,7 +639,8 @@ impl EvaluationContext<'_, '_> {
         let full = horizon.walk_sources(
             &[root],
             budget,
-            crate::science::SourceAccess::For(AccessUse::Purpose("read")),
+            AccessUse::Purpose("read"),
+            None,
             |_| true,
             |id, record, _| {
                 let headers = if let Some(doc) = docs.get(&id) {

@@ -59,7 +59,7 @@ impl InventoryReader<'_> {
         // A transfer gets a fresh policy check, still charged to the caller.
         let mut grants = budget.shared_allowance();
         Archive::walk_dependencies(sources, 100_000, super::EVIDENCE_DEPTH, value_only, |id| {
-            self.check_read(id, &mut grants, false)?;
+            self.authorize(id, AccessUse::ReviewRead, Some(&mut grants))?;
             if id.is_record() {
                 self.read_payload(id, &grants)
             } else {

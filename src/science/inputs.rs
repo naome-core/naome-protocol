@@ -10,25 +10,16 @@ use crate::{
     wire::Record,
 };
 
-pub(crate) enum SourceAccess<'a> {
-    Budgeted(&'a mut ReadBudget),
-    For(AccessUse<'a>),
-}
-
 impl InventoryReader<'_> {
     pub(crate) fn walk_sources(
         &self,
         roots: &[Id],
         budget: usize,
-        mut access: SourceAccess<'_>,
+        usage: AccessUse<'_>,
+        mut bytes: Option<&mut ReadBudget>,
         can_defer: impl Fn(Id) -> bool,
         mut visit: impl FnMut(Id, &Record, Result<Document>) -> Result<()>,
     ) -> Result<Closure> {
-        use SourceAccess::*;
-        let fetch = |access: &mut SourceAccess<'_>, id| match access {
-            Budgeted(bytes) => self.resolve_bounded(id, bytes),
-            For(usage) => self.resolve_with(id, *usage).map(|p| p.0),
-        };
         let mut required = BTreeSet::from_iter(roots.iter().copied());
         // Every use must permit deferred block reads. An interpreter needs no byte type.
         let mut readers = BTreeMap::<Id, IdSet>::new();
@@ -41,7 +32,7 @@ impl InventoryReader<'_> {
                 blobs.push(id);
                 return Ok(vec![]);
             }
-            let record = Record::decode(&fetch(&mut access, id)?)?;
+            let record = Record::decode(&self.resolve_with(id, usage, bytes.as_deref_mut())?.0)?;
             let decoded = Document::decode(&record);
             required.extend([record.profile, record.access]);
             match &decoded {
@@ -94,13 +85,9 @@ impl InventoryReader<'_> {
         }
         for id in blobs {
             let result = if deferred.contains(&id) && !required.contains(&id) {
-                match &mut access {
-                    Budgeted(bytes) => self.readable_bounded(id, bytes),
-                    For(usage) => self.authorize(id, *usage),
-                }
-                .map(drop)
+                self.authorize(id, usage, bytes.as_deref_mut()).map(drop)
             } else {
-                fetch(&mut access, id).map(drop)
+                self.resolve_with(id, usage, bytes.as_deref_mut()).map(drop)
             };
             if let Err(error) = result {
                 if error.is::<InventoryBudgetExceeded>() {

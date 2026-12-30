@@ -225,7 +225,7 @@ impl<'a> ReviewView<'a> {
     }
 
     fn resolve(&self, id: Id) -> Result<Vec<u8>> {
-        Ok(self.reader.resolve_with(id, AccessUse::ReviewRead)?.0)
+        Ok(self.reader.resolve_with(id, AccessUse::ReviewRead, None)?.0)
     }
 
     fn read(&self, id: Id) -> Result<Document> {
@@ -522,7 +522,8 @@ impl<'a> Reviewer<'a> {
             view.reader.walk_sources(
                 roots,
                 view.snapshot.objects.len(),
-                crate::science::SourceAccess::For(AccessUse::ReviewRead),
+                AccessUse::ReviewRead,
+                None,
                 |id| !cutoff && reads.contains(&id),
                 |id, record, decoded| {
                     if (!check_notices && roles.is_empty()) || active.edges.contains_key(&id) {

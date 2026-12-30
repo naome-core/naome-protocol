@@ -604,10 +604,6 @@ impl Archive {
         if self.point_only(id)? {
             return Ok(None);
         }
-        self.raw_catalog_bytes(id)
-    }
-
-    fn raw_catalog_bytes(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
         self.catalog_read(id, None)
     }
 
@@ -651,30 +647,36 @@ impl Archive {
             !self.point_only(acl)?,
             NotVisible("policy requires a scoped read")
         );
-        self.check_scoped_access(acl, purpose)
+        self.check_scoped_access(acl, purpose, None)
     }
 
     // Only the pinned inventory path can authorize a point-disclosed policy.
-    fn check_scoped_access(&self, acl: Id, purpose: &str) -> Result<()> {
-        ensure!(
-            allows(&self.policy_bytes(acl)?, purpose),
-            NotVisible("use withheld")
-        );
+    fn check_scoped_access(
+        &self,
+        acl: Id,
+        purpose: &str,
+        budget: Option<&ReadBudget>,
+    ) -> Result<()> {
+        let policy = self
+            .policy_bytes(acl, budget)?
+            .context(NotVisible("unavailable access policy"))?;
+        ensure!(allows(&policy, purpose), NotVisible("use withheld"));
         Ok(())
     }
 
-    /// Check the binding for inventory exchange. Reading a member additionally
-    /// requires the requested purpose on this exact descriptor.
-    fn policy_bytes(&self, acl: Id) -> Result<Vec<u8>> {
-        let (policy, parent) = self
-            .raw_catalog_bytes(acl)?
-            .context(NotVisible("unavailable access policy"))?;
+    // Exchange distinguishes a missing descriptor from a withheld purpose.
+    // The logical size is checked in the same query as the original bytes.
+    fn policy_bytes(&self, acl: Id, budget: Option<&ReadBudget>) -> Result<Option<Vec<u8>>> {
+        let Some((policy, parent)) = self.catalog_read(acl, budget)? else {
+            return Ok(None);
+        };
         ensure!(
             !acl.is_record() && parent == *PUBLIC_ID,
             NotVisible("use withheld")
         );
-        Ok(policy)
+        Ok(Some(policy))
     }
+
     /// Decode both the record and its profile within the same access scope.
     pub fn read<'a>(
         &self,

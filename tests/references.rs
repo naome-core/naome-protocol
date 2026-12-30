@@ -470,6 +470,70 @@ fn prefixes_follow_the_selected_purpose_and_do_not_leak_a_hidden_collision() -> 
 }
 
 #[test]
+fn one_policy_across_readers_stays_bound_to_the_usage_and_horizon() -> Result<()> {
+    use naome_protocol::store::{Selection, search::Filter};
+    let dir = tempfile::tempdir()?;
+    let partial = dir.path().join("partial.nao");
+    let source = Archive::memory()?;
+    let grant = source
+        .blob(
+            br#"{"purposes":["read","observe"],"version":1}"#,
+            Id::blob(PUBLIC),
+        )?
+        .id;
+    let data = doc(42)?;
+    let id = source.document(&data, grant)?;
+    let head = source.snapshot_id("observations", Default::default())?;
+    source.extract(
+        head,
+        &partial,
+        &Selection::Except([id].into()),
+        Default::default(),
+    )?;
+    let db = Archive::memory()?;
+    db.merge_head(&Archive::open_for_read(&partial)?, head)?;
+    let view = db.head(head)?;
+    let key: RecordRef = short(id).parse()?;
+    let all: Filter = serde_json::from_value(json!({"all":[]}))?;
+    let check = |purpose: &str, allowed: bool| -> Result<()> {
+        let refs = db.references(Some(head), purpose);
+        let page = db.search_records(&view, &all, purpose, 10, None)?;
+        assert_eq!(page.examined, 1);
+        assert_eq!(page.excluded, usize::from(!allowed));
+        assert_eq!(page.ids, if allowed { vec![id] } else { vec![] });
+        for read in [db.read(&view, id, purpose), db.read(head, id, purpose)] {
+            if allowed {
+                assert_eq!(read?, data)
+            } else {
+                assert!(read.is_err())
+            }
+        }
+        if allowed {
+            assert_eq!(refs.resolve_all(&[key.clone(), key.clone()])?, [id, id]);
+            assert_eq!(refs.compact("member", &id)?, json!(short(id)));
+        } else {
+            assert_eq!(
+                refs.resolve(&key).unwrap_err().downcast_ref(),
+                Some(&ArchiveError::UnavailableInput)
+            );
+            assert_eq!(refs.compact("member", &id)?, json!(id));
+        }
+        Ok(())
+    };
+    check("read", false)?;
+    db.merge_points(&source, head, [id].into(), Default::default())?;
+    check("read", true)?;
+    check("observe", false)?;
+    db.merge_head(&source, head)?;
+    check("observe", true)?;
+    check("read", true)?;
+    check("other", false)?;
+    db.withdraw(grant)?;
+    check("observe", false)?;
+    check("read", false)
+}
+
+#[test]
 fn omitted_collisions_only_compete_once_the_same_view_gains_access() -> Result<()> {
     use naome_protocol::store::Selection;
     let dir = tempfile::tempdir()?;

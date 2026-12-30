@@ -367,7 +367,7 @@ impl<'a> InventoryReader<'a> {
         move |id, remaining| {
             ensure!(!id.is_record(), InvalidDescriptor);
             self.archive.with_read_view(|| {
-                self.authorize(id, usage).context(InputUnavailable)?;
+                self.authorize(id, usage, None).context(InputUnavailable)?;
                 let bytes = ReadBudget::new(remaining.try_into().unwrap_or(usize::MAX));
                 self.read_payload(id, &bytes)
                     .map_err(crate::payload::input_error)
@@ -376,24 +376,31 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(super) fn resolve_for(&self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
-        self.resolve_with(id, AccessUse::Purpose(purpose))
+        self.resolve_with(id, AccessUse::Purpose(purpose), None)
     }
 
-    pub(crate) fn resolve_with(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
+    /// Check the exact usage and all enclosing scopes. Budgeted readers
+    /// authorize before loading; whole-inventory scans can use a single lookup.
+    pub(crate) fn resolve_with(
+        &self,
+        id: Id,
+        usage: AccessUse<'_>,
+        budget: Option<&mut ReadBudget>,
+    ) -> Result<(Vec<u8>, Id)> {
+        if let Some(bytes) = budget {
+            let access = self.authorize(id, usage, Some(bytes))?;
+            let payload = self.read_payload(id, bytes)?;
+            usage.check_derivative(id, &payload)?;
+            return Ok((payload, access));
+        }
         ensure!(self.contains(id)?, NotVisible("outside snapshot"));
         self.resolve_visited(id, usage)
     }
 
-    /// The caller has just visited this member in a verified inventory walk.
-    pub(super) fn resolve_visited(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
-        let (bytes, access) = self
-            .archive
-            .raw_catalog_bytes(id)?
-            .context(NotVisible("unavailable"))?;
-        self.check_scope(id, access, matches!(usage, AccessUse::Purpose("read")))?;
-        self.archive.check_scoped_access(access, usage.purpose())?;
-        usage.check_derivative(id, &bytes)?;
-        Ok((bytes, access))
+    fn resolve_visited(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
+        self.archive.scoped_member(id, usage, |access| {
+            self.check_scope(id, access, usage.accepts_point())
+        })
     }
 
     fn check_scope(&self, id: Id, access: Id, point_read: bool) -> Result<()> {
@@ -419,7 +426,7 @@ impl<'a> InventoryReader<'a> {
     pub(crate) fn read_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Document> {
         let mut checked = budget.profile_read;
         let result = Archive::read_checked(id, &mut checked, |key| {
-            Ok((self.resolve_bounded(key, budget)?, ()))
+            self.resolve_with(key, AccessUse::Purpose("read"), Some(budget))
         });
         budget.profile_read = checked;
         result.map(|(doc, _)| doc)
@@ -427,8 +434,9 @@ impl<'a> InventoryReader<'a> {
 
     /// Check membership and permission, then charge before reading and verifying the bytes.
     pub(crate) fn resolve_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Vec<u8>> {
-        self.readable_bounded(id, budget)?;
-        self.read_payload(id, budget)
+        Ok(self
+            .resolve_with(id, AccessUse::Purpose("read"), Some(budget))?
+            .0)
     }
 
     /// The caller has just verified the grant in this read view.
@@ -442,30 +450,7 @@ impl<'a> InventoryReader<'a> {
 
     /// Return the grant verified in this view so a proof can cite it without a second lookup.
     pub(crate) fn readable_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Id> {
-        self.check_read(id, budget, true)
-    }
-
-    pub(super) fn check_read(
-        &self,
-        id: Id,
-        budget: &mut ReadBudget,
-        point_read: bool,
-    ) -> Result<Id> {
-        let access = self.read_access(id, point_read)?;
-        let permitted = if let Some(&prior) = budget.read_policies.get(&access) {
-            prior
-        } else {
-            budget.charge(self.archive.size(access)?)?;
-            let allowed = match self.archive.check_scoped_access(access, "read") {
-                Ok(()) => true,
-                Err(error) if point_read && error.is::<NotVisible>() => false,
-                Err(error) => return Err(error),
-            };
-            budget.read_policies.insert(access, allowed);
-            allowed
-        };
-        ensure!(permitted, NotVisible("use withheld"));
-        Ok(access)
+        self.authorize(id, AccessUse::Purpose("read"), Some(budget))
     }
 
     pub(crate) fn explain(
@@ -481,14 +466,38 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
-        self.authorize(id, AccessUse::Purpose("read"))
+        self.authorize(id, AccessUse::Purpose("read"), None)
     }
 
-    /// Check membership and the exact purpose without fetching the payload.
-    pub(crate) fn authorize(&self, id: Id, usage: AccessUse<'_>) -> Result<Id> {
-        let point_read = matches!(usage, AccessUse::Purpose("read"));
-        let access = self.read_access(id, point_read)?;
-        self.archive.check_scoped_access(access, usage.purpose())?;
+    /// Only the read purpose can reuse a policy decision. Custom purposes
+    /// must pay for their own check and can never inherit a point grant.
+    pub(crate) fn authorize(
+        &self,
+        id: Id,
+        usage: AccessUse<'_>,
+        budget: Option<&mut ReadBudget>,
+    ) -> Result<Id> {
+        let access = self.read_access(id, usage.accepts_point())?;
+        let purpose = usage.purpose();
+        let check = |bytes| self.archive.check_scoped_access(access, purpose, bytes);
+        if purpose == "read"
+            && let Some(bytes) = budget
+        {
+            let allowed = if let Some(&cached) = bytes.read_policies.get(&access) {
+                cached
+            } else {
+                let allowed = match check(Some(bytes)) {
+                    Ok(()) => true,
+                    Err(e) if usage.accepts_point() && e.is::<NotVisible>() => false,
+                    Err(e) => return Err(e),
+                };
+                bytes.read_policies.insert(access, allowed);
+                allowed
+            };
+            ensure!(allowed, NotVisible("use withheld"));
+        } else {
+            check(budget.as_deref())?;
+        }
         Ok(access)
     }
 

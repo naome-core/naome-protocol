@@ -257,7 +257,7 @@ impl Archive {
             let inventory = self.inventory(pin)?;
             let descriptor = Self::read_with(id, |input| {
                 inventory
-                    .resolve_with(input, usage)
+                    .resolve_with(input, usage, None)
                     .map(|p| p.0)
                     .map_err(input_error)
                     .context(RecoveryDetail::Input(input))

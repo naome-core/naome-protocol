@@ -27,7 +27,9 @@ impl Archive {
                     }
                     let access = reader.read_access(id, false).and_then(|acl| {
                         limits.charge(self.size(acl)?)?;
-                        self.policy_bytes(acl).map(drop)
+                        self.policy_bytes(acl, None)?
+                            .context(NotVisible("unavailable access policy"))
+                            .map(drop)
                     });
                     match access {
                         Ok(()) => {

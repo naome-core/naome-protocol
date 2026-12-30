@@ -310,15 +310,11 @@ impl Batch<'_> {
                     id.to_string().starts_with(prefix),
                     ArchiveError::ArchiveReadFailed
                 );
-                if purpose == "read" {
-                    view.resolve_bounded(id, &mut self.bytes)?;
-                } else {
-                    let access = view.read_access(id, false)?;
-                    self.bytes.charge(db.size(access)?)?;
-                    db.check_scoped_access(access, purpose)?;
-                    super::AccessUse::Purpose(purpose)
-                        .check_derivative(id, &view.read_payload(id, &self.bytes)?)?;
-                }
+                view.resolve_with(
+                    id,
+                    super::AccessUse::Purpose(purpose),
+                    Some(&mut self.bytes),
+                )?;
                 Ok(())
             })
         } else {

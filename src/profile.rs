@@ -485,6 +485,10 @@ pub(crate) enum AccessUse<'a> {
 }
 
 impl<'a> AccessUse<'a> {
+    pub(crate) fn accepts_point(self) -> bool {
+        matches!(self, Self::Purpose("read"))
+    }
+
     pub(crate) fn purpose(self) -> &'a str {
         match self {
             Self::Purpose(name) => name,
