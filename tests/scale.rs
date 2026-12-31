@@ -257,6 +257,61 @@ fn cli_inventory_and_verify_resume_in_fresh_processes() -> Result<()> {
 }
 
 #[test]
+#[cfg(feature = "cli")]
+fn selected_readers_report_invalid_archive_evidence_without_returning_proof_ids() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for fault in ["member", "grant", "inventory", "descriptor"] {
+        let path = root.join(format!("{fault}.nao"));
+        let db = Archive::open(&path)?;
+        let grant = db
+            .blob(
+                br#"{"purposes":["read","lab"],"version":1}"#,
+                Id::blob(PUBLIC),
+            )?
+            .id;
+        let member = db.blob(b"selected", grant)?.id;
+        let pin = db.snapshot_id("data", Default::default())?;
+        assert_eq!(
+            db.verify_members(pin, &[member].into(), None, 1, Default::default())?
+                .verified[0]
+                .access,
+            grant
+        );
+        let inventory = db.head(pin)?.manifest().inventory;
+        drop(db);
+        let sql = rusqlite::Connection::open(&path)?;
+        let (table, id) = match fault {
+            "member" => ("objects", member),
+            "grant" => ("objects", grant),
+            "inventory" => ("custody_pages", inventory),
+            _ => ("custody_heads", pin),
+        };
+        assert_eq!(
+            sql.execute(&format!("UPDATE {table} SET data=x'ff' WHERE id=?"), [id])?,
+            1
+        );
+        drop(sql);
+        let head = pin.to_string();
+        let mut verify = explicit(root, &path, &["custody", "verify", &head, "-"]);
+        let input = serde_json::to_vec(&json!({"members":[member]}))?;
+        let issue = support::cli::failure(&pipe(&mut verify, &input)?)?;
+        assert_eq!(issue["code"], "invalid_evidence", "{fault}: {issue}");
+        assert_eq!(issue["next_action"], "verify_source_archive");
+        assert!(issue.get("expected").is_none());
+        assert!(!issue.to_string().contains(&grant.to_string()));
+        assert!(!issue.to_string().contains(&inventory.to_string()));
+        if fault == "inventory" {
+            let list = explicit(root, &path, &["custody", "inventory", &head]).output()?;
+            let issue = support::cli::failure(&list)?;
+            assert_eq!(issue["code"], "invalid_evidence", "{issue}");
+            assert_eq!(issue["next_action"], "verify_source_archive");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_linear_batch_retries_the_original_delivery_across_reopen_and_competing_writers() -> Result<()>
 {
     let dir = tempfile::tempdir()?;

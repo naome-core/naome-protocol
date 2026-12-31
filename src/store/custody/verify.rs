@@ -56,7 +56,8 @@ impl Archive {
         );
         self.with_read_view(|| {
             let descriptor = self
-                .descriptor(head, Descriptor::Header)?
+                .descriptor(head, Descriptor::Header)
+                .map_err(|_| ArchiveFailure::InvalidEvidence)?
                 .context(ArchiveFailure::PinMismatch)?;
             let view = crate::store::search::read_visibility(&self.db, head)?;
             let request = Id::blob(&serde_json::to_vec(&(
@@ -99,7 +100,10 @@ impl Archive {
                     {
                         break;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) if error.is::<ArchiveFailure>() => return Err(error),
+                    // This is a read of committed evidence, not a new submission.
+                    // Do not surface the identity of a failed grant or witness.
+                    Err(_) => return Err(ArchiveFailure::InvalidEvidence.into()),
                 }
                 next += 1;
             }

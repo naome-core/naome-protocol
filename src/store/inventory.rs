@@ -32,7 +32,7 @@ impl super::Archive {
         after: Option<MemberCursor>,
         limit: usize,
     ) -> Result<MemberPage> {
-        use super::{ArchiveError, ReadBudget, references::visible, search};
+        use super::{ArchiveError, ArchiveFailure, ReadBudget, references::visible, search};
         use search::SearchError::SearchLimit;
         super::InvalidScanBudget::check(limit, 1..=MAX_INVENTORY_PAGE)?;
         self.with_inventory(head, |view| {
@@ -56,7 +56,10 @@ impl super::Archive {
             let mut tree = Tree::new(&self.db);
             view.manifest().scan_with(
                 after.map(|cursor| cursor.record),
-                |id| tree.read(id),
+                |id| {
+                    tree.read(id)
+                        .map_err(|_| ArchiveFailure::InvalidEvidence.into())
+                },
                 |id| {
                     if !allowed(id)? {
                         skipped = skipped.checked_sub(1).context(SearchLimit)?;
@@ -74,6 +77,13 @@ impl super::Archive {
                 },
             )?;
             Ok(result)
+        })
+        .map_err(|error| {
+            if error.is::<InvalidInventory>() {
+                ArchiveFailure::InvalidEvidence.into()
+            } else {
+                error
+            }
         })
     }
 }

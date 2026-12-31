@@ -13,13 +13,13 @@
   "format": "naome-protocol/1",
   "modules": {
     "archive": {
-      "id": "1:1:ce7fc1edded1bc5fb82bbac32a4244432153461e34bb1f1c93af07ada3b87b0b",
+      "id": "1:1:549f4d507c15bf0ea59cf6843c8c99b6a340444e95949ee285abf214b1214fa2",
       "path": "modules/archive.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "3a5a63c5c0a5bce9e622ff5899bbf8ae2861d843c9daa14ca82baa20a1073efd"
+      "sha256": "19cc4fb86de8901dd5fbf3f625ed00381841f94896e7fb9c14c2888ce94747c8"
     },
     "assessment": {
       "id": "1:1:3a55fd94f3c05695684dffda06c4e6d3d2354602a2a418e2738799cbd90f1de3",
