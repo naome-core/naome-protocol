@@ -1724,7 +1724,7 @@ fn one_method_reproduces_a_contribution_and_both_registered_comparisons() -> Res
         s.db.snapshot_id("registered performances", [sealed_head].into())?;
     let peer = Archive::memory()?;
     peer.merge_head(&s.db, head)?;
-    let trusted = [support::fixture::fixture_key(4).verifying_key().into()].into();
+    let trusted = [support::fixture::fixture_key(4).verifying_key()].into();
     let mut reference = vec![];
     for db in [&s.db, &peer] {
         let q = assessment(claim, policy, &[argument])?;

@@ -59,7 +59,7 @@ fn a_primary_judgment_and_independent_readings_survive_transfer_and_separate_cha
             ..Default::default()
         }
         .document("reader", &s.selected(omitted))?;
-        let key = hex::encode(fixture_key(8).verifying_key().to_bytes());
+        let key = fixture_key(8).verifying_key().to_string();
         policy.fields.insert("keys".into(), json!({"notice":[key]}));
         s.db.document(&policy, s.access)
     };

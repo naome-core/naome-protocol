@@ -460,7 +460,7 @@ pub fn generate(
     let mut owners = BTreeMap::new();
     let mut defs = json!({
         "Id":{"type":"string","pattern":"^1:[01]:[0-9a-f]{64}$"},
-        "PublicKey":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+        "PublicKey":{"type":"string","pattern":format!("^[0-9a-f]{{{}}}$", 2 * naome_protocol::profile::PublicKey::BYTE_LEN)},
         "Hex":{"type":"string","pattern":"^([0-9a-f]{2})*$"},
         "Kind":{"enum":kinds.values().collect::<Vec<_>>()},
         "Fraction":{"oneOf":[{"type":"number"},{"type":"array","minItems":2,"items":false,"prefixItems":[reference("i128"),{"$ref":"#/$defs/i128","minimum":1}]}]},

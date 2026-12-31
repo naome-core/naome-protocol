@@ -115,7 +115,7 @@ fn create_private(path: &Path) -> io::Result<File> {
     }
 }
 
-pub(super) fn publish_seed(path: &Path, seed: &[u8; 32]) -> anyhow::Result<()> {
+pub(super) fn publish_seed(path: &Path, seed: &[u8]) -> anyhow::Result<()> {
     let parent = super::output_directory(path);
     let mut staged = tempfile::Builder::new().make_in(parent.canonicalize()?, create_private)?;
     let mut flags = 0;

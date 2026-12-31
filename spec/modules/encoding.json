@@ -261,7 +261,7 @@
         ]
       },
       "PublicKey": {
-        "pattern": "^[0-9a-f]{64}$",
+        "pattern": "^[0-9a-f]{2624}$",
         "type": "string"
       },
       "StringList": {

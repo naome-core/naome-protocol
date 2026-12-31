@@ -1,12 +1,11 @@
 use super::*;
-use ed25519_dalek::SigningKey;
 use naome_protocol::comparison::ComparisonRule::DefinedStudy;
+use naome_protocol::profile::SigningKey;
 use naome_protocol::{comparison::Comparison, profile::attest};
 
 #[test]
 fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     use naome_protocol::comparison::{ComparisonRule::EvidenceComparison, TrialRejection};
-    use naome_protocol::profile::PublicKey;
     let mut study = Study::new()?;
     let vocabulary = study.define(
         json!({"type":"vocabulary","terms":["east","west","disputed"]}),
@@ -94,9 +93,9 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     let policy = study.policy(None)?;
     let restricted = study.policy(Some(method))?;
     let excluded = [study.policy(Some(checker))?, study.policy(Some(criterion))?];
-    let key = SigningKey::from_bytes(&[18; 32]);
-    let signer = PublicKey::from(key.verifying_key());
-    let keys = [signer].into();
+    let key = SigningKey::from_seed([18; 32]);
+    let signer = key.verifying_key();
+    let keys = [signer.clone()].into();
     let record = |text: &str| {
         let source = study.db.blob(text.as_bytes(), study.access)?.id;
         study.typed_reading(vocabulary, source, json!({"value":text}))
@@ -485,8 +484,8 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     // The local reader can make the admission decision after the precommitment.
     let policy = study.policy(None)?;
     let restricted = study.policy(Some(sum))?;
-    let key = SigningKey::from_bytes(&[4; 32]);
-    let keys = [key.verifying_key().into()].into();
+    let key = SigningKey::from_seed([4; 32]);
+    let keys = [key.verifying_key()].into();
     let results = json!([{"task":a,"candidate":[1,1],"parent":[5,1]},
                          {"task":b,"candidate":[6,1],"parent":[5,1]}]);
     let trial = |plan, pairs: Value, cost: u64, exposures: u64| -> Result<_> {
@@ -632,20 +631,12 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
 #[test]
 fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeated_observations()
 -> Result<()> {
-    use naome_protocol::{
-        comparison::TrialRejection::{self, *},
-        profile::PublicKey,
-    };
+    use naome_protocol::comparison::TrialRejection::{self, *};
     let mut study = Study::new()?;
-    let owner = SigningKey::from_bytes(&[7; 32]);
+    let owner = SigningKey::from_seed([7; 32]);
     study.author = study
         .db
-        .blob(
-            PublicKey::from(owner.verifying_key())
-                .to_string()
-                .as_bytes(),
-            study.access,
-        )?
+        .blob(owner.verifying_key().to_string().as_bytes(), study.access)?
         .id;
     let raw = study.bytes()?;
     let args = [("study", raw)];
@@ -706,8 +697,8 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
     let sealed_head = study.db.deposit_manifest(&sealed)?;
     let grants = study.permit(&[check, choose, decline])?;
     let restricted = study.permit(&[check])?;
-    let signer = SigningKey::from_bytes(&[4; 32]);
-    let keys = [signer.verifying_key().into()].into();
+    let signer = SigningKey::from_seed([4; 32]);
+    let keys = [signer.verifying_key()].into();
     let row = |id, task, arm, ticks| json!({"id":id,"task":task,"arm":arm,"costs":{"ticks":ticks},"value":{"complexity":[ticks,1]}});
     let log = vec![
         row("0", a, "base", 10),
@@ -779,7 +770,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
             .compare_registered(
                 &current,
                 &owner_signed,
-                &[owner.verifying_key().into()].into(),
+                &[owner.verifying_key()].into(),
                 grants,
                 DefinedStudy
             )
@@ -947,8 +938,8 @@ fn scheduled_studies_count_regressions_and_reject_obsolete_plans_beyond_1024() -
     ];
     let sealed = study.db.snapshot("sealed", Default::default())?;
     let sealed_head = study.db.deposit_manifest(&sealed)?;
-    let key = SigningKey::from_bytes(&[33; 32]);
-    let keys = [key.verifying_key().into()].into();
+    let key = SigningKey::from_seed([33; 32]);
+    let keys = [key.verifying_key()].into();
     let policy = study.policy(None)?;
     let trial = |plan, n| -> Result<_> {
         let mut rows = Vec::new();

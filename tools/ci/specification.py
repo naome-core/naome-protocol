@@ -175,7 +175,7 @@ def verify(nao, directory):
     rule = dict(predicate="confirmed", polarity="pro", required=["signal"],
                 scientific=["signal"], exemptions={}, role="reviewer")
     policy = dict(kind="policy", subject="observer", scope="research-policy",
-                  fields=dict(keys={"reviewer": ["01" * 32]}, rules={"R": rule}))
+                  fields=dict(keys={"reviewer": ["01" * 1312]}, rules={"R": rule}))
     check("SignedTestPolicy", policy)
     check("Policy", dict(policy, fields={}))
     check("SignedTestPolicy", dict(policy, fields={}), reject=True)

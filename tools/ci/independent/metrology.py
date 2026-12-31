@@ -117,7 +117,7 @@ def corrections(ev, calibration, mode, event):
                 "unrelated calibration")
         ev.applicable.add(key)
         applicable = True
-        ev.check("notice authority", "pass", "verified Ed25519 signature and matching laboratory evidence",
+        ev.check("notice authority", "pass", "verified ML-DSA-44-v1 signature and matching laboratory evidence",
                  [key, signature, report_id])
         premises, missing = ev.walk([key, signature], ev.limits["max_steps"])
         if missing:

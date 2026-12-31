@@ -597,7 +597,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
         ..Permissions::default()
     }
     .document("reviewer", &s.definitions)?;
-    let key = hex::encode(fixture_key(10).verifying_key().to_bytes());
+    let key = fixture_key(10).verifying_key().to_string();
     grants
         .fields
         .insert("keys".into(), json!({"reader":[key],"notice":[key]}));
@@ -658,7 +658,7 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
             ..Default::default()
         }
         .document(name, &study.definitions)?;
-        let key = hex::encode(fixture_key(11).verifying_key().to_bytes());
+        let key = fixture_key(11).verifying_key().to_string();
         doc.fields.insert("keys".into(), json!({"assessor":[key]}));
         doc.fields
             .insert("source_required_for".into(), json!(["terminates-above"]));

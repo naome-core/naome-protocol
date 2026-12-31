@@ -508,7 +508,9 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
     let stdin = matches!(file, Some(FileRole::Json { .. })).then_some("-");
     let mut limit_argument = None;
     let ByteRange(minimum_bytes, maximum_bytes) = match file {
-        Some(FileRole::Seed | FileRole::NewSeed) => ByteRange(Some(32), Some(32)),
+        Some(FileRole::Seed | FileRole::NewSeed) => {
+            ByteRange(Some(super::KEY_BYTES), Some(super::KEY_BYTES))
+        }
         Some(FileRole::Member | FileRole::WireRecord) => ByteRange(None, Some(MAX_BYTES)),
         Some(FileRole::Json { schema }) => ByteRange(
             None,

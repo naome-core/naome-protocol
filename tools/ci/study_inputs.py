@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # Exact reference commitments under the public read grant. SQLite file layout can vary.
 # The catalogue commits to every pinned head, query, budget and argument ID.
 PINS = {
-    "cases.json": "4f3d07472e2b8decf7cdd832f48fb7de50b862f4254f31ac66b694772fd8ce49",
-    "evidence.json": "68ddd934b23c411a311091e9ef4eda8568d272a7a26636630675da19c3c57503",
+    "cases.json": "abdbe249456ab6380e35680bd2c6e3a14fcfe8629a0ffb868681d7f3cd7f291b",
+    "evidence.json": "80a1d7e6516ff66211f7108239b926696c66a2a270e4e4f903576b402ff99262",
 }
 
 
@@ -44,5 +44,5 @@ def blind_inputs(suite):
 
 def check_transcripts(submissions):
     raw = json.dumps(submissions, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    if hashlib.sha256(raw).hexdigest() != "7c3460fc2de8ca3d77a5007e04b67d83bc85c6311543993b9ea02b095fa9a437":
+    if hashlib.sha256(raw).hexdigest() != "86e2521e0407f2de18d1e1efcb731c1d52a3033274cb343d37f838ca273d58dc":
         raise ValueError("the 37 original scientific transcripts changed")

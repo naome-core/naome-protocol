@@ -1,5 +1,5 @@
 use super::*;
-use ed25519_dalek::SigningKey;
+use naome_protocol::profile::SigningKey;
 use naome_protocol::{
     comparison::{Comparison, TrialRejection},
     investigation::{ResearchResult, ResearchState, ResearchStep},
@@ -118,7 +118,7 @@ fn five_candidates_drop_two_and_retry_one_revision_only_on_a_fresh_case() -> Res
     let policy = s.controllers("investigator", &[check, method], 4)?;
     let peer_policy = s.controllers("receiver", &[check, method], 4)?;
     let unapproved = s.controllers("unapproved", &[check, method], 6)?;
-    let controller = SigningKey::from_bytes(&[4; 32]);
+    let controller = SigningKey::from_seed([4; 32]);
     let question = s.put(
         Kind::Question,
         json!({"objective":"repeat ambiguous readings"}),
@@ -341,7 +341,7 @@ fn changing_the_registered_order_after_a_result_marks_the_continuation_explorato
     )?;
     let check = s.count_in_log(raw, br#""miss":2"#, 0, &[1], &[0], None)?;
     let policy = s.controllers("receiver", &[method, check], 4)?;
-    let controller = SigningKey::from_bytes(&[4; 32]);
+    let controller = SigningKey::from_seed([4; 32]);
     let q = s.put(
         Kind::Question,
         json!({"objective":"repeat if discordant"}),

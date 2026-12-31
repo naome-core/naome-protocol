@@ -431,13 +431,7 @@ impl Admission<'_> {
             && record.kind == Kind::Attestation as u64
         {
             let d = Document::decode(record)?;
-            d.verify_signature(
-                d.one("signed-original")?,
-                &d.scope,
-                d.field::<&str>("role")?,
-                d.field::<&str>("context")?,
-                None,
-            )?;
+            d.verify_archived_signature()?;
         }
         let local: Option<Id> = self.dst.catalog_access(id)?;
         ensure!(

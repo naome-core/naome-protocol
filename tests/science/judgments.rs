@@ -1,7 +1,7 @@
 use super::*;
-use ed25519_dalek::SigningKey;
+use naome_protocol::profile::SigningKey;
 use naome_protocol::{
-    profile::{PUBLIC, PublicKey, attest},
+    profile::{PUBLIC, attest},
     review::{RejectionCode, ReviewRequest, ReviewStanding},
     science::{Judgment, Permissions, WasmGrant},
 };
@@ -298,7 +298,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     };
     let target = claim(2)?;
     let changed = claim(3)?;
-    let key = SigningKey::from_bytes(&[17; 32]);
+    let key = SigningKey::from_seed([17; 32]);
     let sign = |id, role| {
         study
             .db
@@ -339,7 +339,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
             named("series", "readings", series),
         ],
     )?;
-    let trusted = PublicKey::from(key.verifying_key());
+    let trusted = key.verifying_key();
     let register = |programs: Vec<Id>, combined: bool| -> Result<Id> {
         let mut policy = Permissions {
             judgment: Some(aggregate),

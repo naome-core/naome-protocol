@@ -38,6 +38,7 @@ clap = { version = "4.6.10", features = ["derive", "unstable-ext"], optional = t
 curve25519-dalek = { version = "5.1.0", default-features = false }
 data-encoding = "2.11.1"
 ed25519-dalek = "3.0.0"
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["mldsa44"] }
 getrandom = { version = "0.3", optional = true }
 hex = "0.4"
 memchr = "2"

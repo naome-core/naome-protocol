@@ -1,5 +1,5 @@
 mod public_key;
-pub use public_key::PublicKey;
+pub use public_key::{PublicKey, SIGNATURE_SCHEME, SigningKey};
 pub(crate) mod unique_json;
 
 use crate::wire::{Edge, Id, Record, Term};
@@ -344,7 +344,29 @@ impl Document {
     }
 
     pub(crate) fn is_research_policy(&self) -> bool {
-        self.kind == Kind::Policy && self.scope == RESEARCH_POLICY
+        // An old key must not silently disable a correction and restore a claim.
+        // Inspect only the designated authority sets, never arbitrary research data.
+        fn historical_keys(map: &Value) -> bool {
+            let Some(roles) = map.as_object() else {
+                return false;
+            };
+            roles
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
+        self.kind == Kind::Policy
+            && self.scope == RESEARCH_POLICY
+            && !["keys", "foreign_calibration_keys"]
+                .iter()
+                .any(|name| self.fields.get(*name).is_some_and(historical_keys))
+            && !self
+                .fields
+                .get("input_correction_keys")
+                .and_then(Value::as_object)
+                .is_some_and(|scopes| scopes.values().any(historical_keys))
     }
 
     pub(crate) fn role_keys(&self) -> Result<RoleKeys> {
@@ -502,16 +524,15 @@ pub fn attest(
     scope: &str,
     role: &str,
     context: &str,
-    key: &ed25519_dalek::SigningKey,
+    key: &SigningKey,
 ) -> Result<Document> {
-    use ed25519_dalek::Signer;
-    let public = PublicKey::from(key.verifying_key()).to_string();
-    let msg = signature_message(target, &public, scope, role, context)?;
+    let public = key.verifying_key().to_string();
+    let msg = signature_message(target, &public, scope, role, context, SIGNATURE_SCHEME)?;
     Document::new(
         Kind::Attestation,
         &public,
         scope,
-        json!({"scheme":"Ed25519","role":role,"context":context,"signature":hex::encode(key.sign(&msg).to_bytes())}),
+        json!({"scheme":SIGNATURE_SCHEME,"role":role,"context":context,"signature":key.sign(&msg)?}),
         vec![link("signed-original", target)],
     )
 }
@@ -521,6 +542,7 @@ fn signature_message(
     scope: &str,
     role: &str,
     context: &str,
+    scheme: &str,
 ) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&json!([
         "REP-attestation",
@@ -528,7 +550,7 @@ fn signature_message(
         public,
         scope,
         role,
-        "Ed25519",
+        scheme,
         context
     ]))?)
 }
@@ -571,26 +593,57 @@ impl Document {
                 && self.scope == scope,
             "wrong attestation target or scope"
         );
-        let key = public_key::verifying_key(&self.subject)?;
+        let signer = PublicKey::canonical(&self.subject)?;
         ensure!(
-            !self.subject.bytes().any(|byte| byte.is_ascii_uppercase()),
-            "noncanonical attestation public key"
-        );
-        let signer = PublicKey::from(key);
-        ensure!(
-            self.field::<String>("scheme")? == "Ed25519"
-                && self.field::<String>("role")? == role
-                && self.field::<String>("context")? == context
+            self.field::<&str>("scheme")? == SIGNATURE_SCHEME
+                && self.field::<&str>("role")? == role
+                && self.field::<&str>("context")? == context
                 && trusted.is_none_or(|keys| keys.contains(&signer)),
             "untrusted credential or context"
         );
-        let sig = ed25519_dalek::Signature::from_slice(&hex::decode(
-            self.field::<String>("signature")?,
-        )?)?;
-        key.verify_strict(
-            &signature_message(target, &self.subject, scope, role, context)?,
-            &sig,
+        signer.verify(
+            &signature_message(
+                target,
+                &self.subject,
+                scope,
+                role,
+                context,
+                SIGNATURE_SCHEME,
+            )?,
+            self.field("signature")?,
         )?;
         Ok(signer)
     }
+
+    /// Check the archived statement alone. Grants no authority and proves no signing time.
+    pub fn verify_archived_signature(&self) -> Result<SignatureKind> {
+        let target = self.one("signed-original")?;
+        let role = self.field("role")?;
+        let context = self.field("context")?;
+        let scheme = self.field::<&str>("scheme")?;
+        if scheme != "Ed25519" {
+            self.verify_signature(target, &self.scope, role, context, None)?;
+            return Ok(SignatureKind::MlDsa44V1);
+        }
+        ensure!(
+            self.kind == Kind::Attestation && !self.subject.bytes().any(|b| b.is_ascii_uppercase()),
+            "invalid historical signer"
+        );
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(&self.subject, &mut bytes)?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)?;
+        let mut signature = [0; 64];
+        hex::decode_to_slice(self.field::<&str>("signature")?, &mut signature)?;
+        key.verify_strict(
+            &signature_message(target, &self.subject, &self.scope, role, context, scheme)?,
+            &ed25519_dalek::Signature::from_bytes(&signature),
+        )?;
+        Ok(SignatureKind::HistoricalEd25519)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignatureKind {
+    HistoricalEd25519,
+    MlDsa44V1,
 }

@@ -1107,7 +1107,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     let (author, mut query, source, _, evidence, coverage) = unrelated_raw_reading_setup()?;
     let study = Study { archive: &author };
     let issuer = fixture_key(ISSUER);
-    let key = hex::encode(issuer.verifying_key().to_bytes());
+    let key = issuer.verifying_key().to_string();
     let policy = author.read(
         &author.snapshot("initial policy", Default::default())?,
         query.policy,
