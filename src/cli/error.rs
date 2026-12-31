@@ -12,6 +12,8 @@ pub(crate) enum NextAction {
     Done,
     InitializeArchive,
     ContinueScan,
+    ContinueIndex,
+    ContinueVerification,
     InspectFrontier,
     InspectOpenTasks,
     ReviewMatches,
@@ -143,6 +145,8 @@ failures! {
     #[derive(thiserror::Error, Debug, Serialize)]
     #[serde(tag = "code", rename_all = "snake_case")]
     pub(super) enum CommandFailure {
+        #[failure(CheckInput, "a streamed custody manifest must end with LF")]
+        IncompleteManifest,
         #[failure(CheckArguments, "unknown command path component {command}")]
         UnknownCommandPath {
             path: Vec<String>,
@@ -269,6 +273,14 @@ pub fn error_report(error: &Error) -> Value {
     if let Some(progress) = error.downcast_ref::<session::Progress>() {
         report["terminal"] = json!(true);
         report["session"] = json!(progress);
+    }
+    if let Some(progress) = error.downcast_ref::<custody::ImportProgress>() {
+        report["terminal"] = json!(true);
+        report["import_progress"] = json!(progress);
+        report["retry"] = json!(Retry::UseOriginalParent);
+        if progress.committed > 0 {
+            report["effect"] = json!(Effect::BatchAdmitted);
+        }
     }
     report["status"] = json!("failed");
     report["next_action"] = json!(action);

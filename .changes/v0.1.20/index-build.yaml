@@ -1,0 +1,4 @@
+kind: change
+body: Index construction checkpoints sorted blocks and merges, even within a long record. A completed index stays readable until its replacement is published. Agents can limit each call, resume at the same head or drop one local index and its progress. An unrestricted call finishes collecting retired pages. Changes to disclosure invalidate dependent indexes.
+custom:
+  area: Search

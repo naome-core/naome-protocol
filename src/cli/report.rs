@@ -303,7 +303,7 @@ impl Output<'_> {
             serde_json::to_vec(data)?
         } else {
             let name = match (self.schema, self.effect) {
-                ("Id", Effect::SnapshotSealed) => "head",
+                ("Id", Effect::SnapshotSealed | Effect::IndexDropped) => "head",
                 ("Id", _) => "local",
                 ("IdList", _) => "heads",
                 _ => self.schema,

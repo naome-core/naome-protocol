@@ -1,7 +1,13 @@
 //! Bounded custody commands for independently pinned lab lineages.
 use super::*;
 use crate::prelude::*;
-use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Position};
+use crate::store::custody::{
+    BATCH_BYTES, BLOCK, Federation, Item, MAX_VERIFY_PAGE, MEMBERS, Position, VerificationPosition,
+};
+use crate::store::{MAX_INVENTORY_PAGE, MemberCursor};
+
+mod import;
+pub(super) use import::ImportProgress;
 
 pub(super) const JSON_LIMIT: usize = 64 * 1024;
 
@@ -11,7 +17,9 @@ pub(super) enum Command {
     /// Admit up to 64 members from a JSON array of {id,access,position,file}.
     #[command(add = Contract::new(
         ArchiveAccess::CreateOrWrite, Effect::BatchAdmitted, Retry::UseOriginalParent, "Admission"
-    ))]
+    ).when("linear", Contract::new(
+        ArchiveAccess::CreateOrWrite, Effect::BatchAdmitted, Retry::UseOriginalParent, "ImportBatchReport"
+    )))]
     Append {
         #[arg(add = ByteRange::SOURCE)]
         source: String,
@@ -31,10 +39,49 @@ pub(super) enum Command {
         access: Option<Id>,
         #[arg(long)]
         parent: Option<HeadRef>,
+        /// Publish only if the parent is the source's sole current local tip. Identical retries reuse the original receipt.
+        #[arg(long)]
+        linear: bool,
+    },
+    /// Import one custody manifest per line from stdin. Paths use the working directory.
+    ///
+    /// Each reply identifies the input line, its checkpoint and any quarantined batch.
+    /// Resume with the last acknowledged head and the remaining input, or replay
+    /// the identical feed from its original parent. Keep the source files for retries.
+    #[command(add = Contract::new(ArchiveAccess::CreateOrWrite, Effect::BatchAdmitted,
+        Retry::UseOriginalParent, "ImportFrame").lines("CustodyManifest"))]
+    Import {
+        #[arg(add = ByteRange::SOURCE)]
+        source: String,
+        /// Full prior checkpoint. Omit only for an empty source or a retry from the beginning.
+        #[arg(long)]
+        parent: Option<Id>,
     },
     /// Inspect a locally retained structural review receipt.
     #[command(add = Contract::read("CustodyReceipt"))]
     Receipt { id: CatalogRef },
+    /// List readable record and blob identities without fetching their payloads.
+    #[command(add = Contract::read("MemberPage"))]
+    Inventory {
+        head: Id,
+        #[arg(long)]
+        after: Option<MemberCursor>,
+        #[arg(long, default_value_t = 256, add = Quantity("members", Some(1), Some(MAX_INVENTORY_PAGE)))]
+        limit: usize,
+    },
+    /// Independently verify one page of selected object bytes, grants and profile bindings.
+    #[command(add = Contract::read("VerificationPage"))]
+    Verify {
+        /// Full snapshot ID obtained independently of the archive file.
+        head: Id,
+        /// JSON with members and, when resuming, the previous data.after.
+        #[arg(add = FileRole::Json { schema: "VerificationRequest" })]
+        request: PathBuf,
+        #[arg(long, default_value_t = 64, add = Quantity("members", Some(1), Some(MAX_VERIFY_PAGE)))]
+        limit: usize,
+        #[command(flatten)]
+        limits: crate::store::ArchiveLimits,
+    },
     /// Inspect a locally reconstructed custody descriptor.
     #[command(add = Contract::read("Head").when("manifest", Contract::read("Manifest")))]
     Head {
@@ -45,7 +92,8 @@ pub(super) enum Command {
     },
     /// Trace links or corrections across pinned archives. Use review to assess a receipt.
     ///
-    /// Supply [{head,db}]. Inspect the reason for open results and source_errors for inaccessible archives.
+    /// Supply [{head,db}]. The byte and step allowances apply to verification of
+    /// each source. Inspect source_errors and the reason for open results.
     #[command(add = Contract::independent("CustodyReview")
         .when("receipt", Contract::update(Effect::ReceiptSaved, "SavedCustodyReview")))]
     Trace {
@@ -62,6 +110,8 @@ pub(super) enum Command {
         /// Total withdrawal checks, membership probes, graph steps and index matches across the federation.
         #[arg(long, default_value_t = 1000, add = Quantity::steps(Federation::BUDGET))]
         budget: usize,
+        #[command(flatten)]
+        limits: crate::store::ArchiveLimits,
     },
 }
 
@@ -77,6 +127,13 @@ json_object! {
     struct Locator {
         head: Id,
         db: PathBuf,
+    }
+}
+json_object! {
+    struct VerificationRequest {
+        #[serde(deserialize_with = "unique_json::set")]
+        members: IdSet,
+        after: Option<VerificationPosition>,
     }
 }
 
@@ -187,16 +244,43 @@ pub(super) fn capture_stream(db: &Archive, args: StreamArguments) -> Result<Stre
         result
     }
 }
+fn load_batch(line: &[u8], base: &Path) -> Result<Vec<Item>> {
+    use crate::store::ArchiveError::{CustodyBatchByteLimit, InvalidCustodyBatch};
+    let entries: Vec<Input> = serde_json::from_slice(line)?;
+    ensure!((1..=MEMBERS).contains(&entries.len()), InvalidCustodyBatch);
+    let single = entries.len() == 1;
+    let mut remaining = if single { MAX_BYTES } else { BATCH_BYTES };
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bytes = match load(&base.join(entry.file), remaining) {
+            Err(e)
+                if !single
+                    && matches!(e.downcast_ref(), Some(CommandFailure::FileLimit { .. })) =>
+            {
+                return Err(CustodyBatchByteLimit.into());
+            }
+            result => result?,
+        };
+        remaining -= bytes.len();
+        let mut item = Item::new(entry.id, entry.access, Some(bytes));
+        item.member.position = entry.position;
+        items.push(item);
+    }
+    Ok(items)
+}
+
 pub(super) fn run(command: Command, out: Output) -> Result<()> {
     let effect = out.effect;
 
     match command {
+        Command::Import { source, parent } => import::run(out, &source, parent),
         Command::Trace {
             sources,
             corrections,
             receipt,
             target,
             budget,
+            limits,
         } => {
             let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, JSON_LIMIT)?)?;
             let federation = Federation::new(locators.iter().map(|l| l.head).collect())
@@ -208,7 +292,7 @@ pub(super) fn run(command: Command, out: Output) -> Result<()> {
             let mut stores = Vec::new();
             let mut source_errors = BTreeMap::new();
             for loc in locators {
-                match Archive::open_verified(&loc.db, loc.head, Default::default()) {
+                match Archive::open_verified(&loc.db, loc.head, limits) {
                     Ok((db, _)) => stores.push((db, loc.head)),
                     Err(error) => {
                         let code = error::archive_issue(&error)
@@ -244,48 +328,20 @@ pub(super) fn run(command: Command, out: Output) -> Result<()> {
             record,
             expected,
             access,
+            linear,
         } => {
-            // A manifest supplies pins for every file. Only a single file
-            // can ask us to derive its identity or access from the bytes.
-            let files = if let Some(path) = file {
-                vec![(path, None)]
-            } else {
-                let path = manifest.context("missing batch manifest")?;
-                let entries: Vec<Input> = serde_json::from_slice(&load_json(&path, JSON_LIMIT)?)?;
-                ensure!(
-                    (1..=MEMBERS).contains(&entries.len()),
-                    crate::store::ArchiveError::InvalidCustodyBatch
-                );
-                let directory = path.parent().context("manifest path")?;
-                entries
-                    .into_iter()
-                    .map(|e| (directory.join(e.file), Some((e.id, e.access, e.position))))
-                    .collect()
-            };
-            let single = files.len() == 1;
-            let mut remaining = if single { MAX_BYTES } else { BATCH_BYTES };
-            let mut items = Vec::with_capacity(files.len());
-            for (path, pins) in files {
-                use CommandFailure::FileLimit;
-                let bytes = match load(&path, remaining) {
-                    Err(e) if !single && matches!(e.downcast_ref(), Some(FileLimit { .. })) => {
-                        return Err(crate::store::ArchiveError::CustodyBatchByteLimit.into());
-                    }
-                    result => result?,
-                };
-                remaining -= bytes.len();
-                let (id, grant, position) = match pins {
-                    Some(pins) => pins,
-                    None if record || expected.is_some_and(Id::is_record) => {
-                        let decoded =
-                            Record::decode(&bytes).context(CommandFailure::InvalidWireRecord)?;
-                        ensure!(
-                            access.is_none_or(|a| a == decoded.access),
-                            CommandFailure::RecordAccessMismatch
-                        );
-                        (Id::record(&bytes), decoded.access, None)
-                    }
-                    None => (Id::blob(&bytes), access.unwrap_or(*PUBLIC_ID), None),
+            let items = if let Some(path) = file {
+                let bytes = load(&path, MAX_BYTES)?;
+                let (id, grant) = if record || expected.is_some_and(Id::is_record) {
+                    let decoded =
+                        Record::decode(&bytes).context(CommandFailure::InvalidWireRecord)?;
+                    ensure!(
+                        access.is_none_or(|a| a == decoded.access),
+                        CommandFailure::RecordAccessMismatch
+                    );
+                    (Id::record(&bytes), decoded.access)
+                } else {
+                    (Id::blob(&bytes), access.unwrap_or(*PUBLIC_ID))
                 };
                 if let Some(expected) = expected {
                     ensure!(
@@ -296,16 +352,29 @@ pub(super) fn run(command: Command, out: Output) -> Result<()> {
                         }
                     );
                 }
-                let mut item = Item::new(id, grant, Some(bytes));
-                item.member.position = position;
-                items.push(item);
-            }
-            out.deposit(|db| {
+                vec![Item::new(id, grant, Some(bytes))]
+            } else {
+                let path = manifest.context("missing batch manifest")?;
+                let directory = path.parent().context("manifest path")?;
+                load_batch(&load_json(&path, JSON_LIMIT)?, directory)?
+            };
+            out.run(|db| {
                 let parent = parent
                     .as_ref()
                     .map(|pin| db.resolve_head_ref(pin))
                     .transpose()?;
-                db.custody_append_in(&source, parent, &items)
+                let scope = db.references(None, "read");
+                if linear {
+                    let receipt = db.custody_import_batch_in(&source, parent, &items)?;
+                    let effect = if receipt.replayed {
+                        Effect::None
+                    } else {
+                        out.effect
+                    };
+                    Output { effect, ..out }.complete(scope, receipt)
+                } else {
+                    out.complete(scope, db.custody_append_in(&source, parent, &items)?)
+                }
             })
         }
         Command::Receipt { id } => {
@@ -316,6 +385,33 @@ pub(super) fn run(command: Command, out: Output) -> Result<()> {
             let outcome = crate::store::custody::ReviewOutcome::deserialize(&data)?;
             let budget = usize::deserialize(&data["budget"])?;
             effect.send(&data, Decision::routing(outcome, budget))
+        }
+        Command::Inventory { head, after, limit } => {
+            let db = Archive::open_for_read(out.path)?;
+            let page = db.inventory_page(head, after, limit)?;
+            let decision = if page.after.is_some() {
+                Decision::page(page.after)
+            } else {
+                Decision::coverage(page.limited)
+            };
+            effect.send(&page, decision)
+        }
+        Command::Verify {
+            head,
+            request,
+            limit,
+            limits,
+        } => {
+            let request: VerificationRequest =
+                serde_json::from_slice(&load_json(&request, MAX_BYTES)?)?;
+            let db = Archive::open_for_read(out.path)?;
+            let report = db.verify_members(head, &request.members, request.after, limit, limits)?;
+            let decision = if report.after.is_some() {
+                Decision::Partial(NextAction::ContinueVerification)
+            } else {
+                Decision::coverage(!report.unavailable.is_empty())
+            };
+            effect.send(&report, decision)
         }
         Command::Head { head, manifest } => out.at(head, "read", |db, head, scope| {
             if manifest {

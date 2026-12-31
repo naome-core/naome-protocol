@@ -2199,7 +2199,7 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
     // Independent builds must export the same adjudicated key and archive bytes.
     assert_eq!(
         suite_id,
-        "1:1:9af91ab191743a6d69807b69e518a77b3e7cabf20147cad85572233dbd610f70"
+        "1:1:9f5f5b9ab0372ab31cdc30fc34692894735f6c080a1ef3873d342f639ab1ef15"
     );
     let pinned_grade = || {
         grade_command(&cases, &submission)

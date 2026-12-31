@@ -316,11 +316,13 @@ def verify(nao, directory):
     before = cli(search["command"], "-", "--head", head, value=query)
     inventory = cli(search["command"], "--inventory", "100", "--head", head, "--filter", "-",
                     value={"all": query["filter"]["all"][:2]})
-    require(not inventory["after"] and not inventory["excluded"] and observation in inventory["ids"],
+    require(not inventory["after"] and not inventory["limited"] and observation in inventory["ids"],
             "incomplete record inventory or incorrect local predicate")
+    absent = invoke(search["command"], "-", "--require-index", "--head", head, data=compact(query), reject=1)
+    require(absent["code"] == "missing_search_index", "strict lookup did not report a missing projection")
     built = cli(search["index_command"], "--head", head[4:16])
-    require(built["head"] == head and not built["limited"], "unexpected projection scope")
-    page = cli(search["command"], "-", "--head", head, value=query)
+    require(built["head"] == head and built["complete"] and not built["limited"], "unexpected projection scope")
+    page = cli(search["command"], "-", "--head", head, "--require-index", value=query)
     scanned = cli(search["command"], "-", "--head", head, "--scan", value=query)
     require(scanned["index"] == "bypassed" and scanned["hits"] == before["hits"],
             "explicit scan used the local projection")
@@ -490,7 +492,57 @@ def verify(nao, directory):
         merged, = client.run(directory, "local-" + name, "merge", "--source", name, head, *options)
         if merged != report or merged["point_read"] != bool(options):
             raise ValueError("pinned archive verification disagrees with merge")
-    print(f"Verified schema against {len(cases)} graded cases, a pinned archive and a point disclosure")
+    check_scale(client, directory)
+    print(f"Verified schema against {len(cases)} graded cases, custody batches, a pinned archive and a point disclosure")
+
+
+def check_scale(client, directory):
+    """Derive delivery identities and coverage independently of the local store."""
+    protocol = client.protocol
+    run = partial(client.run, directory, "batches.nao")
+    invoke = partial(client.invoke, directory, "batches.nao")
+    name = "repeated.bin"
+    payload = bytes(range(256)) * 128
+    (directory / name).write_bytes(payload)
+    key = identifier(payload)
+    source = "linear"
+    line = compact([dict(id=key, access=protocol.public, file=name)])
+    ack, = run("custody", "import", source, data=line + b"\n")
+    frame = ack["data"]
+    head = frame["head"]
+    # Present members omit the false 'absent' flag under archive.commitment.
+    delta = [dict(id=key, access=protocol.public, position=None)]
+    order = protocol.spec["generated"]["field_order"]["Member"]
+    delta = [{k: row[k] for k in order if k in row} for row in delta]
+    batch = identifier(compact(["custody-import-1", source, None, delta]))
+    require(frame["manifest"] == identifier(line) and frame["admitted"]["batch"] == batch
+            and frame["end"] == 1 + len(line) and frame["admitted"]["added"] == 1, "wrong delivery")
+    replay = run("custody", "append", source, "-", "--linear", data=line)
+    require(replay == {**frame["admitted"], "replayed": True, "added": 0}, "linear retry changed the receipt")
+    missing, = run("custody", "import", source, "--parent", head,
+                   data=compact([dict(id=key, access=protocol.public, file="absent")]) + b"\n")
+    require(missing["data"]["quarantined"] == "file" and missing["data"]["head"] == head,
+            "quarantine changed the parent")
+    stopped = invoke("custody", "import", source, data=line, reject=1)
+    require(stopped["code"] == "incomplete_manifest" and stopped["import_progress"]["offset"] == 0,
+            "partial frame advanced the checkpoint")
+    members = sorted([protocol.public, protocol.caps["profile"], key])
+    page = run("custody", "inventory", head, "--limit", "2")
+    rest = run("custody", "inventory", head, "--after", page["after"])
+    require(page["ids"] + rest["ids"] == members and not rest["after"], "inventory does not match")
+    selection = dict(members=members)
+    first = run("custody", "verify", head, "-", "--limit", "1", data=compact(selection))
+    require(first["request"] == identifier(compact(["verify-members-1", head, members, head])),
+            "wrong initial verification binding")
+    final = run("custody", "verify", head, "-", data=compact(dict(selection, after=first["after"])))
+    proved = first["verified"] + final["verified"]
+    require([v["id"] for v in proved] == members and final["after"] is None
+            and next(v["bytes"] for v in proved if v["id"] == key) == len(payload),
+            "verification missed members or charged compressed size")
+    with sqlite3.connect(directory / "batches.nao") as db:
+        raw, n = db.execute("SELECT data,unpacked FROM objects WHERE id=?", [catalog(key)]).fetchone()
+        require(raw[:1] == b"\x01" and member_bytes(raw, n, len(payload)) == payload,
+                "independent deflate reader disagrees")
 
 
 if __name__ == "__main__":

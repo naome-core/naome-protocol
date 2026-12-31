@@ -294,6 +294,9 @@
         "snapshot": "head",
         "unscanned": "UnscannedRecords"
       },
+      "ImportBatchReport": {
+        "head": "head"
+      },
       "Judgment": {
         "calculation": "Calculation",
         "condition": "member",
@@ -722,6 +725,8 @@
       "completion": "Complete means the operation returned its requested result at the stated scope. It makes no claim of truth, permission, trust or global completeness. Open means the response calls for a decision or follow-up. Partial means coverage is limited or another page may remain. All three are successful responses. A failed operation uses FailureReport. The next_action field is a single suggested priority. Preserve all reasons in data. None means no further step is suggested.",
       "composition": "Use the operation selected by when_present if its argument is explicit, otherwise use operation. Select output, stdin and file.schema by name in the resolved schema definitions. Validate the envelope. Apply rules.cli.presentation to local data and typed failure details before checking canonical schemas. Validate expanded data against output. For json_lines validate one complete result or failure per line. A failure uses the failure schema even if the session continues. A file argument accepts standard input only when stdin gives the exact sentinel. File paths and archive names are local. Never interpret a document field as a command.",
       "continuation": "Use resume.argument and resume.value only with continue_scan. In a local result with resume, restore data.after from resume.value before expansion, or data.unscanned.after for explain. For history tips use the final entry as the exclusive position. In full output retain both data and the envelope. Keep the command, head, filters and permissions fixed. History pages enumerate registered snapshots. The tips selection enumerates private, mutable branch heads for a single source. A full page of tips requires another read to detect the end. RecordPage and explain use exclusive record cursors. Continue even after an empty filtered page. A cursor takes priority. A terminal page with exclusions is partial and suggests obtain_readable_input. Combine evidence and retain gaps from every page, including earlier exclusions. For explain finish paging before processing dependency and unreadable record gaps. A page reports its own coverage. Impact and question require a new bounded request when truncated.",
+      "custody_import": "A linear append returns ImportBatchReport under rules.archive.custody.linear. Import reads one UTF-8 CustodyManifest per LF-terminated line, measured against max_custody_json_bytes before the LF. Resolve paths from the working directory for a stream and from the manifest directory for a file. Each ImportFrame uses full IDs, line numbers starting at one, inclusive start and exclusive end byte offsets including LF from the start of this input, and the blob ID of the exact line without LF. Admitted frames advance the parent to the returned head. A replay has effect none. A quarantined frame identifies the reason, has effect none and leaves the parent fixed. Keep the rejected material separately for review. A truncated or oversized frame, stale parent or storage failure stops the stream. A terminal import_progress gives the number of acknowledged frames, newly committed batches, quarantines, last acknowledged head and exclusive acknowledged offset. A commit can precede a failed acknowledgement. Retry unchanged input from the original parent or the remaining input from the last acknowledged parent. A corrected batch changes the delivery. Keep edited feeds separate from interrupted retries.",
+      "custody_read": "Use full IDs for MemberPage, VerificationRequest, VerificationPage and streamed imports. Continue inventory with the returned member cursor. For continue_verification pass the prior data.after in a new VerificationRequest with the same member set and head. Retain unavailable and missing interpretation or input evidence from every page. For custody trace apply the byte and step limits separately to each independently pinned archive. The traversal budget is shared.",
       "diagnostics": "A command failure produces one JSON object on standard error. Use status failed, code, next_action and any typed context. The error field is for display only. Domain science uses a science_problems code plus input (an ID or null). Domain execution uses ExecutionFailure. This distinguishes the two uses of invalid_execution_proof. Treat an unrecognized code or command_failed as requiring inspection before retry. An action describes a possible next step, never authority to grant access, spend resources or repeat a write.",
       "discovery": "Use generated.capabilities.cli.discovery for command selection and generated.capabilities.cli.runtime for compiled protocol facts. Both paths omit the program name. An empty path returns the root and all descendants. A known path returns that node and its descendants. Group nodes require a child. Use -h or --help directly on a path. Unknown paths identify the valid prefix, rejected component and available children. Only operation nodes execute a protocol request. Verify specification_id against the independently pinned index and capabilities.specification.id. A package version alone cannot identify the grammar. Use the declared output to distinguish a scientific review of evidence from a structural trace across pinned archives. The keys of argument_bindings are the supported argument methods. Order is immaterial. Sort by UTF-8 bytes for stable presentation. Version and help are text controls.",
       "effects": "Archive access none ignores the working archive. Inspect allows absence without creation. Read and write require an existing file. Create_or_write can publish a first write. The advertised effect describes a successful operation, including idempotent redelivery. It does not assert a new row or new identity. A receipt is a saved report of the evaluation at its recorded horizon, regardless of the scientific outcome. A repeated blob with withdrawn availability has effect none. The tombstone remains in place.",
@@ -734,13 +739,13 @@
       "metadata": "Each element of arguments is an argument object or a string naming an object in shared. Resolve strings in place before interpreting positions. Require a matching name and reject missing or indirect references. Fill absent command and argument fields from metadata_defaults.command and metadata_defaults.argument respectively. These are metadata values only. Never insert an option into argv because it has a default. Preserve all explicit values and array order.",
       "operands": "Use option names including their leading dashes and positional names at their one-based positions. The value bounds min_values and max_values apply per occurrence, with null for no upper bound. Only repeatable options accumulate. Literal defaults are argv spellings. Implicit values describe selection after parsing. Conflicts exclude a pair in either order. Include all requires entries. A nonempty required_unless list requires this operand when none of the listed operands occur. A scalar type applies to each value. An array of types assigns one type to each position within a single occurrence, in order. File metadata applies to the path position. A requires_single reference must occur exactly once if the dependent operand is supplied. A minimum_bytes or maximum_bytes bound counts the raw file content for path arguments and UTF-8 bytes for literal string arguments.",
       "presentation": "Request generated.capabilities.cli.references.full for canonical output. Otherwise use generated.navigation on the selected output and supported local request schemas. A string selects a named declaration or a terminal role. A singleton array applies to each element. An object maps field names to slots. $keys and $values select map keys and values. Reject duplicate keys after expansion. Skip nulls, undeclared locations, literal Document fields, attestation and policy documents and Diagnostic branches. For head use the selected archive snapshot catalog. For custody use its private receipt catalog. For local use ordinary local objects, for member use the chosen head and purpose or ordinary readable objects when the operation has no head. Display navigation_digits digest digits with b: only for object blobs. Emit a short name only when resolving it yields exactly the original ID. Retain the full ID otherwise, including on exhausted presentation limits. Restore complete IDs before validation, hashing, authorization, storage and replay. No name changes a field label, number, scientific value, signed statement, independent pin or original byte sequence.",
-      "publication": "Validate a first local write in a private file before installing a new working archive without replacement. A rejected first operation leaves the requested destination absent. An existing archive uses its ordinary transaction boundaries. A stream capture can commit multiple batches and an assessment session commits per request. A failure writing a response cannot roll back an already committed operation.",
+      "publication": "Validate a first local write in a private file before installing a new working archive without replacement. A rejected first operation leaves the requested destination absent. An existing archive uses its ordinary transaction boundaries. A stream capture or import can commit multiple batches and an assessment session commits per request. A failure writing a response cannot roll back an already committed operation.",
       "question": "On limited coverage check byte_budget first (check_limits), then unavailable_record or unavailable_input (obtain_readable_input). For a relation problem other than science_budget_exhausted follow the first such code in catalogue order as for that science diagnostic. In particular use check_input for invalid_science_record and check_policy for unadmitted_definition. Otherwise a confirmed candidate, record, dependency or science step shortage suggests increase_budget below the command ceiling and check_limits at it. If no cause is known use inspect_failure. Only retry with authorized resources, preserving the selected head and policy.",
       "repetition": "A new read may see withdrawals or a different implicit head. For repeat_identical keep the entire request, pins, evidence and output location fixed. For use_original_parent preserve the original source, parent, exact bytes and stream offset. Inspect archive state before another local seal, and inspect outputs before retrying publication to a new file. Inspect each session frame independently. Repetition never overrides a grant or authorizes a replacement.",
       "report": "Use generated.capabilities.cli.report.result on success and report.failure on failure. Empty data is null. A resource is its exact UTF-8 string even when the resource contains JSON. Only operations with raw permit the report.raw option. In original_bytes mode write the exact pinned index, module or resource bytes without framing. Do not reserialize data to recover these bytes. In submission mode write the bounded Submissions JSON directly for grade. Charge the suite byte limit on this submission including its final newline before framing. Framing adds no work to evaluation budgets.",
       "requests": "A runtime failure exits with code 1. An invalid_json diagnostic distinguishes syntax, incomplete and invalid_data. Line and column identify the decoder position when available. For invalid_receipt the field names the part that could not be decoded. A suite_limit diagnostic identifies the SuiteLimit. An assessment session returns individual request failures as JSON lines on standard output and can continue. A terminal session_request_too_large on standard error ends the process before any more requests run.",
       "routing": "For exchange use the first incomplete input for the summary, or the first input if all are complete. Preserve each ArchiveReport and its action. Limited question coverage, unfinished impact searches, missing or opaque or restricted custody coverage, and a structural review with standing open are partial. Follow up on a missing working archive, a withdrawn deposit, reported nonexecution, rejected review rows, impact requiring reassessment and structural review matches. A complete suite submission can contain open scientific cases.",
-      "search": "Use the search module for both search modes. The search_position type accepts a RecordCursor for inventory pages and a SearchCursor for a SearchQuery. Reject a cursor in the wrong mode. For SearchPage, either the command option or the request can force a scan. The CLI accepts since in the query or as a local head argument, never both. Use the same head and since for continuation. Resolve both to full IDs for durable queries. A cursor requests continue_scan. Otherwise a work or byte stop requests a higher allowance if available. A terminal visibility gap requests readable evidence. An invalid projection with a successful fallback invites a rebuild. A missing index alone is ordinary inventory search. Index returns the head, reusable physical base or null, newly indexed readable documents, total readable records and the disclosure limitation. The indexed effect changes only local search data.",
+      "search": "Use the search module for both search modes. The search_position type accepts a RecordCursor for inventory pages and a SearchCursor for a SearchQuery. Reject a cursor in the wrong mode. For SearchPage, either the command option or the request can force a scan. The CLI accepts since in the query or as a local head argument, never both. Use the same head and since for continuation. Resolve both to full IDs for durable queries. A cursor requests continue_scan. Otherwise a work or byte stop requests a higher allowance if available. A terminal visibility gap requests readable evidence. An invalid projection with a successful fallback invites a rebuild. A missing index alone is ordinary inventory search. In strict indexed mode follow rules.search.postings. Index returns the head, reusable physical base or null, indexed, records, limited and complete. For direct construction indexed and records count the cumulative readable documents in that build. On incremental publication indexed counts newly indexed readable documents and records is the total. Reuse of an existing completed projection gives indexed zero. Incomplete construction requests continue_index at the exact same pin. Both indexed and index_dropped affect only local derived state. A drop returns the selected head.",
       "vocabulary": "Use lowercase kebab case for long options and command components and snake case for control fields. Use exact Id, PublicKey and RecordCursor strings in their respective domains. Preserve all protocol identifiers, wire labels, role and scope strings, named methods, field names and user data literally. Bytes count octets. Offsets start at zero. A policy_time is expressed on the same scale as the recorded freshness times. A step, record count, page count and byte are different quantities."
     }
   },
@@ -1127,6 +1132,34 @@
           {
             "additionalProperties": false,
             "properties": {
+              "code": {
+                "enum": [
+                  "incomplete_manifest",
+                  "invalid_archive_path_encoding",
+                  "invalid_document",
+                  "invalid_kit",
+                  "invalid_wire_record",
+                  "profile_conflict",
+                  "invalid_signing_seed",
+                  "verification_failed",
+                  "invalid_attestation_scope",
+                  "empty_stream",
+                  "invalid_federation",
+                  "record_access_mismatch",
+                  "vector_mismatch",
+                  "conformance_disagreement",
+                  "replay_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "available": {
                 "$ref": "#/$defs/StringList"
               },
@@ -1176,33 +1209,6 @@
             },
             "required": [
               "resource",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "enum": [
-                  "invalid_archive_path_encoding",
-                  "invalid_document",
-                  "invalid_kit",
-                  "invalid_wire_record",
-                  "profile_conflict",
-                  "invalid_signing_seed",
-                  "verification_failed",
-                  "invalid_attestation_scope",
-                  "empty_stream",
-                  "invalid_federation",
-                  "record_access_mismatch",
-                  "vector_mismatch",
-                  "conformance_disagreement",
-                  "replay_mismatch"
-                ]
-              }
-            },
-            "required": [
               "code"
             ],
             "type": "object"
@@ -1740,6 +1746,7 @@
           "none",
           "archive_ready",
           "indexed",
+          "index_dropped",
           "deposited",
           "snapshot_sealed",
           "merged",
@@ -1814,11 +1821,75 @@
                 "data"
               ]
             }
+          },
+          {
+            "if": {
+              "required": [
+                "terminal"
+              ]
+            },
+            "then": {
+              "oneOf": [
+                {
+                  "required": [
+                    "session"
+                  ]
+                },
+                {
+                  "required": [
+                    "import_progress"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "else": {
+              "dependentRequired": {
+                "retry": [
+                  "import_progress"
+                ]
+              },
+              "not": {
+                "required": [
+                  "stream_progress"
+                ]
+              }
+            },
+            "if": {
+              "properties": {
+                "effect": {
+                  "const": "stream_prefix_saved"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "import_progress"
+                ]
+              },
+              "required": [
+                "stream_progress",
+                "retry"
+              ]
+            }
+          },
+          {
+            "properties": {
+              "retry": {
+                "const": "use_original_parent"
+              }
+            }
           }
         ],
         "dependentRequired": {
           "budget_bytes": [
             "required_bytes"
+          ],
+          "import_progress": [
+            "terminal",
+            "retry"
           ],
           "required_bytes": [
             "budget_bytes"
@@ -1828,33 +1899,7 @@
           ],
           "source_index": [
             "expected_head"
-          ],
-          "terminal": [
-            "session"
           ]
-        },
-        "else": {
-          "not": {
-            "anyOf": [
-              {
-                "required": [
-                  "stream_progress"
-                ]
-              },
-              {
-                "required": [
-                  "retry"
-                ]
-              }
-            ]
-          }
-        },
-        "if": {
-          "properties": {
-            "effect": {
-              "const": "stream_prefix_saved"
-            }
-          }
         },
         "oneOf": [
           {
@@ -2361,6 +2406,7 @@
                       },
                       {
                         "enum": [
+                          "incomplete_manifest",
                           "invalid_archive_path_encoding",
                           "invalid_document",
                           "invalid_kit",
@@ -2461,6 +2507,9 @@
           "expected_head": {
             "$ref": "#/$defs/Id"
           },
+          "import_progress": {
+            "$ref": "#/$defs/ImportProgress"
+          },
           "next_action": {
             "$ref": "#/$defs/NextAction"
           },
@@ -2499,17 +2548,6 @@
           "effect",
           "error"
         ],
-        "then": {
-          "properties": {
-            "retry": {
-              "const": "use_original_parent"
-            }
-          },
-          "required": [
-            "stream_progress",
-            "retry"
-          ]
-        },
         "type": "object"
       },
       "FileRole": {
@@ -2553,6 +2591,81 @@
             "type": "object"
           }
         ]
+      },
+      "ImportFrame": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "admitted"
+            ]
+          },
+          {
+            "required": [
+              "quarantined"
+            ]
+          }
+        ],
+        "properties": {
+          "admitted": {
+            "$ref": "#/$defs/ImportBatchReport"
+          },
+          "end": {
+            "$ref": "#/$defs/u64"
+          },
+          "head": {
+            "$ref": "#/$defs/NullableId"
+          },
+          "line": {
+            "$ref": "#/$defs/u64"
+          },
+          "manifest": {
+            "$ref": "#/$defs/Id"
+          },
+          "parent": {
+            "$ref": "#/$defs/NullableId"
+          },
+          "quarantined": {
+            "$ref": "#/$defs/QuarantineReason"
+          },
+          "start": {
+            "$ref": "#/$defs/u64"
+          }
+        },
+        "required": [
+          "line",
+          "start",
+          "end",
+          "manifest"
+        ],
+        "type": "object"
+      },
+      "ImportProgress": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledged": {
+            "$ref": "#/$defs/u64"
+          },
+          "committed": {
+            "$ref": "#/$defs/u64"
+          },
+          "head": {
+            "$ref": "#/$defs/NullableId"
+          },
+          "offset": {
+            "$ref": "#/$defs/u64"
+          },
+          "quarantined": {
+            "$ref": "#/$defs/u64"
+          }
+        },
+        "required": [
+          "acknowledged",
+          "committed",
+          "quarantined",
+          "offset"
+        ],
+        "type": "object"
       },
       "JsonIssue": {
         "enum": [
@@ -2626,6 +2739,8 @@
           "none",
           "initialize_archive",
           "continue_scan",
+          "continue_index",
+          "continue_verification",
           "inspect_frontier",
           "inspect_open_tasks",
           "review_matches",
@@ -2908,6 +3023,15 @@
         "required": [],
         "type": "object"
       },
+      "QuarantineReason": {
+        "enum": [
+          "manifest",
+          "file",
+          "byte_limit",
+          "invalid_member",
+          "conflict"
+        ]
+      },
       "RecordPage": {
         "additionalProperties": false,
         "properties": {
@@ -2924,14 +3048,14 @@
           "examined": {
             "$ref": "#/$defs/usize"
           },
-          "excluded": {
-            "$ref": "#/$defs/usize"
-          },
           "head": {
             "$ref": "#/$defs/Id"
           },
           "ids": {
             "$ref": "#/$defs/IdList"
+          },
+          "limited": {
+            "type": "boolean"
           },
           "ranking": {
             "type": "string"
@@ -2944,7 +3068,7 @@
           "head",
           "ids",
           "examined",
-          "excluded",
+          "limited",
           "ranking",
           "source"
         ],
@@ -3262,6 +3386,9 @@
                     "$ref": "#/$defs/SearchCursor"
                   },
                   {
+                    "$ref": "#/$defs/MemberCursor"
+                  },
+                  {
                     "pattern": "^[0-9a-f]{12}$",
                     "type": "string"
                   }
@@ -3529,6 +3656,34 @@
           "$ref": "#/$defs/VectorResult"
         },
         "type": "array"
+      },
+      "VerificationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/VerificationPosition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "members": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "type": "object"
       },
       "WarrantReport": {
         "additionalProperties": false,

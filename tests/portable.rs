@@ -390,7 +390,7 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
         1,
         None,
     )?;
-    assert_eq!((page.examined, page.excluded, page.after), (1, 1, None));
+    assert_eq!((page.examined, page.limited, page.after), (0, true, None));
     assert!(page.ids.is_empty());
     b.withdraw(blob)?;
     b.merge_head(&a, s.id()?)?;

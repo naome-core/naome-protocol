@@ -1,0 +1,4 @@
+kind: change
+body: Custody verification checks selected member bytes, binding paths, grants and supported profiles at a pinned head. It shares proof work within each page and returns a continuation. A damaged proof produces invalid_evidence without naming internal proof objects. Custody trace accepts per-source verification budgets.
+custom:
+  area: Evidence verification

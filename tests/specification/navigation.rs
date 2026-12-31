@@ -13,6 +13,7 @@ pub(super) fn generate(defs: &Value) -> Value {
         "Head",
         "Manifest",
         "Admission",
+        "ImportBatchReport",
         "StreamCapture",
         "StreamProgress",
         "RequestFailure",
@@ -149,6 +150,7 @@ fn shape<'a>(
             | ("ComparisonRequest", "sealed_head")
             | ("ResearchStep", "proposed_at")
             | ("SearchPage", "query")
+            | ("ImportBatchReport", "batch")
             | ("Head", "inventory" | "tree")
             | ("Manifest", "inventory" | "custody") => continue,
             ("Head" | "StreamProgress", "parent")

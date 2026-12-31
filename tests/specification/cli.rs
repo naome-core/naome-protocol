@@ -57,7 +57,7 @@ pub(super) fn messages(
                 "effect":reference("Effect"),
                 "resume":{"type":"object","additionalProperties":false,"required":["argument","value"],
                     "properties":{"argument":{"const":"--after"},"value":{"anyOf":[
-                        reference("Id"),reference("RecordCursor"),reference("SearchCursor"),
+                        reference("Id"),reference("RecordCursor"),reference("SearchCursor"),reference("MemberCursor"),
                         {"type":"string","pattern":format!("^[0-9a-f]{{{}}}$", caps["cli"]["references"]["navigation_digits"])}
                     ]}}},
                 "data":true
@@ -112,6 +112,32 @@ pub(super) fn messages(
     }
     defs["StreamCapture"]["properties"]["sha256"] =
         json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    // ImportFrame flattens one externally tagged disposition into its header.
+    let outcome = defs
+        .as_object_mut()
+        .unwrap()
+        .remove("ImportOutcome")
+        .unwrap();
+    owners.remove("ImportOutcome").unwrap();
+    let frame = &mut defs["ImportFrame"];
+    frame["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("outcome")
+        .unwrap();
+    frame["required"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| v != "outcome");
+    let mut cases = Vec::new();
+    for case in outcome["oneOf"].as_array().unwrap() {
+        frame["properties"]
+            .as_object_mut()
+            .unwrap()
+            .extend(case["properties"].as_object().unwrap().clone());
+        cases.push(json!({"required":case["required"]}));
+    }
+    frame["oneOf"] = json!(cases);
     let mut warrants = defs["AssessmentReport"].clone();
     warrants["properties"]["warrant_records"] = json!({"type":"object","propertyNames":reference("Id"),
         "additionalProperties":{"anyOf":[reference("Document"),{"type":"null"}]}});
@@ -232,6 +258,7 @@ fn failures(defs: &mut Value, caps: &Value) {
             "status":{"const":"failed"},"error":{"type":"string"},"code":{"type":"string"},
             "next_action":reference("NextAction"),"effect":reference("Effect"),
             "terminal":{"const":true},"session":reference("SessionProgress"),
+            "import_progress":reference("ImportProgress"),
             "stream_progress":reference("StreamProgress"),"retry":reference("Retry"),
             "source_index":reference("usize"),"expected_head":reference("Id"),
             "arguments":strings,"prior_arguments":strings,"suggestions":strings,"allowed_values":strings,
@@ -244,16 +271,22 @@ fn failures(defs: &mut Value, caps: &Value) {
                 "input":{"anyOf":[reference("Id"),{"type":"null"}]}}}
         ],
         "dependentRequired":{
-            "source_index":["expected_head"],"terminal":["session"],"session":["terminal"],
+            "source_index":["expected_head"],"session":["terminal"],"import_progress":["terminal","retry"],
             "budget_bytes":["required_bytes"],"required_bytes":["budget_bytes"]
         },
         "allOf":[{
             "if":{"properties":{"code":{"enum":strict.map(|(code, _)| code)}}},
             "then":{"required":["data"],"oneOf":checked},
             "else":{"not":{"required":["data"]}}
-        }],
-        "if":{"properties":{"effect":{"const":"stream_prefix_saved"}}},
-        "then":{"required":["stream_progress","retry"],"properties":{"retry":{"const":"use_original_parent"}}},
-        "else":{"not":{"anyOf":[{"required":["stream_progress"]},{"required":["retry"]}]}}
+        },{
+            "if":{"required":["terminal"]},
+            "then":{"oneOf":[{"required":["session"]},{"required":["import_progress"]}]}
+        },{
+            "if":{"properties":{"effect":{"const":"stream_prefix_saved"}}},
+            "then":{"required":["stream_progress","retry"],"not":{"required":["import_progress"]}},
+            "else":{"not":{"required":["stream_progress"]},"dependentRequired":{"retry":["import_progress"]}}
+        },{
+            "properties":{"retry":{"const":"use_original_parent"}}
+        }]
     });
 }

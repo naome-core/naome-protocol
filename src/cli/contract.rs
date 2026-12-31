@@ -25,6 +25,7 @@ pub(super) enum Effect {
     None,
     ArchiveReady,
     Indexed,
+    IndexDropped,
     Deposited,
     SnapshotSealed,
     Merged,
@@ -599,6 +600,7 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
         super::CatalogRef=>"catalog_ref",super::HeadRef=>"head_ref",super::RecordRef=>"record_ref",
         Id=>"id",String=>"string",std::path::PathBuf=>"path",u64=>"u64",usize=>"usize",
         PublicKey=>"public_key",crate::store::RecordCursor=>"record_cursor",
+        crate::store::MemberCursor=>"member_cursor",
     );
     bail!("unclassified parser type for {}", arg.get_id())
 }

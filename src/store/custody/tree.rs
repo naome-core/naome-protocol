@@ -57,6 +57,15 @@ impl Page {
             }
         };
         let added = db.prepare_cached(sql)?.execute(params![id, stored])?;
+        if matches!(storage, Storage::Search)
+            && let Self::Branch(children) = self
+        {
+            let mut edge =
+                db.prepare_cached("INSERT OR IGNORE INTO search_page_edges VALUES(?,?)")?;
+            for (_, child) in children {
+                edge.execute(params![id, child])?;
+            }
+        }
         Ok((id, size, added * stored.len()))
     }
 
@@ -324,6 +333,25 @@ impl<'a> Tree<'a> {
                 },
             )?;
         }
+        Ok(found)
+    }
+
+    pub(in crate::store) fn ordered_page(
+        &mut self,
+        root: Id,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Entry>> {
+        let start = after.map(|key| format!("{key}\0"));
+        let mut found = Vec::new();
+        Scan::Range(start.as_deref().unwrap_or_default(), &|_| true).visit(
+            root,
+            |id| self.cached(id),
+            |row| {
+                found.push(row.clone());
+                Ok(found.len() < limit)
+            },
+        )?;
         Ok(found)
     }
 

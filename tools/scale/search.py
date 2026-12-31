@@ -117,7 +117,7 @@ def reference(before, head, methods, ids):
     # One exhaustive pass answers all eight requests. Interpret every returned
     # document outside both the search engine and the fixture writer.
     page, initial = inventory(before, head, len(ids))
-    require(not page["after"] and not page["excluded"] and page["ids"] == ids, "incomplete control")
+    require(not page["after"] and not page["limited"] and page["ids"] == ids, "incomplete control")
     expected = {key: [] for key in ("subject", "term", "phrase", "prefix", "range", "pair", "absent", "reverse")}
     reads = []
     for key in ids:
@@ -171,7 +171,7 @@ def run(before, after, size, rounds):
             while True:
                 if mode == "inventory":
                     page, cost = inventory(before, head, size, filters[key])
-                    require(not page["after"] and not page["excluded"], "incomplete discovery")
+                    require(not page["after"] and not page["limited"], "incomplete discovery")
                     hits.extend(page["ids"])
                 else:
                     flags = ["--scan"] if mode == "bypassed" else []

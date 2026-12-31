@@ -1,0 +1,4 @@
+kind: change
+body: Linear custody append detects repeated batches and rejects competing parents. A stream of manifests returns a checkpoint per delivery and separates rejected batches from committed evidence.
+custom:
+  area: Import
