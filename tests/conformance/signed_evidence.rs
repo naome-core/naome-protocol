@@ -525,7 +525,7 @@ fn a_partial_archive_requires_the_adjudicated_classification_and_its_dependency(
     let mut policy = archive.read(head, case.query.policy, "read")?;
     let signer = fixture::fixture_key(27);
     policy.fields.get_mut("keys").unwrap()["notice-search-exclusion"] =
-        json!([hex::encode(signer.verifying_key().to_bytes())]);
+        json!([signer.verifying_key().to_string()]);
     case.query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
     let hidden = fixture::put(
         &archive,

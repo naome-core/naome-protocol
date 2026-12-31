@@ -1,6 +1,7 @@
 """A reference evaluator for ordinary claims, signed warrants and native replay."""
 
 from collections import defaultdict, deque
+import re
 
 from custody import manifest_id, entry, validate_entry
 from archive import Paths, inspect
@@ -100,6 +101,14 @@ class Evaluation:
         if targets(self.policy, "judgment") or targets(self.policy, "synthesis"):
             raise NotImplementedError("policy-selected interpretations")
         self.rules = self.policy["fields"]
+        authorities = [self.rules.get(name, {}) for name in ("keys", "foreign_calibration_keys")]
+        corrections = self.rules.get("input_correction_keys", {})
+        if isinstance(corrections, dict):
+            authorities.extend(corrections.values())
+        require(not any(isinstance(key, str) and re.fullmatch(r"[a-fA-F0-9]{64}", key)
+                        for roles in authorities if isinstance(roles, dict)
+                        for keys in roles.values() if isinstance(keys, list)
+                        for key in keys), "unsupported query policy")
         self.remaining = self.query["byte_limit"]
         self.payload_grants = set()
         self.dependencies = {self.target, self.policy_id}

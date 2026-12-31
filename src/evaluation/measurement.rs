@@ -203,7 +203,7 @@ impl EvaluationContext<'_, '_> {
         let out = &mut trace.receipt;
         out.pass(
             "notice authority",
-            "verified Ed25519 signature and matching laboratory evidence",
+            "verified ML-DSA-44-v1 signature and matching laboratory evidence",
             &[id, signature, report],
         );
         // A correction is discovered at the notice horizon, outside the original argument.

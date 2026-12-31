@@ -165,7 +165,7 @@ failures! {
         InvalidWireRecord,
         #[failure(CheckInput, "conflicting document profile")]
         ProfileConflict,
-        #[failure(CheckFile, "expected raw 32-byte signing seed")]
+        #[failure(CheckFile, "expected ML-DSA-44-v1 key file")]
         InvalidSigningSeed,
         #[failure(CheckSignature, "signature verification failed")]
         VerificationFailed,

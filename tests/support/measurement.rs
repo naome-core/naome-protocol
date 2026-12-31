@@ -1,6 +1,6 @@
 //! Shared record authors and the measurement study. Signing seeds are public test data.
 use anyhow::{Result, ensure};
-use ed25519_dalek::SigningKey;
+use naome_protocol::profile::SigningKey;
 use naome_protocol::{
     evaluation::{Query, Standing},
     profile::{Document, Kind, Link, PUBLIC, attest, link, qualified_link as named},
@@ -17,10 +17,10 @@ const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
 
 pub fn fixture_key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
+    SigningKey::from_seed([n; 32])
 }
 pub fn public_key(seed: u8) -> String {
-    hex::encode(fixture_key(seed).verifying_key().to_bytes())
+    fixture_key(seed).verifying_key().to_string()
 }
 pub fn put(
     store: &Archive,

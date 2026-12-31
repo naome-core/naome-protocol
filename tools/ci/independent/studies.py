@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA44PrivateKey
 
 from assessment import ByteBudget, Evaluation, Horizon, replay
 from custody import Archive, canonical, manifest, entry
@@ -71,7 +71,7 @@ class Study:
 
 def fixture_key(label):
     """Public deterministic test material, with independent keys per role."""
-    return Ed25519PrivateKey.from_private_bytes(sha256(("fixture/" + label).encode()).digest())
+    return MLDSA44PrivateKey.from_seed_bytes(sha256(("fixture/" + label).encode()).digest())
 
 
 def signer(key):

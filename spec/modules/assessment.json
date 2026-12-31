@@ -278,7 +278,7 @@
       }
     },
     "policy": {
-      "fields": "A Policy uses research-policy as scope. Interpret only the selected interfaces. Unknown fields never grant authority. keys maps literal role names to sets encoded as arrays of distinct lowercase hex Ed25519 public keys. Reject repeated members when reading any policy key set, required or scientific test set, or source_required_for. Independent roles and scopes may share the same key. A required keys lookup with absent or malformed map gives missing keys or invalid keys respectively. No key is trusted implicitly. Use rules.signed_tests for rules and source_required_for. Require nonblank predicates in source_required_for. Every optional science requirement defaults to false. See rules.resources.policy and rules.query.freshness.",
+      "fields": "A Policy uses research-policy as scope. Before selecting interfaces, reject the entire policy as unsupported if any key array in keys, foreign_calibration_keys or the per-scope maps of input_correction_keys contains a 64-digit hexadecimal historical key, including mixed policies. This prevents a lost correction authority from restoring a conclusion. Otherwise interpret only the selected interfaces. Unknown fields never grant authority. keys maps literal role names to sets encoded as arrays of distinct lowercase hex ML-DSA-44-v1 public keys. Reject repeated members when reading any policy key set, required or scientific test set, or source_required_for. Independent roles and scopes may share the same key. A required keys lookup with absent or malformed map gives missing keys or invalid keys respectively. No key is trusted implicitly. Use rules.signed_tests for rules and source_required_for. Require nonblank predicates in source_required_for. Every optional science requirement defaults to false. See rules.resources.policy and rules.query.freshness.",
       "links": "Each capability grants only its own role. Use the role strings in generated.capabilities.science. Definition, argument, checker, mapping, selector, relation and auditor grants require unique record targets within the role and empty qualifiers. Checkers, selectors, relations, auditors, machines and Wasm programs also require independent definition grants. Apply the specific qualifier format for machines and Wasm. Preserve other policy inputs for the corresponding interfaces.",
       "schema": "Use PolicyFields for all recognized fields. The writer schemas specify complete values for selected interfaces. At assessment apply the corresponding field rules only when consulted. An otherwise well-encoded Policy remains transportable even when an interface fails. In particular malformed rules give an argument error only when using signed-tests. Interpret foreign_calibration_keys by source scope, input_correction_keys by Notice scope then exact source ID, and keys by role string."
     },
@@ -666,7 +666,7 @@
             "status": "pass"
           },
           {
-            "basis": "verified Ed25519 signature and matching laboratory evidence",
+            "basis": "verified ML-DSA-44-v1 signature and matching laboratory evidence",
             "inputs": [
               "notice",
               "signature",

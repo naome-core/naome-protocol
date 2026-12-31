@@ -501,7 +501,7 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
     let old = source.snapshot_id("bounded policy", [trial.s0].into())?;
     // Include replay, the exchanged methods and origin lookup in the small archive.
     // The following unrelated observations alone still exceed this allowance.
-    query.byte_limit = 224 * 1024;
+    query.byte_limit = 448 * 1024;
     let (receipt, _) = source.assess_and_deposit(old, &query)?;
     let small = source.snapshot("assessed", [trial.published].into())?;
     let unindexed = Archive::memory()?;
@@ -514,7 +514,7 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
             Kind::Occurrence,
             "independent study",
             "other equipment",
-            json!({"sequence":sequence,"notes":"x".repeat(8192)}),
+            json!({"sequence":sequence,"notes":"x".repeat(16384)}),
             vec![],
         )?;
     }
@@ -975,7 +975,7 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             a.compare_registered(
                 &same_controller_head,
                 &same_controller_request,
-                &[candidate_key.verifying_key().into()].into(),
+                &[candidate_key.verifying_key()].into(),
                 policy,
                 DefinedStudy
             )
@@ -986,10 +986,7 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
         let result = a.compare_registered(
             &head,
             &request,
-            &[naome_protocol::profile::PublicKey::from(
-                fixture::fixture_key(21).verifying_key(),
-            )]
-            .into(),
+            &[fixture::fixture_key(21).verifying_key()].into(),
             policy,
             DefinedStudy,
         );
@@ -1022,10 +1019,7 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             let published = a.snapshot("trial decisions", [issued.id()?].into())?;
             let receiver = Archive::memory()?;
             receiver.merge_head(&a, published.id()?)?;
-            let admitted = [naome_protocol::profile::PublicKey::from(
-                fixture::fixture_key(21).verifying_key(),
-            )]
-            .into();
+            let admitted = [fixture::fixture_key(21).verifying_key()].into();
             for peer in [&a, &receiver] {
                 let view = peer.head(published.id()?)?;
                 assert_eq!(
@@ -2558,10 +2552,7 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
     let missing_ancestor = support::study_arm(&db, 32, vec![link("method", missing)])?;
     let clean_ancestor = support::study_arm(&db, 32, vec![link("method", parent)])?;
     let protected = put(Kind::Manifest, json!({}), vec![link("task", task)])?;
-    let keys = [naome_protocol::profile::PublicKey::from(
-        fixture::fixture_key(21).verifying_key(),
-    )]
-    .into();
+    let keys = [fixture::fixture_key(21).verifying_key()].into();
     let ancestor = support::study_arm(&db, 32, vec![link("example", observed)])?;
     let inherited = support::study_arm(&db, 33, vec![link("method", ancestor)])?;
     let mut arm = db.read(&db.snapshot("owner", Default::default())?, parent, "read")?;
