@@ -5,6 +5,8 @@ mod portable;
 pub(crate) use portable::archive_capabilities;
 pub use portable::{ArchiveFailure, ArchiveInput, ArchiveLimits, ArchiveReport, Selection};
 mod inventory;
+#[cfg(feature = "cli")]
+pub(crate) use inventory::validate_source;
 mod packing;
 mod point;
 mod references;
@@ -14,7 +16,9 @@ pub use references::{
     NAVIGATION_DIGITS, REFERENCE_BYTES, RecordRef, References,
 };
 
-pub use inventory::{MAX_MANIFEST_PARENTS, MAX_SOURCE_BYTES, Manifest};
+pub use inventory::{
+    MAX_INVENTORY_PAGE, MAX_MANIFEST_PARENTS, MAX_SOURCE_BYTES, Manifest, MemberCursor, MemberPage,
+};
 pub mod custody;
 mod schema;
 mod union;
@@ -69,6 +73,13 @@ pub(crate) const EVIDENCE_DEPTH: usize = 48;
 fn grant_chain(access: Id) -> impl Iterator<Item = Id> {
     let public = *PUBLIC_ID;
     std::iter::once(access).chain((access != public).then_some(public))
+}
+
+/// A malformed storage encoding is a failure of the promised bytes just
+/// like a mismatch detected after decoding.
+pub(crate) fn damaged_object(error: &anyhow::Error) -> bool {
+    error.is::<crate::wire::IdentityMismatch>()
+        || matches!(error.downcast_ref(), Some(ArchiveError::InvalidObject))
 }
 
 /// Follow each reachable ID once, in depth-first order. The caller checks
@@ -133,7 +144,7 @@ pub struct UnscannedRecords {
 // Keep both complete identities. The search view already commits to its
 // pins and predicate, so it only needs one binding alongside the last record.
 macro_rules! inventory_cursor {
-    ($(#[$doc:meta])* $name:ident($pin:ident), $tag:literal, $invalid:expr) => {
+    ($(#[$doc:meta])* $name:ident($pin:ident), $tag:literal, $kind:pat, $invalid:expr) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         #[serde(into = "String", try_from = "String")]
@@ -156,7 +167,7 @@ macro_rules! inventory_cursor {
                 let mut raw = [0; 2 * Id::PACKED_LEN];
                 ensure!(text.len() == 89 && text.starts_with($tag)
                     && data_encoding::BASE64URL_NOPAD.decode_mut(&text.as_bytes()[1..], &mut raw).is_ok()
-                    && raw[0] == 1 && raw[Id::PACKED_LEN] == 0, $invalid);
+                    && raw[0] == 1 && matches!(raw[Id::PACKED_LEN], $kind), $invalid);
                 let (pin, record) = raw.split_at(Id::PACKED_LEN);
                 Ok(Self { $pin: Id::unpack(pin)?, record: Id::unpack(record)? })
             }
@@ -182,6 +193,7 @@ inventory_cursor!(
     /// An exclusive resume position in a particular snapshot's ordered record inventory.
     RecordCursor(head),
     'r',
+    0,
     "expected an inventory scan cursor"
 );
 
@@ -200,10 +212,10 @@ pub struct Page {
     pub head: Id,
     pub ids: Vec<Id>,
     pub after: Option<RecordCursor>,
-    /// Record identifiers inspected on this page, including filtered and unreadable records.
+    /// Readable records inspected on this page, including filtered entries.
     pub examined: usize,
-    /// Failed record reads on this page. Readable records dropped by filters do not count.
-    pub excluded: usize,
+    /// An access or interpretation gap prevents a complete answer.
+    pub limited: bool,
     pub ranking: &'static str,
     pub source: String,
 }
@@ -273,6 +285,8 @@ failures! {
         NoFullTip,
         #[failure(SelectSnapshotExplicitly, "multiple local tips compete for continuation; select a source or an explicit parent")]
         AmbiguousTip,
+        #[failure(SelectSnapshotExplicitly, "the submitted parent is no longer the sole local tip for this import source")]
+        StaleImportParent,
         #[failure(RestartRecordScan, "scan cursor is outside the snapshot record inventory")]
         InvalidRecordCursor,
         #[failure(SelectArchiveExplicitly, "choose the archive explicitly with --db or an absolute NAO_ARCHIVE path")]
@@ -571,6 +585,7 @@ impl Archive {
                 )? == 1,
                 ArchiveError::UnavailableInput
             );
+            self.prune_retired_search()?;
             Ok(())
         })
     }
@@ -869,7 +884,7 @@ fn insert_bytes(
     point_only: bool,
 ) -> Result<ObjectAvailability> {
     debug_assert!(!db.is_autocommit());
-    let packed = packing::pack(b);
+    let packed = packing::pack_object(b);
     if db
         .prepare_cached(
             "INSERT OR IGNORE INTO objects(id,data,access,point_only,unpacked) VALUES(?,?,?,?,?)",

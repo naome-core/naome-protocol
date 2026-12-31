@@ -5,8 +5,80 @@ use crate::prelude::*;
 pub const MAX_MANIFEST_PARENTS: usize = 64;
 /// UTF-8 bytes in the source label of a custody lineage or snapshot.
 pub const MAX_SOURCE_BYTES: usize = 256;
+pub const MAX_INVENTORY_PAGE: usize = 1024;
 
-pub(super) fn validate_source(source: &str) -> Result<()> {
+super::inventory_cursor!(
+    /// An exclusive position at a readable record or blob in a single disclosure view.
+    MemberCursor(view),
+    'm',
+    0 | 1,
+    super::ArchiveError::InvalidRecordCursor
+);
+
+/// Readable member identities only. No payload verification is implied.
+#[derive(Debug, Serialize)]
+pub struct MemberPage {
+    pub head: Id,
+    pub ids: Vec<Id>,
+    pub after: Option<MemberCursor>,
+    pub limited: bool,
+}
+
+impl super::Archive {
+    /// List visible member identities at a pin without materializing its inventory.
+    pub fn inventory_page(
+        &self,
+        head: Id,
+        after: Option<MemberCursor>,
+        limit: usize,
+    ) -> Result<MemberPage> {
+        use super::{ArchiveError, ReadBudget, references::visible, search};
+        use search::SearchError::SearchLimit;
+        super::InvalidScanBudget::check(limit, 1..=MAX_INVENTORY_PAGE)?;
+        self.with_inventory(head, |view| {
+            let binding = search::read_visibility(&self.db, head)?;
+            let mut permissions = ReadBudget::new(search::MAX_READ_BYTES);
+            let mut allowed =
+                |id| visible(view.readable_bounded(id, &mut permissions), SearchLimit);
+            if let Some(cursor) = after {
+                ensure!(
+                    cursor.view == binding && allowed(cursor.record)?,
+                    ArchiveError::InvalidRecordCursor
+                );
+            }
+            let mut result = MemberPage {
+                head,
+                ids: Vec::new(),
+                after: None,
+                limited: false,
+            };
+            let mut skipped = search::MAX_STEPS;
+            let mut tree = Tree::new(&self.db);
+            view.manifest().scan_with(
+                after.map(|cursor| cursor.record),
+                |id| tree.read(id),
+                |id| {
+                    if !allowed(id)? {
+                        skipped = skipped.checked_sub(1).context(SearchLimit)?;
+                        result.limited = true;
+                    } else if result.ids.len() < limit {
+                        result.ids.push(id);
+                    } else {
+                        result.after = result.ids.last().map(|&record| MemberCursor {
+                            view: binding,
+                            record,
+                        });
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+            )?;
+            Ok(result)
+        })
+    }
+}
+
+pub(crate) fn validate_source(source: &str) -> Result<()> {
     ensure!(
         (1..=MAX_SOURCE_BYTES).contains(&source.len()),
         InvalidSourceName

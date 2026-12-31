@@ -1,0 +1,5 @@
+kind: upgrade
+body: Filtered record pages count readable documents and omit hidden positions and exclusion counts. Custody inventory lists readable records and blobs in pages without reading their content.
+custom:
+  area: Inventory
+  action: Replace excluded counts with the limited flag in each RecordPage. Continue even after an empty filtered page. Keep gaps from every page and restart after a change of access.

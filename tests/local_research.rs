@@ -2835,7 +2835,10 @@ fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Resul
     cli.run(&["init"])?;
 
     for change in [
-        "ALTER TABLE objects DROP COLUMN unpacked",
+        "DROP TRIGGER search_revoke; ALTER TABLE objects DROP COLUMN unpacked",
+        "DROP TABLE custody_imports",
+        "DROP TABLE search_builds",
+        "DROP TRIGGER search_invalidate",
         "DROP TABLE custody_pages;
          CREATE TABLE custody_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL)",
         "DROP TABLE search_pages;

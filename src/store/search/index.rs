@@ -1,24 +1,26 @@
-//! A disposable, read-purpose projection. Publish the checked root and all of
-//! its immutable pages in one transaction. Neither belongs to the custody tree.
+//! Disposable read projections. Each block commits a private checkpoint.
+//! Searches only see published roots, and neither tree belongs to custody.
 use super::{
     FieldPart,
     SearchError::{InvalidSearchIndex, SearchLimit},
     query::{numeric_key, tokens},
 };
 use crate::prelude::*;
-use crate::store::{Archive, ArchiveLimits, ReadBudget, custody::tree::Tree};
+use crate::store::{Archive, InventoryReader, ReadBudget, custody::tree::Tree};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-pub const MAX_INDEX_KEYS: usize = 2_500_000;
-pub const MAX_INDEX_KEY_BYTES: usize = 256 << 20;
+pub const MAX_INDEX_KEYS: usize = 500_000;
+pub const MAX_INDEX_KEY_BYTES: usize = 32 << 20;
 pub const MAX_DELTA_HEADS: usize = 256;
-const KEY_PREFIX_BYTES: usize = 48;
+pub const INDEX_BLOCK_RECORDS: usize = 64;
+pub const INDEX_BLOCK_READ_BYTES: usize = 128 << 20;
+pub const KEY_PREFIX_BYTES: usize = 48;
 
 /// A global withdrawal and a head-local disclosure marker. No permission
 /// counts or withheld IDs enter the cursor, even indirectly. These markers
 /// detect stale projections, never confer authority or enter evidence.
-pub(super) fn visibility(db: &Connection, head: Id) -> Result<Id> {
+pub(in crate::store) fn visibility(db: &Connection, head: Id) -> Result<Id> {
     type Token = Option<[u8; 16]>;
     let state: (Token, Token) = db
         .prepare_cached(
@@ -26,6 +28,9 @@ pub(super) fn visibility(db: &Connection, head: Id) -> Result<Id> {
                 (SELECT token FROM archive_read_views WHERE scope=?)",
         )?
         .query_row([head], |row| row.try_into())?;
+    if state == (None, None) {
+        return Ok(head);
+    }
     Ok(Id::blob(&serde_json::to_vec(&(head, state))?))
 }
 
@@ -36,6 +41,7 @@ pub struct SearchIndexReport {
     pub indexed: usize,
     pub records: usize,
     pub limited: bool,
+    pub complete: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -50,9 +56,12 @@ impl Root {
     // Bind the tokenization tables as well as the projection format and exact pin.
     fn checksum(&self, db: &Connection, head: Id) -> Result<Id> {
         Ok(Id::blob(&serde_json::to_vec(&(
-            "read-search-6",
+            "read-search-7",
             char::UNICODE_VERSION,
-            visibility(db, head)?,
+            db.prepare_cached("SELECT token FROM archive_read_views WHERE scope=?")?
+                .query_row([head], |row| row.get::<_, [u8; 16]>(0))
+                .optional()?,
+            head,
             self.id,
             self.records,
             self.limited,
@@ -120,11 +129,6 @@ pub(super) fn word_key(word: &str) -> String {
         hex::encode(&word.as_bytes()[..word.len().min(KEY_PREFIX_BYTES)])
     )
 }
-pub(super) fn pair_key(first: &str, second: &str) -> String {
-    // The separator cannot occur inside a token. An adjacent pair never
-    // crosses a field boundary. Always verify the entire phrase on the record.
-    label_key("b", &format!("{first}\0{second}"))
-}
 pub(super) fn equal_key(path: &[FieldPart], value: &Value) -> Result<String> {
     let Value::Number(n) = value else {
         return Ok(format!(
@@ -159,19 +163,29 @@ struct Postings {
 
 impl Postings {
     fn insert(&mut self, prefix: String, id: Id) -> Result<()> {
-        // Charge the full key even on a duplicate, but hold the owner once
-        // in binary until this leaf is actually being written.
+        // Hold the owner once in binary until this leaf is written. Repeated
+        // terms in one document are one posting.
         let suffix = "1:0:".len() + 2 * id.reference_parts().2.len();
-        self.bytes = self
-            .bytes
-            .checked_add(prefix.len() + suffix)
-            .context(SearchLimit)?;
+        let bytes = prefix.len() + suffix;
+        if self.entries.insert((prefix.into_boxed_str(), id)) {
+            self.bytes = self.bytes.checked_add(bytes).context(SearchLimit)?;
+        }
         ensure!(
-            self.bytes <= MAX_INDEX_KEY_BYTES && self.entries.len() < MAX_INDEX_KEYS,
+            self.bytes <= MAX_INDEX_KEY_BYTES && self.entries.len() <= MAX_INDEX_KEYS,
             SearchLimit
         );
-        self.entries.insert((prefix.into_boxed_str(), id));
         Ok(())
+    }
+
+    fn extend(&mut self, next: Self) -> bool {
+        if self.bytes + next.bytes > MAX_INDEX_KEY_BYTES
+            || self.entries.len() + next.entries.len() > MAX_INDEX_KEYS
+        {
+            return false;
+        }
+        self.bytes += next.bytes;
+        self.entries.extend(next.entries);
+        true
     }
 
     fn publish(self, tree: &mut Tree<'_>, parent: Option<Id>) -> Result<Id> {
@@ -188,13 +202,8 @@ impl Postings {
     }
 
     fn text(&mut self, text: &str, id: Id) -> Result<()> {
-        let mut previous: Option<std::borrow::Cow<'_, str>> = None;
         for word in tokens(text) {
-            if let Some(first) = &previous {
-                self.insert(pair_key(first, &word), id)?;
-            }
             self.insert(word_key(&word) + "/", id)?;
-            previous = Some(word);
         }
         Ok(())
     }
@@ -239,6 +248,98 @@ impl Postings {
     }
 }
 
+mod build;
+use build::Build;
+pub use build::MERGE_KEYS;
+
+fn indexed_document(
+    view: &InventoryReader<'_>,
+    id: Id,
+    budget: &mut ReadBudget,
+    reverse: bool,
+) -> Result<(Postings, bool, bool)> {
+    let mut limited = false;
+    let mut postings = Postings::default();
+    watch(view, id)?;
+    let doc = super::available(
+        view.read_bounded(id, budget),
+        &mut limited,
+        crate::store::InventoryBudgetExceeded,
+    )?;
+    let Some(doc) = doc else {
+        return Ok((postings, false, limited));
+    };
+    postings.document(&doc, id)?;
+    // Complete public inventories already have authenticated record backlinks.
+    for link in &doc.inputs {
+        let target = link.target;
+        if !reverse && target.is_record() {
+            continue;
+        }
+        watch(view, target)?;
+        let read = view.readable_bounded(target, budget);
+        if super::available(read, &mut limited, crate::store::InventoryBudgetExceeded)?.is_some()
+            && target.is_record()
+        {
+            postings.insert(format!("r/{target}/"), id)?;
+        }
+    }
+    Ok((postings, true, limited))
+}
+
+// Include tried objects even if an access or content check currently fails.
+fn watch(view: &InventoryReader<'_>, id: Id) -> Result<()> {
+    view.archive
+        .db
+        .prepare_cached(
+            "INSERT OR IGNORE INTO search_dependencies
+         SELECT ?1,?2 UNION SELECT ?1,access FROM objects WHERE id=?2",
+        )?
+        .execute(params![view.id(), id])?;
+    Ok(())
+}
+
+fn retire(db: &Connection, root: Id) -> Result<()> {
+    db.prepare_cached("INSERT OR IGNORE INTO search_retired VALUES(?)")?
+        .execute([root])?;
+    Ok(())
+}
+
+// The queue survives interruptions. A page may be shared by active roots or
+// checkpoints, so dropping one owner does not remove pages still in use.
+fn prune(db: &Connection, mut remaining: usize) -> Result<()> {
+    while remaining > 0 {
+        let candidates: Vec<Id> = db
+            .prepare_cached("SELECT id FROM search_retired ORDER BY id LIMIT ?")?
+            .query_map([i64::try_from(remaining.min(256))?], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if candidates.is_empty() {
+            break;
+        }
+        remaining -= candidates.len();
+        for id in candidates {
+            let removed = db
+                .prepare_cached(
+                    "DELETE FROM search_pages WHERE id=?
+                 AND NOT EXISTS(SELECT 1 FROM search_page_edges WHERE child=?1)
+                 AND NOT EXISTS(SELECT 1 FROM search_indexes WHERE root=?1)
+                 AND NOT EXISTS(SELECT 1 FROM search_build_roots WHERE root=?1)",
+                )?
+                .execute([id])?;
+            db.prepare_cached("DELETE FROM search_retired WHERE id=?")?
+                .execute([id])?;
+            if removed != 0 {
+                db.prepare_cached(
+                    "INSERT OR IGNORE INTO search_retired SELECT child FROM search_page_edges WHERE parent=?",
+                )?.execute([id])?;
+                db.prepare_cached("DELETE FROM search_page_edges WHERE parent=?")?
+                    .execute([id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Delta {
     base: Id,
     root: Root,
@@ -246,6 +347,29 @@ struct Delta {
 }
 
 impl Archive {
+    pub(crate) fn prune_retired_search(&self) -> Result<()> {
+        prune(&self.db, usize::MAX)
+    }
+
+    /// Drop only derived state for this pin. Other projections can retain
+    /// shared pages. Bytes released in SQLite can be reused by later writes.
+    pub fn drop_search_index(&self, head: Id) -> Result<()> {
+        self.with_writer(|| {
+            self.inventory(head)?;
+            let db = &self.db;
+            db.execute(
+                "INSERT OR IGNORE INTO search_retired
+                 SELECT root FROM search_indexes WHERE head=?1
+                 UNION SELECT root FROM search_build_roots WHERE head=?1",
+                [head],
+            )?;
+            db.execute("DELETE FROM search_indexes WHERE head=?", [head])?;
+            Build::clear(db, head)?;
+            db.execute("DELETE FROM search_owners WHERE head=?", [head])?;
+            self.prune_retired_search()
+        })
+    }
+
     /// Follow physical append batches only. Logical parents can name a different
     /// selection or another archive and confer no incremental coverage.
     pub(super) fn appended_records<T>(
@@ -285,97 +409,194 @@ impl Archive {
         if self.has_omissions(head)? || !self.exists("SELECT 1 FROM search_indexes", [])? {
             return Ok(None);
         }
-        let history = self.appended_records(head, MAX_INDEX_KEYS, |base| {
+        let history = self.appended_records(head, INDEX_BLOCK_RECORDS, |base| {
             Ok(Root::load(tree, base, reverse)?
                 .filter(|root| !root.limited)
                 .map(|root| (base, root)))
         })?;
-        Ok(history.map(|((base, root), records)| Delta {
+        let Some(((base, root), records)) = history else {
+            return Ok(None);
+        };
+        // A delta shares permission dependencies by reference. Bound even
+        // the number of references, then consolidate in a fresh block build.
+        let count: usize = tree
+            .db
+            .prepare_cached(
+                "SELECT count(*) FROM (SELECT 1 FROM search_owners WHERE head=? LIMIT ?)",
+            )?
+            .query_row(params![base, MAX_DELTA_HEADS as i64], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .try_into()?;
+        Ok((1..MAX_DELTA_HEADS).contains(&count).then_some(Delta {
             base,
             root,
             records,
         }))
     }
 
-    /// Build or extend the local read projection. Rebuild ignores every old
-    /// root and replaces even a damaged physical copy of a regenerated page.
+    /// Build or extend the projection. Work committed by a previous call is
+    /// reused when the exact head and disclosure state still match.
     pub fn index_search(&self, head: Id, rebuild: bool) -> Result<SearchIndexReport> {
-        self.with_writer(|| {
-            let view = self.inventory(head)?;
-            let (backlinks, limited) = view.search_coverage()?;
-            let reverse = backlinks.is_none();
-            let mut tree = Tree::search(&self.db);
-            let delta = if rebuild {
-                None
-            } else {
-                // A stale or damaged parent is never a reason to omit records.
-                self.search_delta(&mut tree, head, reverse).unwrap_or(None)
-            };
-            let mut report = SearchIndexReport {
-                head,
-                base: delta.as_ref().map(|d| d.base),
-                indexed: 0,
-                records: delta.as_ref().map_or(0, |d| d.root.records),
-                limited,
-            };
-            let mut postings = Postings::default();
-            let limits = ArchiveLimits::default();
-            let mut budget = ReadBudget::new(usize::try_from(limits.bytes)?);
-            let mut add = |id| {
-                let read = view.read_bounded(id, &mut budget);
-                if let Some(doc) = super::available(read, &mut report.limited, SearchLimit)? {
-                    postings.document(&doc, id)?;
-                    // Complete public inventories already have authenticated
-                    // backlinks. Index only readable endpoints on other cuts.
-                    for link in &doc.inputs {
-                        let target = link.target;
-                        if !reverse && target.is_record() {
-                            continue;
-                        }
-                        let read = view.readable_bounded(target, &mut budget);
-                        if super::available(read, &mut report.limited, SearchLimit)?.is_some()
-                            && target.is_record()
-                        {
-                            postings.insert(format!("r/{target}/"), id)?;
-                        }
+        self.index_search_blocks(head, rebuild, usize::MAX)
+    }
+
+    /// Advance the private build by at most `blocks` bounded transactions.
+    /// Search continues to use the previous published projection until completion.
+    pub fn index_search_blocks(
+        &self,
+        head: Id,
+        rebuild: bool,
+        blocks: usize,
+    ) -> Result<SearchIndexReport> {
+        ensure!(blocks > 0, SearchLimit);
+        let mut report = self.with_writer(|| self.index_search_block(head, rebuild))?;
+        for _ in 1..blocks {
+            if report.complete {
+                break;
+            }
+            report = self.with_writer(|| self.index_search_block(head, rebuild))?;
+        }
+        Ok(report)
+    }
+
+    fn index_search_block(&self, head: Id, rebuild: bool) -> Result<SearchIndexReport> {
+        let view = self.inventory(head)?;
+        let (backlinks, limited) = view.search_coverage()?;
+        let reverse = backlinks.is_none();
+        let db = &self.db;
+        let mut tree = Tree::search(db);
+        let previous: Option<Id> = db
+            .prepare_cached("SELECT root FROM search_indexes WHERE head=?")?
+            .query_row([head], |row| row.get(0))
+            .optional()?;
+        let mut report = SearchIndexReport {
+            head,
+            base: None,
+            indexed: 0,
+            records: 0,
+            limited,
+            complete: false,
+        };
+        let checkpoint = Build::load(db, head)?;
+        let mut budget = ReadBudget::new(INDEX_BLOCK_READ_BYTES);
+        let mut postings = Postings::default();
+        db.prepare_cached("INSERT OR IGNORE INTO search_owners VALUES(?1,?1)")?
+            .execute([head])?;
+        watch(&view, *crate::profile::PROFILE_ID)?;
+        watch(&view, *crate::profile::PUBLIC_ID)?;
+        if checkpoint.is_none() && !rebuild {
+            if let Ok(Some(root)) = Root::load(&mut tree, head, reverse) {
+                report.records = root.records;
+                report.limited = root.limited;
+                report.complete = true;
+                return Ok(report);
+            }
+            if let Some(delta) = self.search_delta(&mut tree, head, reverse).unwrap_or(None) {
+                let prior = self.inventory(delta.base)?;
+                let mut complete = true;
+                for id in delta.records {
+                    if !prior.contains(id)?
+                        && !try_index(&view, id, &mut budget, reverse, &mut postings, &mut report)?
+                    {
+                        complete = false;
+                        break;
                     }
-                    report.indexed += 1;
-                    report.records += 1;
                 }
-                Ok(true)
-            };
-            let parent = match delta {
-                Some(Delta {
-                    base,
-                    root,
-                    records,
-                }) => {
-                    let prior = self.inventory(base)?;
-                    for id in records {
-                        if !prior.contains(id)? {
-                            add(id)?;
-                        }
+                if complete {
+                    db.prepare_cached(
+                        "INSERT OR IGNORE INTO search_owners
+                         SELECT ?1,owner FROM search_owners WHERE head=?2",
+                    )?
+                    .execute(params![head, delta.base])?;
+                    report.base = Some(delta.base);
+                    report.records = delta.root.records + report.indexed;
+                    let root = Root {
+                        id: postings
+                            .publish(&mut tree, Some(delta.root.id))
+                            .context(InvalidSearchIndex)?,
+                        records: report.records,
+                        limited: report.limited,
+                        reverse,
+                    };
+                    root.publish(db, head)?;
+                    if let Some(old) = previous.filter(|&old| old != root.id) {
+                        retire(db, old)?;
                     }
-                    Some(root.id)
+                    report.complete = true;
+                    prune(db, PRUNE_PAGES)?;
+                    return Ok(report);
                 }
-                None => {
-                    let suffix =
-                        view.scan_records(None, usize::try_from(limits.steps)?, &mut add)?;
-                    ensure!(suffix.is_none(), SearchLimit);
-                    None
-                }
-            };
-            let id = postings
-                .publish(&mut tree, parent)
+                report.indexed = 0;
+                report.limited = limited;
+                budget = ReadBudget::new(INDEX_BLOCK_READ_BYTES);
+                postings = Postings::default();
+            }
+        }
+        let mut build = checkpoint.unwrap_or_default();
+        report.records = build.records;
+        report.limited |= build.limited;
+        if build.can_scan() {
+            let after = build.cursor(head);
+            let suffix = view.scan_records(after, INDEX_BLOCK_RECORDS, |id| {
+                try_index(&view, id, &mut budget, reverse, &mut postings, &mut report)
+            })?;
+            let root = postings
+                .publish(&mut tree, None)
                 .context(InvalidSearchIndex)?;
+            build.scanned(root, suffix, after)?;
+            report.records += report.indexed;
+            build.records = report.records;
+            build.limited = report.limited;
+        } else {
+            build.compact(&mut tree).context(InvalidSearchIndex)?;
+        }
+        report.indexed = report.records;
+        if let Some(id) = build.finished() {
             Root {
                 id,
                 records: report.records,
                 limited: report.limited,
                 reverse,
             }
-            .publish(&self.db, head)?;
-            Ok(report)
-        })
+            .publish(db, head)?;
+            // Until publication the old root still needs its inherited grants.
+            db.execute(
+                "DELETE FROM search_owners WHERE head=?1 AND owner<>?1",
+                [head],
+            )?;
+            Build::clear(db, head)?;
+            if let Some(old) = previous.filter(|&old| old != id) {
+                retire(db, old)?;
+            }
+            report.complete = true;
+        } else {
+            build.save(db, head)?;
+        }
+        prune(db, PRUNE_PAGES)?;
+        Ok(report)
     }
+}
+
+const PRUNE_PAGES: usize = 16_384;
+
+fn try_index(
+    view: &InventoryReader<'_>,
+    id: Id,
+    budget: &mut ReadBudget,
+    reverse: bool,
+    postings: &mut Postings,
+    report: &mut SearchIndexReport,
+) -> Result<bool> {
+    let (keys, indexed, limited) = match indexed_document(view, id, budget, reverse) {
+        Ok(next) => next,
+        Err(e) if e.is::<crate::store::InventoryBudgetExceeded>() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !postings.extend(keys) {
+        return Ok(false);
+    }
+    report.indexed += usize::from(indexed);
+    report.limited |= limited;
+    Ok(true)
 }

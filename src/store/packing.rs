@@ -1,13 +1,15 @@
-//! Lossless storage of canonical ID text embedded in arbitrary bytes. This
-//! codec knows no field names or semantics. In JSON, FF cannot occur literally.
-//! Binary objects opt in by recording their original size and escape FF.
+//! The storage codec never changes the identity or logical cost of a member.
+//! JSON metadata uses a dictionary of complete IDs (FF cannot occur literally).
+//! Packed objects declare their original size and have an explicit codec tag.
 use super::{ArchiveError::InvalidObject, Id, MAX_BYTES};
 use anyhow::{Context, Result, ensure};
 use std::{borrow::Cow, io::Write};
 
 const ESCAPE: u8 = 0xff;
+const IDS: u8 = 0;
+const DEFLATE: u8 = 1;
 
-pub(super) fn pack(bytes: &[u8]) -> Option<Vec<u8>> {
+fn pack(bytes: &[u8]) -> Option<Vec<u8>> {
     fn copy(out: &mut Vec<u8>, bytes: &[u8]) {
         let mut start = 0;
         for offset in memchr::memchr_iter(ESCAPE, bytes) {
@@ -41,6 +43,51 @@ pub(super) fn pack(bytes: &[u8]) -> Option<Vec<u8>> {
     (out.len() < bytes.len()).then_some(out)
 }
 
+pub(super) fn pack_object(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes == crate::profile::PROFILE || bytes == crate::profile::PUBLIC {
+        return None;
+    }
+    let dictionary = pack(bytes);
+    if bytes.len() >= 1024 {
+        let mut compressed = miniz_oxide::deflate::compress_to_vec(bytes, 1);
+        let best = dictionary.as_ref().map_or(bytes.len(), Vec::len);
+        // Avoid paying decode costs for marginal savings on high-entropy inputs.
+        if compressed.len() < best - best / 8 {
+            compressed.insert(0, DEFLATE);
+            return Some(compressed);
+        }
+    }
+    dictionary.and_then(|mut data| {
+        data.insert(0, IDS);
+        (data.len() < bytes.len()).then_some(data)
+    })
+}
+
+fn inflate(input: &[u8], size: usize) -> Result<Vec<u8>> {
+    use miniz_oxide::inflate::{
+        TINFLStatus,
+        core::{
+            DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        },
+    };
+    // Both the global member limit and the caller's logical allowance were
+    // checked before this allocation. Require exactly one complete stream.
+    let mut output = vec![0; size];
+    let mut decoder = Box::<DecompressorOxide>::default();
+    let (status, read, written) = decompress(
+        &mut decoder,
+        input,
+        &mut output,
+        0,
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    ensure!(
+        status == TINFLStatus::Done && read == input.len() && written == size,
+        InvalidObject
+    );
+    Ok(output)
+}
+
 fn expand(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
     ensure!(input.len() <= limit, InvalidObject);
     let mut out = Vec::with_capacity(input.len());
@@ -69,7 +116,11 @@ pub(super) fn object<'a>(row: &'a rusqlite::Row<'_>) -> Result<Option<Cow<'a, [u
     Ok(Some(if let Some(size) = row.get::<_, Option<u32>>(1)? {
         let size = size as usize;
         ensure!(bytes.len() < size && size <= MAX_BYTES, InvalidObject);
-        let decoded = expand(bytes, size)?;
+        let decoded = match bytes.split_first() {
+            Some((&IDS, data)) => expand(data, size)?,
+            Some((&DEFLATE, data)) => inflate(data, size)?,
+            _ => return Err(InvalidObject.into()),
+        };
         ensure!(decoded.len() == size, InvalidObject);
         Cow::Owned(decoded)
     } else {

@@ -1,0 +1,5 @@
+kind: upgrade
+body: An archive can compress repeated content with raw DEFLATE or encode repeated identifiers in a dictionary. Content identities and byte allowances still refer to the original bytes.
+custom:
+  area: Archive format
+  action: Use the matching reader on a copy of the old archive to recover permitted original members. Admit them into a new file under their verified grants. Reproduce the original batch order, positions and parents to compare an explicit custody pin. Retain the old archive for any history or permissions you cannot reconstruct.

@@ -381,18 +381,25 @@ enum ArchiveCommand {
     /// {"link":{"direction":"out","role":"method","filter":{"subject":"control"}}}.
     /// Use index for repeated searches. Check limited and follow resume even on empty pages.
     /// Pass data.head and a hit's id to show. Use --full-ids for durable references.
-    /// For --inventory COUNT omit QUERY, optionally supply --filter FILE and sum excluded across all pages.
+    /// For --inventory COUNT omit QUERY, optionally supply --filter FILE and retain limited from every page.
     #[command(add = Contract::read("SearchPage").when("inventory", Contract::read("RecordPage")))]
     Search(search::SearchArguments),
     /// Build or extend a local index of readable records for repeated searches.
-    #[command(add = Contract::write(Effect::Indexed, "SearchIndexReport"))]
+    #[command(add = Contract::write(Effect::Indexed, "SearchIndexReport")
+        .when("drop", Contract::write(Effect::IndexDropped, "Id")))]
     Index {
         /// Full snapshot ID, unique digest prefix, @ or @SOURCE.
         #[arg(long, default_value = "@")]
         head: HeadRef,
-        /// Discard incremental work and regenerate every posting for the selected snapshot.
+        /// Regenerate postings from the selected snapshot without using predecessor indexes.
         #[arg(long)]
         rebuild: bool,
+        /// Stop after this many index blocks. Repeat with the returned full head to resume.
+        #[arg(long, add = Quantity("blocks", Some(1), None))]
+        blocks: Option<usize>,
+        /// Remove the published index and any build checkpoint at this exact snapshot.
+        #[arg(long, conflicts_with_all = ["rebuild", "blocks"])]
+        drop: bool,
     },
     /// List snapshots, branch parents and current record visibility in ID order.
     ///
@@ -1146,10 +1153,21 @@ fn dispatch(command: ArchiveCommand, out: Output, parser: &mut clap::Command) ->
                 .id()
         }),
         Search(args) => search::run(args, out),
-        Index { head, rebuild } => out.at(head, "read", |db, pin, scope| {
-            let report = db.index_search(pin, rebuild)?;
-            out.prepare(scope, &report, Decision::coverage(report.limited))
-        }),
+        Index {
+            head,
+            rebuild,
+            blocks,
+            drop,
+        } => {
+            if drop {
+                out.at(head, "read", |db, pin, scope| {
+                    db.drop_search_index(pin)?;
+                    out.complete(scope, pin)
+                })
+            } else {
+                search::build_index(head, rebuild, blocks, out)
+            }
+        }
         History {
             tips,
             record,

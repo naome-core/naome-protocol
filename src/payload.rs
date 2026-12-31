@@ -58,8 +58,9 @@ pub enum PayloadCheckOutcome {
 
 pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
     // At this point the caller's budget covers the whole declared length.
-    // A block exceeding the remaining extent contradicts the descriptor.
-    let outcome = if error.is::<crate::wire::IdentityMismatch>()
+    // Both a malformed storage representation and a block exceeding the
+    // remaining extent contradict the promised bytes.
+    let outcome = if crate::store::damaged_object(&error)
         || error.is::<crate::store::InventoryBudgetExceeded>()
     {
         PayloadCheckOutcome::IntegrityMismatch

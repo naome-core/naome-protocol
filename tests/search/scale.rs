@@ -209,7 +209,7 @@ fn measure() -> Result<()> {
             size,
             None,
         )?;
-        assert!(page.after.is_none() && page.excluded == 0);
+        assert!(page.after.is_none() && !page.limited);
         assert_eq!(page.ids, cases[0].expected);
         Ok((page.examined, 1))
     })?;

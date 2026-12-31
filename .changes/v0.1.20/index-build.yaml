@@ -1,0 +1,4 @@
+kind: change
+body: Index construction checkpoints sorted blocks and merges. A completed index remains readable until its replacement is published. Agents can limit each call, resume at the same head or drop one local index and its progress. Changes to disclosure invalidate dependent indexes.
+custom:
+  area: Search

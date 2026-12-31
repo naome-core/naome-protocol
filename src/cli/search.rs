@@ -1,8 +1,8 @@
 use super::{
     ArgumentRules, Decision, FileRole, HeadRef, NextAction, Output, PathBuf, Quantity, load_json,
 };
-use crate::store::RecordCursor;
 use crate::store::search::*;
+use crate::store::{Archive, RecordCursor};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
@@ -11,7 +11,7 @@ pub(super) struct SearchArguments {
     /// JSON file or - for stdin. Use specification --module search --resolve for the schema.
     #[arg(add = FileRole::Json { schema: "SearchQuery" }, unless = &["inventory"], conflicts_with_all = ["inventory", "filter"])]
     query: Option<PathBuf>,
-    /// Scan up to this many inventory records in ID order, including unreadable entries.
+    /// Scan up to this many readable inventory records in ID order.
     #[arg(long, add = Quantity("records", Some(1), None), conflicts_with_all = ["scan", "since"])]
     inventory: Option<usize>,
     /// Filter JSON file or - for stdin. Inventory pages allow all document-local tests, no links.
@@ -30,6 +30,9 @@ pub(super) struct SearchArguments {
     /// Scan the pinned inventory directly, ignoring all local search pages.
     #[arg(long)]
     scan: bool,
+    /// Require a published candidate index. Fail before any inventory fallback.
+    #[arg(long, conflicts_with_all = ["scan", "inventory"])]
+    require_index: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +72,7 @@ pub(super) fn run(args: SearchArguments, out: Output) -> Result<()> {
             let page = db.search_records(head, &filter, "read", budget, record)?;
             let decision = match page.after {
                 Some(_) => Decision::page(page.after),
-                None => Decision::coverage(page.excluded > 0),
+                None => Decision::coverage(page.limited),
             };
             out.prepare(scope, &page, decision)
         });
@@ -83,7 +86,11 @@ pub(super) fn run(args: SearchArguments, out: Output) -> Result<()> {
             query.since = Some(db.resolve_head_ref(&since)?);
         }
         query.scan |= args.scan;
-        let page = db.search(head, &query, hit)?;
+        let page = if args.require_index {
+            db.search_indexed(head, &query, hit)?
+        } else {
+            db.search(head, &query, hit)?
+        };
         let decision = if page.after.is_some() {
             Decision::page(page.after)
         } else if let Some(stop) = page.stop {
@@ -113,6 +120,32 @@ pub(super) fn capabilities() -> Value {
         "default_budget":default_budget(),"default_byte_limit":default_byte_limit(),
         "default_limit":default_limit(),"max_probe":MAX_PROBE,
         "max_index_keys":MAX_INDEX_KEYS,"max_index_key_bytes":MAX_INDEX_KEY_BYTES,
+        "index_block_records":INDEX_BLOCK_RECORDS,"index_block_read_bytes":INDEX_BLOCK_READ_BYTES,
+        "index_merge_keys":MERGE_KEYS,"index_prefix_bytes":KEY_PREFIX_BYTES,
         "max_delta_heads":MAX_DELTA_HEADS,"unicode_version":char::UNICODE_VERSION
     })
+}
+
+pub(super) fn build_index(
+    head: HeadRef,
+    rebuild: bool,
+    blocks: Option<usize>,
+    out: Output,
+) -> Result<()> {
+    let db = Archive::open_existing(out.path)?;
+    let pin = db.with_read_view(|| db.resolve_head_ref(&head))?;
+    let report = match blocks {
+        Some(blocks) => db.index_search_blocks(pin, rebuild, blocks)?,
+        None => db.index_search(pin, rebuild)?,
+    };
+    db.with_read_view(|| {
+        let scope = db.references(Some(pin), "read");
+        let decision = if report.complete {
+            Decision::coverage(report.limited)
+        } else {
+            Decision::Partial(NextAction::ContinueIndex)
+        };
+        out.prepare(scope, &report, decision)
+    })?
+    .send()
 }

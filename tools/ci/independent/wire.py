@@ -2,6 +2,7 @@
 
 import json
 import re
+import zlib
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -81,7 +82,18 @@ def member_bytes(raw, unpacked, maximum):
     if unpacked is None:
         return raw
     require(type(unpacked) is int and len(raw) < unpacked <= maximum, "unpacked member size")
-    result = expanded(raw, unpacked)
+    if raw[:1] == b"\x00":
+        result = expanded(raw[1:], unpacked)
+    elif raw[:1] == b"\x01":
+        decoder = zlib.decompressobj(-15)
+        try:
+            result = decoder.decompress(raw[1:], unpacked + 1)
+        except zlib.error as exc:
+            raise ValueError("invalid deflate member") from exc
+        require(decoder.eof and not decoder.unconsumed_tail and not decoder.unused_data,
+                "expected one complete raw deflate stream")
+    else:
+        raise ValueError("unknown member codec")
     require(len(result) == unpacked, "wrong decoded size")
     return result
 
