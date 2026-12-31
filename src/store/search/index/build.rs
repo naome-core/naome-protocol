@@ -12,6 +12,8 @@ const MAX_STATE_BYTES: usize = 16 * 1024;
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Build {
     position: Option<Id>,
+    /// Attempted terms and links in the next record, before deduplication.
+    offset: usize,
     scanned: bool,
     runs: Vec<Option<Id>>,
     carry: Option<(usize, Id)>,
@@ -35,7 +37,7 @@ fn checksum(db: &Connection, head: Id, state: &[u8]) -> Result<Id> {
         .query_row([head], |row| row.get::<_, [u8; 16]>(0))
         .optional()?;
     Ok(Id::blob(&serde_json::to_vec(&(
-        "search-build-2",
+        "search-build-3",
         head,
         token,
         char::UNICODE_VERSION,
@@ -116,19 +118,26 @@ impl Build {
         !self.scanned && self.carry.is_none() && self.merge.is_none()
     }
 
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
     pub fn scanned(
         &mut self,
         root: Id,
         suffix: Option<UnscannedRecords>,
         previous: Option<RecordCursor>,
+        offset: usize,
     ) -> Result<()> {
         if let Some(suffix) = suffix {
-            let after = suffix
-                .after
-                .filter(|&after| Some(after) != previous)
-                .context(SearchLimit)?;
-            self.position = Some(after.record);
+            ensure!(
+                suffix.after != previous || offset > self.offset,
+                SearchLimit
+            );
+            self.position = suffix.after.map(|cursor| cursor.record);
+            self.offset = offset;
         } else {
+            ensure!(offset == 0, InvalidSearchIndex);
             self.scanned = true;
         }
         self.install(0, root)

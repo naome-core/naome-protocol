@@ -155,37 +155,48 @@ pub(super) fn number_bucket(key: &str) -> &str {
     &key[..key.len().min(KEY_PREFIX_BYTES)]
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("posting run is full")]
+struct RunFull;
+
 #[derive(Default)]
 struct Postings {
     entries: BTreeSet<(Box<str>, Id)>,
     bytes: usize,
+    // A resumed document is decoded again. Its immutable prefix already
+    // belongs to earlier runs, including duplicates and non-posting links.
+    skip: usize,
+    position: usize,
 }
 
 impl Postings {
+    fn skipped(&mut self) -> bool {
+        if self.position >= self.skip {
+            return false;
+        }
+        self.position += 1;
+        true
+    }
+
     fn insert(&mut self, prefix: String, id: Id) -> Result<()> {
+        if self.skipped() {
+            return Ok(());
+        }
         // Hold the owner once in binary until this leaf is written. Repeated
         // terms in one document are one posting.
         let suffix = "1:0:".len() + 2 * id.reference_parts().2.len();
-        let bytes = prefix.len() + suffix;
-        if self.entries.insert((prefix.into_boxed_str(), id)) {
-            self.bytes = self.bytes.checked_add(bytes).context(SearchLimit)?;
-        }
+        let next = self.bytes + prefix.len() + suffix;
+        let row = (prefix.into_boxed_str(), id);
         ensure!(
-            self.bytes <= MAX_INDEX_KEY_BYTES && self.entries.len() <= MAX_INDEX_KEYS,
-            SearchLimit
+            (next <= MAX_INDEX_KEY_BYTES && self.entries.len() < MAX_INDEX_KEYS)
+                || self.entries.contains(&row),
+            RunFull
         );
-        Ok(())
-    }
-
-    fn extend(&mut self, next: Self) -> bool {
-        if self.bytes + next.bytes > MAX_INDEX_KEY_BYTES
-            || self.entries.len() + next.entries.len() > MAX_INDEX_KEYS
-        {
-            return false;
+        if self.entries.insert(row) {
+            self.bytes = next;
         }
-        self.bytes += next.bytes;
-        self.entries.extend(next.entries);
-        true
+        self.position += 1;
+        Ok(())
     }
 
     fn publish(self, tree: &mut Tree<'_>, parent: Option<Id>) -> Result<Id> {
@@ -257,34 +268,36 @@ fn indexed_document(
     id: Id,
     budget: &mut ReadBudget,
     reverse: bool,
-) -> Result<(Postings, bool, bool)> {
-    let mut limited = false;
-    let mut postings = Postings::default();
+    postings: &mut Postings,
+    limited: &mut bool,
+) -> Result<bool> {
     watch(view, id)?;
     let doc = super::available(
         view.read_bounded(id, budget),
-        &mut limited,
+        limited,
         crate::store::InventoryBudgetExceeded,
     )?;
     let Some(doc) = doc else {
-        return Ok((postings, false, limited));
+        return Ok(false);
     };
     postings.document(&doc, id)?;
     // Complete public inventories already have authenticated record backlinks.
     for link in &doc.inputs {
         let target = link.target;
-        if !reverse && target.is_record() {
+        if (!reverse && target.is_record()) || postings.skipped() {
             continue;
         }
         watch(view, target)?;
         let read = view.readable_bounded(target, budget);
-        if super::available(read, &mut limited, crate::store::InventoryBudgetExceeded)?.is_some()
+        if super::available(read, limited, crate::store::InventoryBudgetExceeded)?.is_some()
             && target.is_record()
         {
             postings.insert(format!("r/{target}/"), id)?;
+        } else {
+            postings.position += 1;
         }
     }
-    Ok((postings, true, limited))
+    Ok(true)
 }
 
 // Include tried objects even if an access or content check currently fails.
@@ -438,7 +451,13 @@ impl Archive {
     /// Build or extend the projection. Work committed by a previous call is
     /// reused when the exact head and disclosure state still match.
     pub fn index_search(&self, head: Id, rebuild: bool) -> Result<SearchIndexReport> {
-        self.index_search_blocks(head, rebuild, usize::MAX)
+        let report = self.index_search_blocks(head, rebuild, usize::MAX)?;
+        // The last merge can retire more than one transaction's allowance.
+        // A restart after publication can finish this without rebuilding.
+        while self.exists("SELECT 1 FROM search_retired", [])? {
+            self.with_writer(|| prune(&self.db, PRUNE_PAGES))?;
+        }
+        Ok(report)
     }
 
     /// Advance the private build by at most `blocks` bounded transactions.
@@ -495,9 +514,18 @@ impl Archive {
             if let Some(delta) = self.search_delta(&mut tree, head, reverse).unwrap_or(None) {
                 let prior = self.inventory(delta.base)?;
                 let mut complete = true;
+                let mut offset = 0;
                 for id in delta.records {
                     if !prior.contains(id)?
-                        && !try_index(&view, id, &mut budget, reverse, &mut postings, &mut report)?
+                        && !try_index(
+                            &view,
+                            id,
+                            &mut budget,
+                            reverse,
+                            &mut postings,
+                            &mut report,
+                            &mut offset,
+                        )?
                     {
                         complete = false;
                         break;
@@ -529,8 +557,10 @@ impl Archive {
                 }
                 report.indexed = 0;
                 report.limited = limited;
-                budget = ReadBudget::new(INDEX_BLOCK_READ_BYTES);
-                postings = Postings::default();
+                // Delta work used this block's allowance. Commit the choice
+                // to scan from scratch, then begin under a fresh allowance.
+                Build::default().save(db, head)?;
+                return Ok(report);
             }
         }
         let mut build = checkpoint.unwrap_or_default();
@@ -538,13 +568,22 @@ impl Archive {
         report.limited |= build.limited;
         if build.can_scan() {
             let after = build.cursor(head);
+            let mut offset = build.offset();
             let suffix = view.scan_records(after, INDEX_BLOCK_RECORDS, |id| {
-                try_index(&view, id, &mut budget, reverse, &mut postings, &mut report)
+                try_index(
+                    &view,
+                    id,
+                    &mut budget,
+                    reverse,
+                    &mut postings,
+                    &mut report,
+                    &mut offset,
+                )
             })?;
             let root = postings
                 .publish(&mut tree, None)
                 .context(InvalidSearchIndex)?;
-            build.scanned(root, suffix, after)?;
+            build.scanned(root, suffix, after, offset)?;
             report.records += report.indexed;
             build.records = report.records;
             build.limited = report.limited;
@@ -587,16 +626,20 @@ fn try_index(
     reverse: bool,
     postings: &mut Postings,
     report: &mut SearchIndexReport,
+    offset: &mut usize,
 ) -> Result<bool> {
-    let (keys, indexed, limited) = match indexed_document(view, id, budget, reverse) {
+    postings.position = 0;
+    postings.skip = *offset;
+    let indexed = match indexed_document(view, id, budget, reverse, postings, &mut report.limited) {
         Ok(next) => next,
-        Err(e) if e.is::<crate::store::InventoryBudgetExceeded>() => return Ok(false),
+        Err(e) if e.is::<RunFull>() || e.is::<crate::store::InventoryBudgetExceeded>() => {
+            *offset = postings.position;
+            return Ok(false);
+        }
         Err(e) => return Err(e),
     };
-    if !postings.extend(keys) {
-        return Ok(false);
-    }
+    ensure!(postings.position >= *offset, InvalidSearchIndex);
+    *offset = 0;
     report.indexed += usize::from(indexed);
-    report.limited |= limited;
     Ok(true)
 }

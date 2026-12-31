@@ -88,13 +88,13 @@
       "sha256": "105be83c60b6b5d7cca0d33e81b567bd967deeec52a5d509e88e51bb4105ab1f"
     },
     "search": {
-      "id": "1:1:fa0e657e24a9b7d6c3e117c9c2d00ef04a5617a66df500af1043d84ccd6b2c5a",
+      "id": "1:1:42cc17ac3fbad3d09ebe3c1343855ca42b48afb324ff341ddb5741517a3f43c8",
       "path": "modules/search.json",
       "requires": [
         "archive"
       ],
       "resources": [],
-      "sha256": "5f471207bf66f5c27a865d70d07d10aa2d4631d8d50b874af23a24c7952809b3"
+      "sha256": "5f39355172fe36582caede2f5412bd1d5764f978463a2765962530eef136b8f5"
     }
   },
   "resources": {

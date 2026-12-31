@@ -20,6 +20,78 @@ fn request(filter: Value) -> Result<SearchQuery> {
     Ok(serde_json::from_value(json!({"filter":filter}))?)
 }
 
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "large posting runs are exercised in release CI"
+)]
+fn a_single_document_can_cross_run_boundaries_before_publication() -> Result<()> {
+    use std::fmt::Write as _;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("text.nao");
+    let writer = Archive::open(&path)?;
+    let mut text = String::new();
+    for i in 0..420_000 {
+        write!(&mut text, "reading{i:06} ")?;
+        if i % 997 == 0 {
+            text.push_str("shared shared ");
+        }
+    }
+    let id = record(
+        &writer,
+        Kind::Occurrence,
+        "long",
+        json!({"text":text}),
+        vec![],
+    )?;
+    let head = writer.snapshot_id("fieldwork", Default::default())?;
+    let first = writer.index_search_blocks(head, true, 1)?;
+    assert!(!first.complete && first.records == 0 && first.indexed == 0);
+    drop(writer);
+    let reader = Archive::open(&path)?;
+    let q = request(json!({"text":{"term":"shared"}}))?;
+    let missing = reader.search_indexed(head, &q, None).unwrap_err();
+    assert!(matches!(
+        missing.downcast_ref::<SearchError>(),
+        Some(SearchError::MissingSearchIndex)
+    ));
+    let index = reader.index_search(head, false)?;
+    assert!(index.complete && index.records == 1 && index.indexed == 1);
+    for term in [
+        "reading000000",
+        "reading210000",
+        "reading419999",
+        "shared",
+        "reading420000",
+    ] {
+        let query = request(json!({"text":{"term":term}}))?;
+        let page = reader.search_indexed(head, &query, None)?;
+        assert_eq!(page.candidates, SearchCandidates::Filtered);
+        assert_eq!(
+            page.hits,
+            collect(&reader, head, &unindexed(&query), SearchIndex::Bypassed)?
+        );
+        let expected = if term == "reading420000" {
+            vec![]
+        } else {
+            vec![id]
+        };
+        assert_eq!(
+            page.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let db = rusqlite::Connection::open(path)?;
+    for table in ["search_retired", "search_builds", "search_build_roots"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    Ok(())
+}
+
 fn unindexed(query: &SearchQuery) -> SearchQuery {
     SearchQuery {
         scan: true,
