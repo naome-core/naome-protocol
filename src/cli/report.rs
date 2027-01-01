@@ -114,8 +114,14 @@ impl Decision {
         }
     }
 
-    pub fn impact(trace: &evaluation::Impact) -> Self {
-        if trace.unscanned.is_some() {
+    pub fn impact(report: &evaluation::ImpactReport) -> Self {
+        let trace = &report.trace;
+        if trace.byte_limit_reached {
+            Self::Partial(
+                NextAction::IncreaseByteBudget
+                    .below(report.byte_limit, evaluation::MAX_EVALUATION_BYTE_LIMIT),
+            )
+        } else if trace.unscanned.is_some() {
             Self::Partial(NextAction::IncreaseBudget)
         } else if !trace.frontier.is_empty() {
             Self::Partial(NextAction::InspectFrontier)

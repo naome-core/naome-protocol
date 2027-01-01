@@ -138,6 +138,8 @@ enum InventoryView<'a> {
 pub(crate) struct InventoryReader<'a> {
     pub(crate) archive: &'a Archive,
     view: InventoryView<'a>,
+    // Optional operation-wide allowance for implicit reads, including nested proof walks.
+    read_budget: Option<RefCell<ReadBudget>>,
     head: Id,
     pub(super) tree: RefCell<Tree<'a>>,
     // The pinned roots are immutable. Never cache a permission or a withdrawal decision.
@@ -152,9 +154,15 @@ pub struct InventoryBudgetExceeded;
 /// Only the remaining byte count may cross a horizon boundary.
 #[derive(Default)]
 pub(crate) struct ReadBudget {
-    remaining: Rc<Cell<usize>>,
+    allowance: Rc<Allowance>,
     read_policies: BTreeMap<Id, bool>,
     profile_read: bool,
+}
+
+#[derive(Default)]
+struct Allowance {
+    remaining: Cell<usize>,
+    refused: Cell<bool>,
 }
 
 impl ReadBudget {
@@ -164,29 +172,34 @@ impl ReadBudget {
 
     pub(crate) fn new(remaining: usize) -> Self {
         let quota = Self::default();
-        quota.remaining.set(remaining);
+        quota.allowance.remaining.set(remaining);
         quota
     }
 
     /// Independent verifications share the allowance, never cached authority.
     pub(crate) fn shared_allowance(&self) -> Self {
         Self {
-            remaining: self.remaining.clone(),
+            allowance: self.allowance.clone(),
             read_policies: BTreeMap::new(),
             profile_read: false,
         }
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        self.remaining.get()
+        self.allowance.remaining.get()
+    }
+
+    pub(crate) fn refused(&self) -> bool {
+        self.allowance.refused.get()
     }
 
     pub(crate) fn charge(&self, size: usize) -> Result<()> {
-        self.remaining.set(
-            self.remaining()
-                .checked_sub(size)
-                .context(InventoryBudgetExceeded)?,
-        );
+        let Some(left) = self.remaining().checked_sub(size) else {
+            // Callers may turn read failures into gaps. Remember the cause even then.
+            self.allowance.refused.set(true);
+            return Err(InventoryBudgetExceeded.into());
+        };
+        self.allowance.remaining.set(left);
         Ok(())
     }
 }
@@ -212,10 +225,16 @@ impl<'a> InventoryReader<'a> {
         Self {
             archive,
             view,
+            read_budget: None,
             head,
             tree: RefCell::new(Tree::new(&archive.db)),
             proofs: RefCell::default(),
         }
+    }
+
+    pub(crate) fn with_read_budget(mut self, bytes: &ReadBudget) -> Self {
+        self.read_budget = Some(RefCell::new(bytes.shared_allowance()));
+        self
     }
 
     pub(super) fn manifest(&self) -> &Manifest {
@@ -392,7 +411,8 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(super) fn resolve_for(&self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
-        self.resolve_with(id, AccessUse::Purpose(purpose), None)
+        let mut bytes = self.read_budget.as_ref().map(RefCell::borrow_mut);
+        self.resolve_with(id, AccessUse::Purpose(purpose), bytes.as_deref_mut())
     }
 
     /// Check the exact usage and all enclosing scopes. Budgeted readers
@@ -435,6 +455,11 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn read(&self, id: Id) -> Result<Document> {
+        if let Some(bytes) = &self.read_budget {
+            let mut bytes = bytes.borrow_mut();
+            ensure!(!bytes.refused(), InventoryBudgetExceeded);
+            return self.read_bounded(id, &mut bytes);
+        }
         Archive::read_with(id, |key| Ok(self.resolve(key)?.0))
     }
 
@@ -481,7 +506,8 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
-        self.authorize(id, AccessUse::Purpose("read"), None)
+        let mut bytes = self.read_budget.as_ref().map(RefCell::borrow_mut);
+        self.authorize(id, AccessUse::Purpose("read"), bytes.as_deref_mut())
     }
 
     /// Only the read purpose can reuse a policy decision. Custom purposes

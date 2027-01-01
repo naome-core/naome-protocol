@@ -699,6 +699,24 @@ pub fn generate(
                         if let Fields::Unnamed(f) = &s.fields {
                             return Some(shape(file, &f.unnamed[0].ty));
                         }
+                        if ident == "Impact" {
+                            let mut fields = s.fields.clone();
+                            let Fields::Named(ref mut output) = fields else {
+                                unreachable!()
+                            };
+                            let report = items
+                                .iter()
+                                .find_map(|item| match item {
+                                    Item::Struct(t) if t.ident == "ImpactReport" => Some(&t.fields),
+                                    _ => None,
+                                })
+                                .unwrap();
+                            let mut extra = report.iter();
+                            let trace = extra.next().unwrap();
+                            assert!(options(&trace.attrs).contains_key("flatten"));
+                            output.named.extend(extra.cloned());
+                            return Some(object(file, &fields, false));
+                        }
                         let names = || {
                             s.fields
                                 .iter()

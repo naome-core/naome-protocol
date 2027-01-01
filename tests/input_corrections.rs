@@ -1009,6 +1009,25 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
             .is_some()
     );
     assert!(expected.by_kind["occurrence"].contains(&read));
+    let mut costs = Vec::new();
+    for db in [&a, &offline] {
+        let run = |limit| db.impact_with_limits(s.id()?, notice, 2000, limit, Some(policy));
+        let full = run(naome_protocol::evaluation::default_byte_limit())?;
+        assert_eq!(full.trace, expected);
+        assert!(full.trace.policy_applied);
+        assert_eq!(run(full.bytes_read)?.trace, expected);
+        costs.push(full.bytes_read);
+        for limit in [0, full.bytes_read - 1] {
+            let partial = run(limit)?;
+            assert!(partial.bytes_read <= limit);
+            let trace = partial.trace;
+            assert!(trace.byte_limit_reached && !trace.policy_applied);
+            assert_eq!(trace.frontier, [notice].into());
+            assert!(trace.by_kind.is_empty() && trace.outside_scope.is_empty());
+            assert!(trace.correction_authority.is_none());
+        }
+    }
+    assert!(costs[0] < costs[1]);
     for budget in [0, 1, 16, 1000] {
         assert_eq!(
             offline.impact(s.id()?, notice, budget, None)?,

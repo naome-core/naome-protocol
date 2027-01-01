@@ -17,6 +17,7 @@
         "qualifier": "{\"profile\":\"<program record ID>\",\"selector\":[7,8]}"
       },
       "impact": "Identify the snapshot. Report unresolved objects in frontier and unscanned as null or the first unseen record and preceding cursor. Include reverse uses of selected signatures, even when obtained by lookup. Carry a withdrawal across studies along an explicit import of an affected mapping source or relation endpoint. Local coordinates cannot exclude the imported use. A search result routes review. It does not itself revoke a warrant. Include each signed checker witness under the role of its own named criterion, and each delegated interpretation through the assessor of the selected receipt. When a policy is supplied require both checker grants and a key admitted for the actual role.",
+      "impact_reads": "Retain the request with its full response. Use full IDs for exchange. Report the effective record and walk budget and byte_limit (assessment_limits default_bytes through its byte ceiling, allowing zero). Charge logical member bytes before loading, including the notice, recipient policy, grants, profiles, candidate and fallback reads, linked evidence and selector checks. Share remaining bytes across all paths. Charge repeated loads again. Reuse verified grants and profiles only in their authorized view. Index and inventory navigation, caller name resolution and output formatting are separate. Report bytes_read as the sum charged. policy_applied indicates that the returned analysis used the requested policy, independently of signature admission. If a read would exceed the allowance, set byte_limit_reached, discard all classifications and authority, leave the notice in frontier and return partial with increase_byte_budget or check_limits at the ceiling. Retry the whole request at the same snapshot. A step-limited scan instead retains its unscanned suffix.",
       "notice": "Use action correct-input, one source-version edge and one evidence edge. Admit the input-correction signature for the notice scope against input_correction_keys[scope][source ID]. To compare regions require readable source and evidence and no calibration edge. A Notice coverage object and a source-input text qualifier containing that JSON use the same {profile,selector} shape. A missing or malformed locator cannot establish disjointness.",
       "profiles": "Only admitted programs can establish disjointness. A short name or blob ID is insufficient. Require matching readable program record IDs and unqualified selector-profile links in the notice and citing record. Apply rules.selectors.",
       "propagation": "For the exact immutable version propagate affected and open uses through active premises, derivations and mappings. Any demonstrated overlap means affected, otherwise unresolved applicability means open. Only complete exclusion gives outside. Distinguish shared premises from a correction confined to one alternative. An audit reading the entire source adds that dependency at the audit. An admitted correction with an unresolved comparison cannot be dropped. A signed reassessment under the same policy may establish previous handling only after checking authority at its signed horizon and tracing new premises.",
@@ -35,7 +36,7 @@
       "declared_use": "Supply two parameters of the same type. Supply the use selector as the second operand. A program can destructure two rectangles, require positive widths and heights and test strict intersection on both axes.",
       "exclusion": "For an explicit byte_range on a byte reader under rules.sources.windows only the byte range form can establish disjointness. A separate declaration of the region leaves applicability open. A declaration also cannot exclude a correction when an interpreter, typed byte value or audit uses the whole source, a token expansion must match it in full or a typed copy requires the complete value of its source record. The program and its assumptions determine the meaning of the offsets.",
       "outcome": "True indicates overlap. Only a successful false result establishes disjointness. Missing or different profiles, malformed operands, challenged procedures, incomplete dependencies, missing grants and failed or exhausted computations leave applicability open. Share the step and machine allowances across comparisons for one correction. Impact routing is advisory unless the recipient admits the correction authority. Assessment and current evidence review still require that authority for a correction to block use.",
-      "verification": "For each comparison program bound to a correction, cache the read result or failure by Occurrence ID. On first use check the occurrence graph and evaluate the datum with fresh traversal and calculation step limits as for standalone computation. This only establishes the read. The warrant still checks audits and other policy conditions. Debit verification reads to the shared assessment byte limit. Impact uses assessment_limits.default_bytes and a separate review comparison uses the original query byte limit. A missing proof leaves the comparison open."
+      "verification": "For each comparison program bound to a correction, cache the read result or failure by Occurrence ID. On first use check the occurrence graph and evaluate the datum with fresh traversal and calculation step limits as for standalone computation. This only establishes the read. The warrant still checks audits and other policy conditions. Debit verification reads to the shared assessment byte limit. Impact shares the allowance in rules.correction.impact_reads. A separate review comparison uses the original query byte limit. A missing proof leaves the comparison open."
     }
   },
   "schema": {
@@ -43,11 +44,23 @@
       "Impact": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "$ref": "#/$defs/usize"
+          },
           "by_kind": {
             "additionalProperties": {
               "$ref": "#/$defs/IdSet"
             },
             "type": "object"
+          },
+          "byte_limit": {
+            "$ref": "#/$defs/usize"
+          },
+          "byte_limit_reached": {
+            "type": "boolean"
+          },
+          "bytes_read": {
+            "$ref": "#/$defs/usize"
           },
           "correction_authority": {
             "$ref": "#/$defs/NullableId"
@@ -70,6 +83,9 @@
             },
             "type": "object"
           },
+          "policy_applied": {
+            "type": "boolean"
+          },
           "snapshot": {
             "$ref": "#/$defs/Id"
           },
@@ -85,10 +101,15 @@
           }
         },
         "required": [
+          "policy_applied",
+          "byte_limit_reached",
           "snapshot",
           "notice",
           "by_kind",
-          "frontier"
+          "frontier",
+          "budget",
+          "byte_limit",
+          "bytes_read"
         ],
         "type": "object"
       },

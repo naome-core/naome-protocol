@@ -64,11 +64,17 @@ impl ReadInventory {
     ) -> Result<(Self, IdSet, Option<UnscannedRecords>)> {
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
-        let unscanned = horizon.scan_documents(None, budget, "read", |id, read| {
+        let unscanned = horizon.scan_records(None, budget, |id| {
+            let read = horizon.read(id);
+            if let Err(error) = &read
+                && error.is::<crate::store::InventoryBudgetExceeded>()
+            {
+                return Err(crate::store::InventoryBudgetExceeded.into());
+            }
             if !inventory.record_read(horizon, id, read, None) {
                 frontier.insert(id);
             }
-            Ok(())
+            Ok(true)
         })?;
         Ok((inventory, frontier, unscanned))
     }

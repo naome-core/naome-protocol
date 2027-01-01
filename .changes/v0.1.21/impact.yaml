@@ -1,0 +1,4 @@
+kind: change
+body: Impact reports show the effective limits, logical bytes read and whether the requested policy was applied. A shared byte allowance covers indexed lookups, fallback scans and selector checks. If a read exceeds the allowance, retry the same snapshot with a larger --byte-limit within the supported ceiling. The partial report leaves the notice unresolved.
+custom:
+  area: Correction impact

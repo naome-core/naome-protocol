@@ -51,13 +51,13 @@
       "sha256": "6536d7e29306f2a33d78dad5f29e987d2c34f6484697b98ef6f6ab179d7a77d0"
     },
     "corrections": {
-      "id": "1:1:24d0e4f2d5a6248e05fe526dbf189e63daccda728e81bd88bb729cb5f25bad6b",
+      "id": "1:1:e37fc2149765f45b3c51f0d81356885a1bcb7f30042a996be20a9480c96ae8e3",
       "path": "modules/corrections.json",
       "requires": [
         "science"
       ],
       "resources": [],
-      "sha256": "93f361ebf4ae1caf8c756f0afdee033de5730a5b67d91f6524fd5ebc475e6891"
+      "sha256": "07c644fff0399502df667cfca8d157e98a36a548e68263ff14d8f382d3a32892"
     },
     "encoding": {
       "id": "1:1:fd6fc29c3d9fb091faa0ab2a2ddf058655e9d1924ede47b7dbaf8e8f155f814c",

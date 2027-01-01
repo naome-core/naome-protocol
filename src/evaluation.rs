@@ -41,7 +41,7 @@ use dependency_correction::{
     AdmittedCorrection, CorrectionImpact, DependencyCorrection, admitted_corrections,
     correction_keys,
 };
-pub use impact::Impact;
+pub use impact::{Impact, ImpactReport};
 pub use inventory::{ArgumentGraph, UnscannedRecords};
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 pub use open_tasks::{OpenTaskKey, OpenTasks};

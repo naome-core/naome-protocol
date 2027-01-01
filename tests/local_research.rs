@@ -928,7 +928,41 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let hits = result["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["id"], json!(correction));
-    let impact = cli.run(&["impact", pin, identifier(&hits[0]["id"])])?;
+    let notice = identifier(&hits[0]["id"]);
+    let impact = cli.run(&["impact", pin, notice])?;
+    assert_eq!(impact["policy_applied"], false);
+    assert_eq!(impact["byte_limit_reached"], false);
+    let policy = case.queries[2].policy.to_string();
+    let trace = |steps, bytes| {
+        support::cli::report(&cli.invoke(&[
+            "impact",
+            pin,
+            notice,
+            "--policy",
+            &policy,
+            "--budget",
+            steps,
+            "--byte-limit",
+            bytes,
+        ])?)
+    };
+    let complete = trace("10000", "67108864")?;
+    assert_eq!(complete["data"]["policy_applied"], true);
+    for (steps, bytes, action) in [
+        ("1", "67108864", "increase_budget"),
+        ("10000", "0", "increase_byte_budget"),
+    ] {
+        let partial = trace(steps, bytes)?;
+        assert_eq!(partial["status"], "partial");
+        assert_eq!(partial["next_action"], action);
+        let data = &partial["data"];
+        assert_eq!(data["snapshot"], corrected);
+        assert_eq!(data["notice"], notice);
+        assert_eq!(data["policy_applied"], false);
+        assert_eq!(data["budget"], steps.parse::<usize>()?);
+        assert_eq!(data["byte_limit"], bytes.parse::<usize>()?);
+        assert_eq!(data["byte_limit_reached"], bytes == "0");
+    }
     assert!(
         impact["by_kind"]["assessment"]
             .as_array()
