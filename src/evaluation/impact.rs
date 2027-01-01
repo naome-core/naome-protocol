@@ -108,7 +108,9 @@ impl InventoryReader<'_> {
         let mut inventory = ReadInventory::default();
         let read = |inventory: &mut ReadInventory, ids: &IdSet| {
             ids.iter().all(|&id| {
-                !id.is_record() || inventory.documents.contains_key(&id) || inventory.read(self, id)
+                !id.is_record()
+                    || inventory.documents.contains_key(&id)
+                    || inventory.read_for_impact(self, id).is_ok()
             })
         };
         if !read(&mut inventory, &route.dependents) {
@@ -236,11 +238,10 @@ impl InventoryReader<'_> {
         };
         // A mixed notice has two independent routes. Limits on a calibration use
         // do not narrow an explicit challenge, and a target cannot widen the calibration.
-        let recorded = selected_policy
+        let grants = selected_policy
             .as_ref()
-            .and_then(|p| crate::science::Grants::read(p).ok())
-            .map(|grants| RecordedUses::resolve(docs, docs.keys().copied(), grants, budget))
-            .unwrap_or_default();
+            .and_then(|p| crate::science::Grants::read(p).ok());
+        let recorded = RecordedUses::resolve(docs, docs.iter(), grants, budget);
         let calibration = n
             .optional("calibration")
             .ok()

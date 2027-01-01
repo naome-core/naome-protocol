@@ -520,6 +520,16 @@ fn profiles_share_correction_gates_and_preserve_historical_replay() -> Result<()
             ],
         ),
         (
+            "survey transects",
+            &["east", "west"][..],
+            [
+                json!(["span", "east", 30, 35]),
+                json!(["union", "east", 29, 30, 34, 36]),
+                json!(["span", "east", 22, 30]),
+                json!(["span", "west", 31, 32]),
+            ],
+        ),
+        (
             "axial events",
             &["sample-clock-1", "unrelated-clock"][..],
             [
@@ -1729,5 +1739,88 @@ fn the_steps_for_all_uses_of_a_correction_share_one_bound() -> Result<()> {
             assert_eq!(uses, (steps - 4) / 5);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn audit_only_links_preserve_access_without_reopening_independent_readings() -> Result<()> {
+    let db = Archive::memory()?;
+    let study = Study { archive: &db };
+    let key = fixture::public_key(ISSUER);
+    let policy = study.policy(json!({"keys":{"data-origin":[key],"notice":[key]}}))?;
+    let claim = study.threshold(200)?;
+    let old = db.blob(b"earlier instrument", Id::blob(PUBLIC))?.id;
+    let new = db.blob(b"independent instrument", Id::blob(PUBLIC))?.id;
+    let mut cases = vec![];
+    for role in ["previous-version", "previous-result", "correction"] {
+        for active in [false, true] {
+            let mut links = vec![link(role, old)];
+            if active {
+                links.push(link("premise", old));
+            }
+            let query = study.query(claim, policy, link("source-input", new), 250, links)?;
+            cases.push((role, active, query));
+        }
+    }
+    let before = db.snapshot("two instruments", Default::default())?;
+    let mut receipts = vec![];
+    for (_, _, query) in &cases {
+        let result = assess(&db, &before, query)?;
+        assert_eq!(result.result, Some(Standing::Supported));
+        assert!(result.dependencies.contains(&old));
+        receipts.push(deposit_receipt(&db, &before, query, &result)?);
+    }
+    let notice = study.record(
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"earlier instrument recalled"}),
+        vec![link("target", old)],
+    )?;
+    sign(&db, notice, SCOPE, "notice", ISSUER)?;
+    let after = db.snapshot("recall", [before.id()?].into())?;
+    let impact = db.impact(&after, notice, 1000, Some(policy))?;
+    let peer = Archive::memory()?;
+    let pin = peer.merge_head(&db, after.id()?)?;
+    assert_eq!(peer.impact(pin, notice, 1000, Some(policy))?, impact);
+    assert_eq!(
+        peer.impact(pin, notice, 1000, None)?.by_kind,
+        impact.by_kind
+    );
+    for ((role, active, query), receipt) in cases.iter().zip(receipts) {
+        let current = assess(&db, &after, query)?;
+        assert_eq!(
+            current.applicable_notices.contains(&notice),
+            *active,
+            "{role}"
+        );
+        assert_eq!(
+            current.result,
+            Some(if *active {
+                Standing::Unresolved
+            } else {
+                Standing::Supported
+            })
+        );
+        support::assert_impact(&impact, "argument", query.arguments[0], *active);
+        support::assert_impact(&impact, "assessment", receipt, *active);
+        assert!(peer.replay_assessment(&after, receipt)?.matches);
+        let review = review_request(
+            before.id()?,
+            pin,
+            policy,
+            vec![review_case(new, receipt, "first")],
+        );
+        if *active {
+            assert_rejected(
+                &peer.review_evidence(&review)?.rows[0],
+                RejectionCode::ReassessmentRequired,
+            );
+        } else {
+            assert_verified(&peer, &review, &[receipt])?;
+        }
+    }
+    peer.withdraw(old)?;
+    let unavailable = assess(&peer, &after, &cases[0].2)?;
+    assert!(unavailable.frontier.contains(&old));
+    assert_ne!(unavailable.result, Some(Standing::Supported));
     Ok(())
 }

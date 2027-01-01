@@ -282,6 +282,13 @@ impl Document {
                 && edge.qualifier.is_empty()
     }
 
+    pub(crate) fn audit_inputs(&self) -> impl Iterator<Item = Id> {
+        self.inputs
+            .iter()
+            .filter(|edge| audit_role(&edge.role))
+            .map(|edge| edge.target)
+    }
+
     pub(crate) fn has_history(&self) -> bool {
         self.inputs.iter().any(|edge| self.historical(edge))
     }
@@ -289,12 +296,18 @@ impl Document {
     /// Comparison history still constrains access. It cannot alone make a
     /// previous use current. Keep recorded dependencies and required notices.
     pub(crate) fn active_links(&self) -> impl Iterator<Item = &Link> {
-        self.inputs.iter().filter(|edge| !self.historical(edge))
+        self.inputs
+            .iter()
+            .filter(|edge| self.active_role(&edge.role))
     }
 
-    /// Previous-version is always an audit role, even outside definition history.
+    pub(crate) fn active_role(&self, role: &str) -> bool {
+        !audit_role(role) && !self.receipt_history(role)
+    }
+
+    /// Keep receipt context for challenges, but use the original links for source selectors.
     pub(crate) fn is_premise(&self, role: &str) -> bool {
-        !audit_role(role) && !self.receipt_history(role) && !self.receipt_context(role)
+        self.active_role(role) && !self.receipt_context(role)
     }
 
     pub(crate) fn links(&self, role: &str) -> impl Iterator<Item = &Link> {
