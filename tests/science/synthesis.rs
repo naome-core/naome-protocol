@@ -1,7 +1,7 @@
 use super::*;
-use ed25519_dalek::SigningKey;
+use naome_protocol::profile::SigningKey;
 use naome_protocol::{
-    profile::{PUBLIC, PublicKey, attest},
+    profile::{PUBLIC, attest},
     review::{Case, RejectionCode, ReviewRequest, ReviewStanding},
     science::Permissions,
 };
@@ -44,7 +44,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         json!({"predicate":"above-threshold"}),
         vec![link("science-rule", rule)],
     )?;
-    let key = SigningKey::from_bytes(&[7; 32]);
+    let key = SigningKey::from_seed([7; 32]);
     let sign = |id, role| {
         study
             .db
@@ -98,7 +98,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
             ..Default::default()
         }
         .document("learner", &study.selected(Some(predecessor)))?;
-        let trusted = PublicKey::from(key.verifying_key());
+        let trusted = key.verifying_key();
         policy.fields.insert(
             "keys".into(),
             json!({"data-origin":[trusted],"notice":[trusted]}),
@@ -218,7 +218,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
 
     // Neither individual argument uses the aggregation method or series.
     // Their exact versions are active premises of the synthesis alone.
-    let trusted = PublicKey::from(key.verifying_key());
+    let trusted = key.verifying_key();
     let mut revised = study.db.read(&horizon, policy, "read")?;
     revised.fields.insert(
         "input_correction_keys".into(),

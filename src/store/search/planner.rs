@@ -1,6 +1,8 @@
 //! Produce a bounded superset in record order. Every candidate still goes
 //! through the same inventory reader and predicate evaluator as a full scan.
-use super::{Batch, Direction, FieldTest, Filter, Search, SearchError, TextTest, index};
+use super::{
+    Batch, Direction, FieldTest, Filter, Search, SearchCandidates, SearchError, TextTest, index,
+};
 use crate::wire::Id;
 use anyhow::{Context, Result};
 
@@ -84,7 +86,10 @@ struct Probe {
 
 impl Search<'_, '_> {
     /// None requires an inventory scan. Invalid pages are never empty postings.
-    pub(super) fn plan(&mut self, after: Option<Id>) -> Result<Option<(index::Root, Batch)>> {
+    pub(super) fn plan(
+        &mut self,
+        after: Option<Id>,
+    ) -> Result<Option<(index::Root, SearchCandidates, Batch)>> {
         let query = self.query;
         let head = self.page.head;
         let Some(root) = index::Root::load(&mut self.tree, head, self.backlinks.is_none())? else {
@@ -104,7 +109,7 @@ impl Search<'_, '_> {
             && batch.as_ref().is_none_or(|b| b.more || b.ids.len() > 64)
         {
             if head == since {
-                return Ok(Some((root, Batch::default())));
+                return Ok(Some((root, SearchCandidates::Filtered, Batch::default())));
             }
             // Only a complete, unrestricted physical ancestor justifies
             // skipping existing members. Still compare each proposed change
@@ -118,8 +123,14 @@ impl Search<'_, '_> {
                 batch = Batch::intersect(batch, Some(Batch::sorted(ids, limit)));
             }
         }
-        let batch = batch.map_or_else(|| self.posting(probe, "d/"), Ok)?;
-        Ok(Some((root, batch)))
+        Ok(Some(match batch {
+            Some(batch) => (root, SearchCandidates::Filtered, batch),
+            None => (
+                root,
+                SearchCandidates::AllDocuments,
+                self.posting(probe, "d/")?,
+            ),
+        }))
     }
 
     pub(super) fn owners(
@@ -170,16 +181,11 @@ impl Search<'_, '_> {
             let key = index::word_key(&words[0]);
             return self.range(probe, &key, &format!("{key}~"));
         }
-        let mut exact = |key: String| self.posting(probe, &key).map(Some);
-        if matches!(test, TextTest::Phrase(_)) && words.len() > 1 {
-            Batch::all(
-                words
-                    .windows(2)
-                    .map(|w| exact(index::pair_key(&w[0], &w[1]))),
-            )
-        } else {
-            Batch::all(words.iter().map(|w| exact(index::word_key(w) + "/")))
-        }
+        // Original strings still establish adjacency and field boundaries.
+        Batch::all(words.iter().map(|word| {
+            self.posting(probe, &(index::word_key(word) + "/"))
+                .map(Some)
+        }))
     }
 
     fn listed(&mut self, probe: Probe, id: Id) -> Result<bool> {

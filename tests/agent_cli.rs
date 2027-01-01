@@ -340,7 +340,7 @@ fn discovery_distinguishes_filtered_records_from_unreadable_inputs() -> Result<(
     assert_eq!(filtered["status"], "complete");
     assert_eq!(filtered["data"]["ids"], json!([]));
     assert_eq!(filtered["data"]["examined"], 1);
-    assert_eq!(filtered["data"]["excluded"], 0);
+    assert_eq!(filtered["data"]["limited"], false);
 
     let missing = naome_protocol::wire::Id::blob(b"missing grant").to_string();
     let private = run(&["put", "question", "--access", &missing])?;
@@ -350,8 +350,8 @@ fn discovery_distinguishes_filtered_records_from_unreadable_inputs() -> Result<(
     assert_eq!(limited["next_action"], "obtain_readable_input");
     assert_eq!(limited["effect"], "none");
     assert_eq!(limited["data"]["ids"], json!([]));
-    assert_eq!(limited["data"]["examined"], 2);
-    assert_eq!(limited["data"]["excluded"], 1);
+    assert_eq!(limited["data"]["examined"], 1);
+    assert_eq!(limited["data"]["limited"], true);
     assert!(limited["data"]["after"].is_null() && limited.get("resume").is_none());
     assert!(
         !limited

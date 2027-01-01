@@ -1,6 +1,6 @@
 use naome_protocol::{
     kit,
-    profile::{Document, verify_attestation},
+    profile::Document,
     specification,
     wire::{Id, Term},
 };
@@ -66,19 +66,67 @@ fn public_contract_vectors() -> anyhow::Result<()> {
 
 #[test]
 fn published_signature_binds_the_original_and_its_role() -> anyhow::Result<()> {
+    use naome_protocol::profile::{SignatureKind, SigningKey, attest, verify_attestation};
     let spec = specification::resolve(None)?;
+    // OpenSSL 3.6 pkeyutl -sign -rawin -pkeyopt deterministic:1, synthetic seed.
     let case = &spec["vectors"]["attestation"];
+    let key = SigningKey::from_seed(hex::FromHex::from_hex(case["seed"].as_str().unwrap())?);
+    let doc: Document = serde_json::from_value(case["document"].clone())?;
+    let target = doc.one("signed-original")?;
+    let access = serde_json::from_value(case["access"].clone())?;
+    let generated = attest(target, &doc.scope, "assessor", "research-policy", &key)?;
+    assert_eq!(
+        generated.encode(access)?.encode(),
+        doc.encode(access)?.encode()
+    );
+    assert_eq!(
+        Id::record(&doc.encode(access)?.encode()).to_string(),
+        case["id"]
+    );
+    assert_eq!(doc.verify_archived_signature()?, SignatureKind::MlDsa44V1);
+    let trusted = [key.verifying_key()].into();
+    let check = |d: &Document, role| {
+        verify_attestation(d, target, &doc.scope, role, "research-policy", &trusted)
+    };
+    check(&doc, "assessor")?;
+    assert!(check(&doc, "notice").is_err());
+    for (field, value) in [
+        ("scheme", "Ed25519"),
+        ("scheme", "ML-DSA-44-v2"),
+        ("signature", "00"),
+    ] {
+        let mut wrong = doc.clone();
+        wrong.fields.insert(field.into(), value.into());
+        assert!(check(&wrong, "assessor").is_err());
+        assert!(wrong.verify_archived_signature().is_err());
+    }
+    let mut altered = doc.clone();
+    let mut sig = hex::decode(doc.field::<&str>("signature")?)?;
+    sig[0] ^= 1;
+    altered
+        .fields
+        .insert("signature".into(), hex::encode(sig).into());
+    assert!(check(&altered, "assessor").is_err());
+    Ok(())
+}
+
+#[test]
+fn historical_signature_still_binds_the_original_and_its_role() -> anyhow::Result<()> {
+    let spec = specification::resolve(None)?;
+    let case = &spec["vectors"]["historical_attestation"];
     let doc: Document = serde_json::from_value(case["document"].clone())?;
     let record = doc.encode(serde_json::from_value(case["access"].clone())?)?;
     assert_eq!(case["id"], Id::record(&record.encode()).to_string());
     let target = doc.one("signed-original")?;
-    let trusted = [doc.subject.parse()?].into();
-    let check =
-        |role| verify_attestation(&doc, target, &doc.scope, role, "research-policy", &trusted);
-    check("assessor")?;
-    assert!(check("notice").is_err());
+    assert_eq!(
+        doc.verify_archived_signature()?,
+        naome_protocol::profile::SignatureKind::HistoricalEd25519
+    );
+    let mut wrong = doc.clone();
+    wrong.fields.insert("role".into(), "notice".into());
+    assert!(wrong.verify_archived_signature().is_err());
     // Reconstruct the signed bytes from the published template without the protocol signer.
-    let mut message = spec["rules"]["attestation"]["signed_array"].clone();
+    let mut message = spec["rules"]["attestation"]["historical_signed_array"].clone();
     for item in message.as_array_mut().unwrap() {
         *item = match item.as_str().unwrap() {
             "$target" => target.to_string().into(),

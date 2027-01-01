@@ -1,0 +1,5 @@
+New attestations use deterministic ML-DSA-44 signatures. Historical Ed25519 signatures remain verifiable for archive integrity. Current evaluations require policies without historical signing keys.
+
+Agents can build a search index directly at a selected snapshot, resume interrupted imports and verify chosen evidence in pages. The archive keeps the original bytes and occurrence history independently of local search data.
+
+Version 0.1.20 changes the SQLite schema. Keep v0.1.19 files and their matching reader. This version rejects older files without modifying them.

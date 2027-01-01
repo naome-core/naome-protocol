@@ -1,0 +1,5 @@
+kind: upgrade
+body: New attestations use deterministic ML-DSA-44-v1 signatures. Archive admission still checks historical Ed25519 signatures without granting current authority, proving a signing time or changing original bytes. The evaluator rejects policies containing historical authority keys so an old correction cannot silently lose its effect.
+custom:
+  area: Research signatures
+  action: Preserve existing archives and receipts. Generate fresh keys with nao keygen, independently distribute the new public keys and publish new policies. Replace Ed25519 signing keys in Rust with profile::SigningKey. Use Document::verify_archived_signature for historical integrity only. Do not reuse old seeds or overwrite earlier evidence.

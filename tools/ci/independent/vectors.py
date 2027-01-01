@@ -1,6 +1,7 @@
 """Public carrier vectors and small boundary tests independent of all study data."""
 
 import re
+import zlib
 from hashlib import sha256
 
 from custody import Archive, entry, manifest
@@ -68,12 +69,22 @@ def verify(p):
         key = f"1:{kind}:" + "ff00" * 16
         stored = bytes([kind]) + b"\xff\x00" * 16
         require(catalog(key) == stored and catalog_id(stored) == key, "catalog ID")
-        coded = b"\xff\xff\xff" + stored
+        coded = b"\x00\xff\xff\xff" + stored
         require(member_bytes(coded, 69, 69) == b"\xff" + key.encode(), "packed bytes")
         require(member_bytes(coded, None, 69) == coded, "raw bytes")
         for size in (0, 1, 68, 70):
             rejects(member_bytes, coded, size, 70)
         rejects(member_bytes, coded, 69, 68)
+        rejects(member_bytes, coded[1:], 69, 69)
+    original = b"repeated field\x00\xff" * 2048
+    n = len(original)
+    compressed = b"\x01" + zlib.compress(original, wbits=-15)
+    require(member_bytes(compressed, n, n) == original, "raw deflate member")
+    for data in (b"", b"\x02" + compressed[1:], compressed[:-1], compressed + b"\x00",
+                 compressed + compressed[1:], b"\x01" + zlib.compress(original)):
+        rejects(member_bytes, data, n, n)
+    for size in (n - 1, n + 1):
+        rejects(member_bytes, compressed, size, n + 1)
     chunks = [b"a", b"bcd", b"a"]
     objects = {identifier(data): data for data in chunks}
     descriptor = p.document(p.write(payload("text/plain", chunks)))

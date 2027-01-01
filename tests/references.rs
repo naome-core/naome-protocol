@@ -498,8 +498,8 @@ fn one_policy_across_readers_stays_bound_to_the_usage_and_horizon() -> Result<()
     let check = |purpose: &str, allowed: bool| -> Result<()> {
         let refs = db.references(Some(head), purpose);
         let page = db.search_records(&view, &all, purpose, 10, None)?;
-        assert_eq!(page.examined, 1);
-        assert_eq!(page.excluded, usize::from(!allowed));
+        assert_eq!(page.examined, usize::from(allowed));
+        assert_eq!(page.limited, !allowed);
         assert_eq!(page.ids, if allowed { vec![id] } else { vec![] });
         for read in [db.read(&view, id, purpose), db.read(head, id, purpose)] {
             if allowed {

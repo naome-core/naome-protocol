@@ -314,8 +314,8 @@ fn structural_search_uses_the_same_exact_numbers_with_consumer_features() -> Res
     let snapshot = db.head(pin)?;
     let records = db.search_records(&snapshot, &decoded.filter, "read", 1, None)?;
     assert_eq!(
-        (records.ids, records.excluded, records.after),
-        (vec![id], 0, None)
+        (records.ids, records.limited, records.after),
+        (vec![id], false, None)
     );
     decoded.scan = true;
     let direct = db.search(pin, &decoded, None)?;

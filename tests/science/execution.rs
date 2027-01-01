@@ -8,7 +8,7 @@ use naome_protocol::{
 use std::collections::BTreeMap;
 
 fn key(seed: u8) -> PublicKey {
-    fixture::fixture_key(seed).verifying_key().into()
+    fixture::fixture_key(seed).verifying_key()
 }
 
 fn signed(db: &Archive, id: Id, role: &str, seed: u8) -> Result<Id> {

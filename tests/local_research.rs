@@ -679,9 +679,22 @@ fn notice_exclusion_requires_the_advertised_scope_on_both_paths() -> Result<()> 
     let original = cli.run(&["snapshot", "source"])?;
     let head = identifier(&original);
     let key = cli.run(&["keygen", "witness"])?;
+    assert_eq!(identifier(&key).len(), 2624);
+    let file = fs::read(root.join("witness"))?;
+    assert_eq!(file.len(), 45);
+    assert!(file.starts_with(b"ML-DSA-44-v1\0"));
+    fs::write(root.join("legacy"), [42; 32])?;
+    cli.reject(
+        &["sign", head, id, "legacy", role, scope],
+        "invalid_signing_seed",
+    )?;
     let code = "invalid_attestation_scope";
     cli.reject(&["sign", head, id, "witness", role, "other"], code)?;
     let signed = cli.run(&["sign", head, id, "witness", role, scope])?;
+    assert_eq!(
+        signed,
+        cli.run(&["sign", head, id, "witness", role, scope])?
+    );
     let sealed = cli.run(&["snapshot", "--continue"])?;
     let (at, proof, key) = (identifier(&sealed), identifier(&signed), identifier(&key));
     cli.reject(&["verify", at, proof, id, role, "other", key], code)?;
@@ -1050,13 +1063,14 @@ fn coverage_distinguishes_the_same_frontier_and_mixed_causes_without_changing_re
 -> Result<()> {
     let (archive, case) = support::seeded()?;
     let mut query = case.queries[2].clone();
-    query.byte_limit = 128 * 1024;
+    // Include ML-DSA witnesses while excluding the oversized trace.
+    query.byte_limit = 256 * 1024;
     let large = fixture::put(
         &archive,
         Kind::Occurrence,
         "long trace",
         "trial",
-        json!({"trace": "x".repeat(256 * 1024)}),
+        json!({"trace": "x".repeat(2 * query.byte_limit)}),
         vec![],
     )?;
     let other = fixture::put(
@@ -1206,14 +1220,15 @@ fn reassessment_overrides_only_requested_limits_and_replays_every_generation() -
     let case = fixture::seed(&archive)?;
     let mut query = case.queries[2].clone();
     query.budget = 1;
-    query.byte_limit = 128 * 1024;
+    // Include ML-DSA witnesses while excluding the oversized trace.
+    query.byte_limit = 256 * 1024;
     let (first, original) = archive.assess_and_deposit(case.s0, &query)?;
     let large = fixture::put(
         &archive,
         Kind::Occurrence,
         "additional trace",
         "trial",
-        json!({"trace": "x".repeat(256 * 1024)}),
+        json!({"trace": "x".repeat(2 * query.byte_limit)}),
         vec![],
     )?;
     let head = archive
@@ -2835,7 +2850,10 @@ fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Resul
     cli.run(&["init"])?;
 
     for change in [
-        "ALTER TABLE objects DROP COLUMN unpacked",
+        "DROP TRIGGER search_revoke; ALTER TABLE objects DROP COLUMN unpacked",
+        "DROP TABLE custody_imports",
+        "DROP TABLE search_builds",
+        "DROP TRIGGER search_invalidate",
         "DROP TABLE custody_pages;
          CREATE TABLE custody_pages(id BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL)",
         "DROP TABLE search_pages;

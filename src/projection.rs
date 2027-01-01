@@ -1,9 +1,7 @@
 use crate::prelude::*;
 use crate::{
     evaluation::{Query, RebuiltReceipt, Receipt, ReceiptBranch, Status, default_byte_limit},
-    profile::{
-        FieldPart, MAX_JSON_DEPTH, PROFILE_ID, PUBLIC, PublicKey, RESEARCH_POLICY, attest, link,
-    },
+    profile::{FieldPart, MAX_JSON_DEPTH, PROFILE_ID, PUBLIC, RESEARCH_POLICY, attest, link},
     science::Comparison,
     store::{Archive, ArchiveError, InventoryReader, ObjectAvailability, ReadBudget, Snapshot},
 };
@@ -352,7 +350,7 @@ impl Archive {
         &self,
         s: &Snapshot,
         receipt: Id,
-        key: &ed25519_dalek::SigningKey,
+        key: &crate::profile::SigningKey,
         access: Id,
         selection: Option<&DisclosureSelection>,
     ) -> Result<Projection> {
@@ -363,7 +361,7 @@ impl Archive {
         &self,
         s: &Snapshot,
         receipt: Id,
-        key: &ed25519_dalek::SigningKey,
+        key: &crate::profile::SigningKey,
         access: Id,
         selection: Option<&DisclosureSelection>,
     ) -> Result<Projection> {
@@ -414,7 +412,7 @@ impl Archive {
             &attest(projection, &doc.scope, role, RESEARCH_POLICY, key)?,
             access,
         )?;
-        let signer = PublicKey::from(key.verifying_key()).to_string();
+        let signer = key.verifying_key().to_string();
         let (queries, mut mapping_fields) = if let Some(selection) = selection {
             (
                 vec![],

@@ -208,7 +208,7 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
     let local = Filter::Not(Box::new(Filter::Id(allowed)));
     let denied_only = db.search_records(&view, &local, "audit", 7, None)?;
     assert!(denied_only.ids.is_empty());
-    assert_eq!((denied_only.examined, denied_only.excluded), (2, 1));
+    assert_eq!((denied_only.examined, denied_only.limited), (1, true));
     let other = db.search_records(view.id()?, &local, "read", 7, None)?;
     assert_eq!(other.ids, [denied]);
     let head = view.id()?;
@@ -233,10 +233,9 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
     )?;
     let peer = Archive::open_for_read(&file)?;
     assert!(peer.read(head, allowed, "audit").is_err());
-    assert_eq!(
+    assert!(
         peer.search_records(head, &Filter::All(vec![]), "audit", 7, None)?
-            .excluded,
-        2
+            .limited
     );
     Ok(())
 }

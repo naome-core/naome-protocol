@@ -1,11 +1,11 @@
 //! Content-bound classifications for the notice search in a partial archive.
 
 use crate::prelude::*;
+use crate::profile::SigningKey;
 use crate::{
     profile::{PUBLIC, PublicKey, RESEARCH_POLICY, attest},
     store::{Archive, InventoryReader, Snapshot},
 };
-use ed25519_dalek::SigningKey;
 
 pub(crate) const SCOPE: &str = "notice-coverage";
 pub(crate) const ROLE: &str = "notice-search-exclusion";

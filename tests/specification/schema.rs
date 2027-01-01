@@ -460,7 +460,7 @@ pub fn generate(
     let mut owners = BTreeMap::new();
     let mut defs = json!({
         "Id":{"type":"string","pattern":"^1:[01]:[0-9a-f]{64}$"},
-        "PublicKey":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+        "PublicKey":{"type":"string","pattern":format!("^[0-9a-f]{{{}}}$", 2 * naome_protocol::profile::PublicKey::BYTE_LEN)},
         "Hex":{"type":"string","pattern":"^([0-9a-f]{2})*$"},
         "Kind":{"enum":kinds.values().collect::<Vec<_>>()},
         "Fraction":{"oneOf":[{"type":"number"},{"type":"array","minItems":2,"items":false,"prefixItems":[reference("i128"),{"$ref":"#/$defs/i128","minimum":1}]}]},
@@ -494,7 +494,7 @@ pub fn generate(
         (
             "search",
             "store/search",
-            "SearchError SearchIndex SearchStop SearchHit SearchPage LinkWitness",
+            "SearchError SearchIndex SearchCandidates SearchStop SearchHit SearchPage LinkWitness",
         ),
         (
             "cli",
@@ -514,7 +514,12 @@ pub fn generate(
         (
             "cli",
             "cli/custody",
-            "Input Locator StreamCapture StreamProgress",
+            "Input Locator StreamCapture StreamProgress VerificationRequest",
+        ),
+        (
+            "cli",
+            "cli/custody/import",
+            "ImportProgress ImportFrame ImportOutcome QuarantineReason",
         ),
         ("cli", "cli/report", "Completion"),
         ("cli", "kit", "VectorResult Kit"),
@@ -546,8 +551,17 @@ pub fn generate(
             "SuiteLimit SuiteDocument SuiteFailure",
         ),
         ("archive", "store/custody/tree", "Page"),
-        ("archive", "store/custody", "Member Head Position"),
-        ("archive", "store/inventory", "Manifest"),
+        (
+            "archive",
+            "store/custody",
+            "Member Head Position ImportBatchReport",
+        ),
+        ("archive", "store/inventory", "Manifest MemberPage"),
+        (
+            "archive",
+            "store/custody/verify",
+            "VerificationPage VerificationPosition VerifiedMember",
+        ),
         (
             "archive",
             "store/portable",
@@ -778,6 +792,8 @@ pub fn generate(
     defs["GradeReport"] = report;
     owners.insert("SearchCursor", "search");
     defs["SearchCursor"] = json!({"type":"string","pattern":"^s[A-Za-z0-9_-]{88}$"});
+    owners.insert("MemberCursor", "archive");
+    defs["MemberCursor"] = json!({"type":"string","pattern":"^m[A-Za-z0-9_-]{88}$"});
     let limits = &caps["search"];
     for (name, maximum) in [
         ("budget", "max_steps"),
@@ -805,6 +821,14 @@ pub fn generate(
     ]);
     defs["SearchPage"]["properties"]["hits"]["maxItems"] = limits["max_hits"].clone();
     let archive = &caps["archive"];
+    let custody = &archive["custody"];
+    let members = &mut defs["VerificationRequest"]["properties"]["members"];
+    members["minItems"] = json!(1);
+    members["maxItems"] = custody["verify_request"].clone();
+    defs["MemberPage"]["properties"]["ids"]["maxItems"] = custody["inventory_page"].clone();
+    for key in ["verified", "unavailable"] {
+        defs["VerificationPage"]["properties"][key]["maxItems"] = custody["verify_page"].clone();
+    }
     for (name, key) in [("Manifest", "parents"), ("Head", "origins")] {
         defs[name]["properties"][key]["maxItems"] = archive["parents"].clone();
     }

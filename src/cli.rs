@@ -17,6 +17,7 @@ pub use error::error_report;
 use report::{Decision, Output};
 
 use crate::prelude::*;
+use crate::profile::SigningKey;
 use crate::{
     conformance::SuiteDirectory,
     evaluation, kit,
@@ -25,7 +26,6 @@ use crate::{
     wire::{MAX_BYTES, Record},
 };
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use ed25519_dalek::SigningKey;
 use serde::de::DeserializeOwned;
 use std::{
     fs::File,
@@ -381,18 +381,25 @@ enum ArchiveCommand {
     /// {"link":{"direction":"out","role":"method","filter":{"subject":"control"}}}.
     /// Use index for repeated searches. Check limited and follow resume even on empty pages.
     /// Pass data.head and a hit's id to show. Use --full-ids for durable references.
-    /// For --inventory COUNT omit QUERY, optionally supply --filter FILE and sum excluded across all pages.
+    /// For --inventory COUNT omit QUERY, optionally supply --filter FILE and retain limited from every page.
     #[command(add = Contract::read("SearchPage").when("inventory", Contract::read("RecordPage")))]
     Search(search::SearchArguments),
     /// Build or extend a local index of readable records for repeated searches.
-    #[command(add = Contract::write(Effect::Indexed, "SearchIndexReport"))]
+    #[command(add = Contract::write(Effect::Indexed, "SearchIndexReport")
+        .when("drop", Contract::write(Effect::IndexDropped, "Id")))]
     Index {
         /// Full snapshot ID, unique digest prefix, @ or @SOURCE.
         #[arg(long, default_value = "@")]
         head: HeadRef,
-        /// Discard incremental work and regenerate every posting for the selected snapshot.
+        /// Regenerate postings from the selected snapshot without using predecessor indexes.
         #[arg(long)]
         rebuild: bool,
+        /// Stop after this many index blocks. Repeat with the returned full head to resume.
+        #[arg(long, add = Quantity("blocks", Some(1), None))]
+        blocks: Option<usize>,
+        /// Remove the published index and any build checkpoint at this exact snapshot.
+        #[arg(long, conflicts_with_all = ["rebuild", "blocks"])]
+        drop: bool,
     },
     /// List snapshots, branch parents and current record visibility in ID order.
     ///
@@ -600,7 +607,7 @@ enum ArchiveCommand {
         #[arg(add = FileRole::Json { schema: "ReviewRequest" })]
         request: PathBuf,
     },
-    /// Create an Ed25519 signing seed in a new private file.
+    /// Create a private ML-DSA-44-v1 file (ASCII scheme, NUL, 32 fresh seed bytes).
     #[command(add = Contract::new(
         ArchiveAccess::None, Effect::FilePublished, Retry::InspectOutput, "PublicKey"
     ))]
@@ -622,9 +629,9 @@ enum ArchiveCommand {
         #[arg(add = ByteRange::NONEMPTY)]
         scope: String,
     },
-    /// Verify detached attestation bytes under an explicit trusted public key.
+    /// Verify a current ML-DSA-44-v1 attestation under an explicitly trusted public key.
     #[command(
-        long_about = "Verify detached attestation bytes under an explicit trusted public key. For a notice-search-exclusion attestation, the target must be in the selected inventory and its bytes may be unavailable."
+        long_about = "Verify a current ML-DSA-44-v1 attestation under an explicitly trusted public key. For a notice-search-exclusion attestation, the target must be in the selected inventory and its bytes may be unavailable."
     )]
     #[command(add = Contract::read("Empty"))]
     Verify {
@@ -687,11 +694,16 @@ fn notice_exclusion(role: &str, scope: &str) -> Result<bool> {
     }
 }
 
+const KEY_PREFIX: &[u8] = b"ML-DSA-44-v1\0";
+const KEY_BYTES: usize = KEY_PREFIX.len() + 32;
+
 fn signing_key(path: &Path) -> Result<SigningKey> {
-    let seed: [u8; 32] = load(path, 32)?
+    let seed: [u8; 32] = load(path, KEY_BYTES)?
+        .strip_prefix(KEY_PREFIX)
+        .ok_or(CommandFailure::InvalidSigningSeed)?
         .try_into()
         .map_err(|_| CommandFailure::InvalidSigningSeed)?;
-    Ok(SigningKey::from_bytes(&seed))
+    Ok(SigningKey::from_seed(seed))
 }
 
 fn output_directory(path: &Path) -> &Path {
@@ -934,12 +946,13 @@ fn dispatch(command: ArchiveCommand, out: Output, parser: &mut clap::Command) ->
             let mut seed = [0; 32];
             getrandom::fill(&mut seed)
                 .map_err(|e| anyhow::anyhow!("operating system randomness: {e}"))?;
-            let key = SigningKey::from_bytes(&seed);
+            let key = SigningKey::from_seed(seed);
+            let seed = [KEY_PREFIX, &seed].concat();
             #[cfg(windows)]
             windows_key::publish_seed(&path, &seed)?;
             #[cfg(not(windows))]
             output(&path, &seed)?;
-            effect.print(PublicKey::from(key.verifying_key()))
+            effect.print(key.verifying_key())
         }
         Capture(CaptureMode::File(args)) => {
             let source = File::open(args.file)?;
@@ -1146,10 +1159,21 @@ fn dispatch(command: ArchiveCommand, out: Output, parser: &mut clap::Command) ->
                 .id()
         }),
         Search(args) => search::run(args, out),
-        Index { head, rebuild } => out.at(head, "read", |db, pin, scope| {
-            let report = db.index_search(pin, rebuild)?;
-            out.prepare(scope, &report, Decision::coverage(report.limited))
-        }),
+        Index {
+            head,
+            rebuild,
+            blocks,
+            drop,
+        } => {
+            if drop {
+                out.at(head, "read", |db, pin, scope| {
+                    db.drop_search_index(pin)?;
+                    out.complete(scope, pin)
+                })
+            } else {
+                search::build_index(head, rebuild, blocks, out)
+            }
+        }
         History {
             tips,
             record,

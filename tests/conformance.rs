@@ -138,6 +138,32 @@ fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<
 }
 
 #[test]
+fn historical_policy_cannot_restore_a_claim_by_dropping_corrections() -> Result<()> {
+    let (archive, case) = support::seeded()?;
+    let mut query = case.queries[2].clone();
+    let policy = archive.read(case.published, query.policy, "read")?;
+    let old = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+    for (field, map) in [
+        ("keys", json!({"calibration":[old,fixture::public_key(1)]})),
+        ("foreign_calibration_keys", json!({"scope":[old]})),
+        (
+            "input_correction_keys",
+            json!({"scope":{(query.target.to_string()):[old]}}),
+        ),
+    ] {
+        let mut historical = policy.clone();
+        historical.fields.insert(field.into(), map);
+        query.policy = archive.document(&historical, Id::blob(PUBLIC))?;
+        let head = archive.snapshot("historical authorities", [case.published].into())?;
+        let receipt = evaluation::assess(&archive, &head, &query)?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved));
+        assert!(!receipt.horizon_complete);
+        support::assert_check(&receipt, |c| c.basis == "unsupported query policy");
+    }
+    Ok(())
+}
+
+#[test]
 fn projection_output_conflicts_leave_the_archive_and_destination_intact() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("archive");
@@ -146,7 +172,7 @@ fn projection_output_conflicts_leave_the_archive_and_destination_intact() -> Res
     drop(archive);
     let before = std::fs::read(&path)?;
     let key = dir.path().join("seed");
-    std::fs::write(&key, fixture::fixture_key(3).to_bytes())?;
+    std::fs::write(&key, [b"ML-DSA-44-v1\0".as_slice(), &[3; 32]].concat())?;
     let target = dir.path().join("projection.nao");
     let project = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
@@ -223,10 +249,7 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
     let broader = support::audit_grant(&sender)?;
     let obsolete = sender.blob(br#"{"purposes":["read","train"],"training":{"project":"optics","not_before":0,"expires":4102444800},"version":1}"#, public)?.id;
     let key = fixture::fixture_key(3);
-    let signers = [naome_protocol::profile::PublicKey::from(
-        key.verifying_key(),
-    )]
-    .into();
+    let signers = [key.verifying_key()].into();
     let mut restricted_query = trial.queries[0].clone();
     let original = sender.head(trial.s0)?;
     let argument = sender.read(&original, restricted_query.arguments[0], "read")?;
@@ -827,15 +850,17 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
         .find(|d| d.one("signed-original").ok() == Some(id))
         .expect("original signature");
     let key = fixture::fixture_key(4).verifying_key();
-    let public = hex::encode(key.to_bytes());
+    let public = key.to_string();
     let message = format!(
-        r#"["REP-attestation","{id}","{public}","transition-1","assessor","Ed25519","research-policy"]"#
+        r#"["REP-attestation","{id}","{public}","transition-1","assessor","ML-DSA-44-v1","research-policy"]"#
     );
     let signature = hex::decode(sig.field::<String>("signature")?)?;
-    key.verify_strict(
-        message.as_bytes(),
-        &ed25519_dalek::Signature::from_slice(&signature)?,
-    )?;
+    use libcrux_ml_dsa::ml_dsa_44 as dsa;
+    let mut raw = dsa::MLDSA44VerificationKey::zero();
+    hex::decode_to_slice(&public, raw.as_mut_slice())?;
+    let mut bytes = dsa::MLDSA44Signature::zero();
+    bytes.as_mut_slice().copy_from_slice(&signature);
+    dsa::verify(&raw, message.as_bytes(), &[], &bytes).unwrap();
     let trusted = [public.parse()?].into();
     profile::verify_attestation(
         &sig,
@@ -2174,7 +2199,7 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
     // Independent builds must export the same adjudicated key and archive bytes.
     assert_eq!(
         suite_id,
-        "1:1:f07ffaa0788ee58f67b21f44a0ef0a1f9da3d883cf17581428f477e429b35533"
+        "1:1:9f5f5b9ab0372ab31cdc30fc34692894735f6c080a1ef3873d342f639ab1ef15"
     );
     let pinned_grade = || {
         grade_command(&cases, &submission)
@@ -3458,9 +3483,9 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
 
 #[test]
 fn coverage_attestations_bind_the_canonical_public_key_spelling() -> Result<()> {
-    use ed25519_dalek::Signer;
+    use libcrux_ml_dsa::ml_dsa_44 as dsa;
     let signer = fixture::fixture_key(24);
-    let key = hex::encode(signer.verifying_key().to_bytes());
+    let key = signer.verifying_key().to_string();
     let uppercase = key.to_uppercase();
     assert_ne!(key, uppercase);
     let trusted = [uppercase.parse()?].into();
@@ -3477,14 +3502,15 @@ fn coverage_attestations_bind_the_canonical_public_key_spelling() -> Result<()> 
         statement.subject,
         scope,
         role,
-        "Ed25519",
+        "ML-DSA-44-v1",
         context
     ]))?;
-    let signature = signer.sign(&message);
-    signer.verifying_key().verify_strict(&message, &signature)?;
+    let pair = dsa::generate_key_pair([24; 32]);
+    let signature = dsa::sign(&pair.signing_key, &message, &[], [0; 32]).unwrap();
+    dsa::verify(&pair.verification_key, &message, &[], &signature).unwrap();
     statement
         .fields
-        .insert("signature".into(), json!(hex::encode(signature.to_bytes())));
+        .insert("signature".into(), json!(hex::encode(signature.as_slice())));
     assert!(
         profile::verify_attestation(&statement, target, scope, role, context, &trusted).is_err()
     );
@@ -3495,7 +3521,7 @@ fn coverage_attestations_bind_the_canonical_public_key_spelling() -> Result<()> 
 fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result<()> {
     let author = Archive::memory()?;
     let signer = fixture::fixture_key(24);
-    let key = hex::encode(signer.verifying_key().to_bytes());
+    let key = signer.verifying_key().to_string();
     let [formal, _] = crate::support::proof::seed(&author)?;
     let example = author.snapshot("original proof", Default::default())?;
     let proof = author

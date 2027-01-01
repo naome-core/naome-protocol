@@ -2,6 +2,7 @@
 
 import json
 import re
+import zlib
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -81,7 +82,18 @@ def member_bytes(raw, unpacked, maximum):
     if unpacked is None:
         return raw
     require(type(unpacked) is int and len(raw) < unpacked <= maximum, "unpacked member size")
-    result = expanded(raw, unpacked)
+    if raw[:1] == b"\x00":
+        result = expanded(raw[1:], unpacked)
+    elif raw[:1] == b"\x01":
+        decoder = zlib.decompressobj(-15)
+        try:
+            result = decoder.decompress(raw[1:], unpacked + 1)
+        except zlib.error as exc:
+            raise ValueError("invalid deflate member") from exc
+        require(decoder.eof and not decoder.unconsumed_tail and not decoder.unused_data,
+                "expected one complete raw deflate stream")
+    else:
+        raise ValueError("unknown member codec")
     require(len(result) == unpacked, "wrong decoded size")
     return result
 
@@ -418,20 +430,20 @@ class Protocol:
         signer = key.public_key().public_bytes_raw().hex()
         sig = key.sign(self.signed(target, signer, scope, role))
         return dict(kind="attestation", subject=signer, scope=scope,
-                    fields=dict(role=role, scheme="Ed25519", context="research-policy", signature=sig.hex()),
+                    fields=dict(role=role, scheme="ML-DSA-44-v1", context="research-policy", signature=sig.hex()),
                     inputs=[link("signed-original", target)])
 
     def verify(self, doc, target, scope, role, keys, *, context="research-policy"):
         from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA44PublicKey
 
         fields, signer = doc["fields"], doc["subject"]
         if not (doc["kind"] == "attestation" and signer in keys and doc["scope"] == scope
-                and fields.get("role") == role and fields.get("scheme") == "Ed25519"
+                and fields.get("role") == role and fields.get("scheme") == "ML-DSA-44-v1"
                 and fields.get("context") == context and targets(doc, "signed-original") == [target]):
             return False
         try:
-            key = Ed25519PublicKey.from_public_bytes(from_hex(signer))
+            key = MLDSA44PublicKey.from_public_bytes(from_hex(signer))
             key.verify(from_hex(fields["signature"]), self.signed(target, signer, scope, role, context))
             return True
         except (InvalidSignature, ValueError, TypeError, KeyError):

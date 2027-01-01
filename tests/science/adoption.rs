@@ -1,7 +1,7 @@
 //! Two independent clients. One records a documented fault and a proposed
 //! repair. The other computes both versions on fresh data and signs the log.
 use super::{adaptation::WORK, *};
-use ed25519_dalek::SigningKey;
+use naome_protocol::profile::SigningKey;
 use naome_protocol::{
     investigation::{Adoption, ResearchResult, ResearchState, ResearchStep},
     science::{Permissions, WasmGrant},
@@ -323,7 +323,7 @@ fn exercise(d: Discipline) -> Result<()> {
     )?;
     let sent = recipient.db.snapshot_id("sealed cases", [cut].into())?;
     let db = &recipient.db;
-    let controller = SigningKey::from_bytes(&[4; 32]);
+    let controller = SigningKey::from_seed([4; 32]);
     let mut recorded = Vec::new();
     let mut altered = Vec::new();
     for (plan, cases) in series {
@@ -345,7 +345,7 @@ fn exercise(d: Discipline) -> Result<()> {
         recorded.push(trial);
     }
     let permissions = Permissions {
-        trial_keys: vec![controller.verifying_key().into()],
+        trial_keys: vec![controller.verifying_key()],
         adoptions: recorded
             .iter()
             .chain(&altered)

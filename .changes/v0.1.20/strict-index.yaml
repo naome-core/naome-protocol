@@ -1,0 +1,4 @@
+kind: change
+body: Search can require a published index. A missing or damaged projection then returns a typed error before an inventory scan.
+custom:
+  area: Search

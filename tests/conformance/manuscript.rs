@@ -75,7 +75,10 @@ fn selected_fields_disclose_only_the_signed_reading_at_its_original_horizon() ->
         }
     });
     let key = fixture::fixture_key(3);
-    std::fs::write(root.join("key"), key.to_bytes())?;
+    std::fs::write(
+        root.join("key"),
+        [b"ML-DSA-44-v1\0".as_slice(), &[3; 32]].concat(),
+    )?;
     let cli = Cli(&path, root);
     let out = root.join("excerpt.nao");
     let publish = |query: &serde_json::Value| -> Result<_> {

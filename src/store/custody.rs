@@ -1,8 +1,12 @@
 //! Authenticated archive admission, immutable laboratory lineages and indexed reads.
 mod review;
 pub(super) mod tree;
+mod verify;
 pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
+pub use verify::{
+    MAX_VERIFY_PAGE, MAX_VERIFY_REQUEST, VerificationPage, VerificationPosition, VerifiedMember,
+};
 
 use super::{
     Archive, ArchiveError::*, ArchiveLimits, NotVisible, ObjectAvailability, insert_bytes, validate,
@@ -56,6 +60,26 @@ pub struct Item {
     pub bytes: Vec<u8>,
 }
 impl Item {
+    /// Encode a record once for a bounded manifest or a direct batch.
+    pub fn record(record: &crate::wire::Record) -> Self {
+        let bytes = record.encode();
+        Self::new(Id::record(&bytes), record.access, Some(bytes))
+    }
+
+    /// Validate a prepared delivery without changing the archive. Admission
+    /// independently verifies every member inside its write transaction.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.member.absent, InvalidCustodyBatch);
+        validate(self.member.id, &self.bytes, self.member.access)?;
+        if self.member.position.is_some() {
+            ensure!(
+                !self.member.id.is_record() && !self.bytes.is_empty() && self.bytes.len() <= BLOCK,
+                InvalidStreamBlock
+            );
+        }
+        Ok(())
+    }
+
     pub fn blob(bytes: Vec<u8>, access: Id) -> Self {
         Self::new(Id::blob(&bytes), access, Some(bytes))
     }
@@ -120,6 +144,17 @@ pub struct Admission {
     pub head: Id,
     pub sequence: u64,
     pub io: PageIo,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportBatchReport {
+    pub batch: Id,
+    pub head: Id,
+    pub sequence: u64,
+    pub submitted: usize,
+    /// Unique members added by this attempt, excluding automatic bootstrap objects.
+    pub added: u64,
+    pub replayed: bool,
 }
 
 pub(super) fn object(id: Id) -> String {
@@ -251,6 +286,90 @@ impl Archive {
         items: &[Item],
     ) -> Result<Admission> {
         self.write_batch(|| self.custody_append_in(source, parent, items))
+    }
+
+    /// Admit a batch to a single local import lineage. Identical retries return
+    /// the original result, even if later batches already advanced that lineage.
+    pub fn custody_import_batch(
+        &self,
+        source: &str,
+        parent: Option<Id>,
+        items: &[Item],
+    ) -> Result<ImportBatchReport> {
+        self.write_batch(|| self.custody_import_batch_in(source, parent, items))
+    }
+
+    pub(crate) fn custody_import_batch_in(
+        &self,
+        source: &str,
+        parent: Option<Id>,
+        items: &[Item],
+    ) -> Result<ImportBatchReport> {
+        super::inventory::validate_source(source)?;
+        ensure!(
+            (1..=MEMBERS).contains(&items.len()) && items.iter().all(|i| !i.member.absent),
+            InvalidCustodyBatch
+        );
+        if items.len() > 1 {
+            let size = items
+                .iter()
+                .try_fold(0usize, |total, item| total.checked_add(item.bytes.len()));
+            ensure!(
+                size.is_some_and(|size| size <= BATCH_BYTES),
+                CustodyBatchByteLimit
+            );
+        }
+        let members: Vec<_> = items.iter().map(|item| &item.member).collect();
+        let batch = Id::blob(&serde_json::to_vec(&(
+            "custody-import-1",
+            source,
+            parent,
+            &members,
+        ))?);
+        let saved: Option<Id> =
+            self.lookup("SELECT head FROM custody_imports WHERE batch=?", [batch])?;
+        let replayed = saved.is_some();
+        let head = if let Some(head) = saved {
+            // A retry still has to supply the bytes it claims to represent.
+            for item in items {
+                item.validate()?;
+            }
+            head
+        } else {
+            let tips = self.custody_tips(source, None, 2)?;
+            ensure!(tips.as_slice() == parent.as_slice(), StaleImportParent);
+            let head = self.custody_append_in(source, parent, items)?.head;
+            self.db.execute(
+                "INSERT INTO custody_imports VALUES(?,?)",
+                params![batch, head],
+            )?;
+            head
+        };
+        let descriptor = self.custody_head(head)?;
+        ensure!(
+            descriptor.source == source
+                && descriptor.parent == parent
+                && descriptor.delta.iter().eq(members),
+            ArchiveReadFailed
+        );
+        let before = parent
+            .map(|id| self.custody_head(id).map(|h| h.count))
+            .transpose()?
+            .unwrap_or(0);
+        // Genesis supplies the two built-in descriptors separately from
+        // the caller's objects.
+        let added = descriptor
+            .count
+            .checked_sub(if parent.is_some() { before } else { 2 })
+            .context(ArchiveReadFailed)?;
+        Ok(ImportBatchReport {
+            batch,
+            head,
+            sequence: descriptor.sequence,
+            submitted: items.len(),
+            added: if replayed { 0 } else { added },
+            replayed,
+        })
     }
 
     pub(crate) fn custody_append_in(

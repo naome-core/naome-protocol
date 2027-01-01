@@ -4,7 +4,11 @@ mod index;
 mod planner;
 mod query;
 
-pub use index::{MAX_DELTA_HEADS, MAX_INDEX_KEY_BYTES, MAX_INDEX_KEYS, SearchIndexReport};
+pub(super) use index::visibility as read_visibility;
+pub use index::{
+    INDEX_BLOCK_READ_BYTES, INDEX_BLOCK_RECORDS, KEY_PREFIX_BYTES, MAX_DELTA_HEADS,
+    MAX_INDEX_KEY_BYTES, MAX_INDEX_KEYS, MERGE_KEYS, SearchIndexReport,
+};
 pub use planner::MAX_PROBE;
 pub use query::*;
 
@@ -29,6 +33,8 @@ failures! {
         InvalidSearchCursor,
         #[failure(RebuildSearchIndex, "local search projection failed verification")]
         InvalidSearchIndex,
+        #[failure(RebuildSearchIndex, "no published search index at the requested pin")]
+        MissingSearchIndex,
     }
 }
 
@@ -36,6 +42,7 @@ super::inventory_cursor!(
     /// A scan position scoped to one head, structural query and readable view.
     SearchCursor(view),
     's',
+    0,
     SearchError::InvalidSearchCursor
 );
 
@@ -46,6 +53,16 @@ pub enum SearchIndex {
     Missing,
     Invalid,
     Bypassed,
+}
+
+/// How this page chose root candidates. A predicate can still match every
+/// document. Do not infer selectivity from index availability alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchCandidates {
+    Inventory,
+    AllDocuments,
+    Filtered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
@@ -66,6 +83,7 @@ pub struct SearchPage {
     pub since: Option<Id>,
     pub query: Id,
     pub index: SearchIndex,
+    pub candidates: SearchCandidates,
     /// Readable research candidates on this page. No rejected row counts.
     pub examined: usize,
     pub hits: Vec<SearchHit>,
@@ -195,8 +213,7 @@ struct Search<'view, 'db> {
 }
 
 impl Archive {
-    /// Search up to the requested number of inventory positions, even when some records
-    /// are unreadable. A local predicate cannot traverse into another grant.
+    /// Filter a page of readable records without reporting skipped identities or counts.
     pub fn search_records<'a>(
         &'a self,
         pin: impl Into<super::Inventory<'a>>,
@@ -213,20 +230,57 @@ impl Archive {
                 ids: vec![],
                 after: None,
                 examined: 0,
-                excluded: 0,
+                limited: false,
                 ranking: "ascending content identifier",
                 source: view.source().into(),
             };
-            let rest = view.scan_documents(after, budget, purpose, |id, doc| {
-                page.examined += 1;
-                match doc {
-                    Err(_) => page.excluded += 1,
-                    Ok(doc) if filter.evaluate(0, id, &doc, None)?.is_some() => page.ids.push(id),
-                    _ => {}
+            let binding = index::visibility(&self.db, view.id())?;
+            let mut checked = false;
+            let mut permissions = ReadBudget::new(MAX_READ_BYTES);
+            let mut unreadable = MAX_STEPS;
+            let mut read = |id| {
+                Archive::read_document_for(id, purpose, &mut checked, |key, usage| {
+                    view.resolve_with(
+                        key,
+                        super::AccessUse::Purpose(usage),
+                        Some(&mut permissions),
+                    )
+                })
+            };
+            let mut last = after
+                .map(|cursor| cursor.resume(binding, |id| Ok(read(id).is_ok())))
+                .transpose()?;
+            view.visit_records(last, |id| {
+                let doc = match read(id) {
+                    Err(e) if e.is::<InventoryBudgetExceeded>() && page.examined > 0 => {
+                        page.after = last.map(|record| super::RecordCursor {
+                            head: binding,
+                            record,
+                        });
+                        return Ok(false);
+                    }
+                    result => available(result, &mut page.limited, SearchError::SearchLimit)?,
+                };
+                let Some(doc) = doc else {
+                    unreadable = unreadable
+                        .checked_sub(1)
+                        .context(SearchError::SearchLimit)?;
+                    return Ok(true);
+                };
+                if page.examined == budget {
+                    page.after = last.map(|record| super::RecordCursor {
+                        head: binding,
+                        record,
+                    });
+                    return Ok(false);
                 }
-                Ok(())
+                page.examined += 1;
+                last = Some(id);
+                if filter.evaluate(0, id, &doc, None)?.is_some() {
+                    page.ids.push(id);
+                }
+                Ok(true)
             })?;
-            page.after = rest.and_then(|suffix| suffix.after);
             Ok(page)
         })
     }
@@ -238,6 +292,28 @@ impl Archive {
         head: Id,
         query: &SearchQuery,
         after: Option<SearchCursor>,
+    ) -> Result<SearchPage> {
+        self.search_page(head, query, after, false)
+    }
+
+    /// Require the published candidate index. Never fall back to an
+    /// inventory walk when the index is missing, incomplete or damaged.
+    pub fn search_indexed(
+        &self,
+        head: Id,
+        query: &SearchQuery,
+        after: Option<SearchCursor>,
+    ) -> Result<SearchPage> {
+        ensure!(!query.scan, SearchError::InvalidSearch);
+        self.search_page(head, query, after, true)
+    }
+
+    fn search_page(
+        &self,
+        head: Id,
+        query: &SearchQuery,
+        after: Option<SearchCursor>,
+        require_index: bool,
     ) -> Result<SearchPage> {
         let (identity, filter) = query.canonical_filter()?;
         let query = &SearchQuery {
@@ -296,6 +372,7 @@ impl Archive {
                     source: view.source().into(),
                     since: query.since,
                     index: SearchIndex::Bypassed,
+                    candidates: SearchCandidates::Inventory,
                     examined: 0,
                     hits: vec![],
                     limited,
@@ -303,7 +380,7 @@ impl Archive {
                     after: None,
                 },
             };
-            if let Err(error) = search.scan(cursor) {
+            if let Err(error) = search.scan(cursor, require_index) {
                 let Some(&stop) = error.downcast_ref::<SearchStop>() else {
                     return Err(error);
                 };
@@ -333,7 +410,7 @@ fn available<T>(
     match result {
         Ok(value) => Ok(Some(value)),
         Err(e) if e.is::<InventoryBudgetExceeded>() => Err(exhausted.into()),
-        Err(e) if e.is::<crate::wire::IdentityMismatch>() || e.is::<rusqlite::Error>() => {
+        Err(e) if super::damaged_object(&e) || e.is::<rusqlite::Error>() => {
             Err(super::ArchiveError::ArchiveReadFailed.into())
         }
         Err(_) => {
@@ -344,13 +421,14 @@ fn available<T>(
 }
 
 impl Search<'_, '_> {
-    fn scan(&mut self, cursor: Option<Id>) -> Result<()> {
+    fn scan(&mut self, cursor: Option<Id>, require_index: bool) -> Result<()> {
         // A failed probe must not constrain either candidates or later graph reads.
         if !self.query.scan {
             match self.plan(cursor) {
-                Ok(Some((root, batch))) => {
+                Ok(Some((root, candidates, batch))) => {
                     self.root = Some(root.id);
                     self.page.index = SearchIndex::Ready;
+                    self.page.candidates = candidates;
                     self.page.limited |= root.limited;
                     for id in batch.ids {
                         self.candidate(id)?;
@@ -358,6 +436,8 @@ impl Search<'_, '_> {
                     ensure!(!batch.more, SearchStop::Page);
                     return Ok(());
                 }
+                Ok(None) if require_index => bail!(SearchError::MissingSearchIndex),
+                Err(_) if require_index => bail!(SearchError::InvalidSearchIndex),
                 Ok(None) => self.page.index = SearchIndex::Missing,
                 Err(_) => self.page.index = SearchIndex::Invalid,
             }

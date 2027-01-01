@@ -169,6 +169,9 @@ pub(crate) fn archive_capabilities() -> serde_json::Value {
         "parents":inventory::MAX_MANIFEST_PARENTS, "manifest_bytes":Manifest::MAX_BYTES,"descriptor_bytes":custody::MAX_DESCRIPTOR_BYTES,
         "tree":{"depth":tree::MAX_DEPTH,"fanout":tree::FANOUT,"node_bytes":tree::MAX_PAGE},
         "custody":{"block_bytes":custody::BLOCK,"members":custody::MEMBERS,
+            "inventory_page":inventory::MAX_INVENTORY_PAGE,
+            "inventory_screening":{"skips":super::search::MAX_STEPS,"bytes":super::search::MAX_READ_BYTES},
+            "verify_page":custody::MAX_VERIFY_PAGE,"verify_request":custody::MAX_VERIFY_REQUEST,
             "batch_bytes":custody::BATCH_BYTES,"indexed_edges":custody::MAX_INDEXED_EDGES},
         "limits":ArchiveLimits::default(),
         "gap_reasons":[Gap::ABSENT, Gap::NOT_SELECTED, Gap::WITHHELD, Gap::MISSING_POLICY, Gap::UNAVAILABLE_POLICY,
@@ -431,13 +434,7 @@ impl Admission<'_> {
             && record.kind == Kind::Attestation as u64
         {
             let d = Document::decode(record)?;
-            d.verify_signature(
-                d.one("signed-original")?,
-                &d.scope,
-                d.field::<&str>("role")?,
-                d.field::<&str>("context")?,
-                None,
-            )?;
+            d.verify_archived_signature()?;
         }
         let local: Option<Id> = self.dst.catalog_access(id)?;
         ensure!(

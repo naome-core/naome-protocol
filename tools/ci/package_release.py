@@ -310,8 +310,8 @@ def verify(nao, directory, version):
         """], env={**os.environ, "NAO_KEY_CHECK_PATH": str(seed)}, check=True)
     elif seed.stat().st_mode & 0o077:
         raise ValueError("group or other permissions on signing seed")
-    if seed.stat().st_size != 32:
-        raise ValueError("key generation did not write a 32-byte seed")
+    if seed.stat().st_size != 45 or not seed.read_bytes().startswith(b"ML-DSA-44-v1\0"):
+        raise ValueError("key generation did not write an ML-DSA-44-v1 key file")
     print(f"Verified {nao.name}: profiles, pinned archives, 37 graded cases, correction impact, replay and key generation")
 
 

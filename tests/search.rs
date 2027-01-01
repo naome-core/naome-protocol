@@ -20,6 +20,78 @@ fn request(filter: Value) -> Result<SearchQuery> {
     Ok(serde_json::from_value(json!({"filter":filter}))?)
 }
 
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "large posting runs are exercised in release CI"
+)]
+fn a_single_document_can_cross_run_boundaries_before_publication() -> Result<()> {
+    use std::fmt::Write as _;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("text.nao");
+    let writer = Archive::open(&path)?;
+    let mut text = String::new();
+    for i in 0..420_000 {
+        write!(&mut text, "reading{i:06} ")?;
+        if i % 997 == 0 {
+            text.push_str("shared shared ");
+        }
+    }
+    let id = record(
+        &writer,
+        Kind::Occurrence,
+        "long",
+        json!({"text":text}),
+        vec![],
+    )?;
+    let head = writer.snapshot_id("fieldwork", Default::default())?;
+    let first = writer.index_search_blocks(head, true, 1)?;
+    assert!(!first.complete && first.records == 0 && first.indexed == 0);
+    drop(writer);
+    let reader = Archive::open(&path)?;
+    let q = request(json!({"text":{"term":"shared"}}))?;
+    let missing = reader.search_indexed(head, &q, None).unwrap_err();
+    assert!(matches!(
+        missing.downcast_ref::<SearchError>(),
+        Some(SearchError::MissingSearchIndex)
+    ));
+    let index = reader.index_search(head, false)?;
+    assert!(index.complete && index.records == 1 && index.indexed == 1);
+    for term in [
+        "reading000000",
+        "reading210000",
+        "reading419999",
+        "shared",
+        "reading420000",
+    ] {
+        let query = request(json!({"text":{"term":term}}))?;
+        let page = reader.search_indexed(head, &query, None)?;
+        assert_eq!(page.candidates, SearchCandidates::Filtered);
+        assert_eq!(
+            page.hits,
+            collect(&reader, head, &unindexed(&query), SearchIndex::Bypassed)?
+        );
+        let expected = if term == "reading420000" {
+            vec![]
+        } else {
+            vec![id]
+        };
+        assert_eq!(
+            page.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let db = rusqlite::Connection::open(path)?;
+    for table in ["search_retired", "search_builds", "search_build_roots"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    Ok(())
+}
+
 fn unindexed(query: &SearchQuery) -> SearchQuery {
     SearchQuery {
         scan: true,
@@ -175,11 +247,25 @@ fn independent_full_reference_and_pages_agree_on_typed_filters() -> Result<()> {
         assert_eq!(ids(&hits), expected, "{filter}");
         let inventory = db.search_records(head, &query.filter, "read", docs.len(), None)?;
         assert!(inventory.after.is_none());
-        assert_eq!((inventory.examined, inventory.excluded), (docs.len(), 0));
+        assert_eq!((inventory.examined, inventory.limited), (docs.len(), false));
         assert!(inventory.ids.iter().eq(&expected), "{filter}");
         baseline.push((query, hits));
     }
     assert_eq!(db.index_search(head, false)?.records, docs.len());
+    let all = request(json!({"all":[]}))?;
+    assert_eq!(
+        db.search_indexed(head, &all, None)?.candidates,
+        SearchCandidates::AllDocuments
+    );
+    assert_eq!(
+        db.search(head, &unindexed(&all), None)?.candidates,
+        SearchCandidates::Inventory
+    );
+    let some = request(json!({"subject":"Alpha"}))?;
+    assert_eq!(
+        db.search_indexed(head, &some, None)?.candidates,
+        SearchCandidates::Filtered
+    );
     for (query, expected) in &baseline {
         assert_eq!(
             collect(&db, head, query, SearchIndex::Ready)?,
@@ -727,6 +813,102 @@ fn resumption_is_exclusive_bound_to_query_and_head_and_read_only() -> Result<()>
 }
 
 #[test]
+fn cold_build_checkpoints_are_private_and_can_be_reopened_or_dropped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cold.nao");
+    let writer = Archive::open(&path)?;
+    let count = naome_protocol::store::search::INDEX_BLOCK_RECORDS * 2 + 1;
+    for n in 0..count {
+        record(
+            &writer,
+            Kind::Occurrence,
+            &format!("point {n}"),
+            json!({}),
+            vec![],
+        )?;
+    }
+    let pin = writer.snapshot_id("cold", Default::default())?;
+    let first = writer.index_search_blocks(pin, true, 1)?;
+    assert!(!first.complete);
+    assert!(first.indexed < count);
+    drop(writer);
+
+    let reader = Archive::open_for_read(&path)?;
+    let q = request(json!({"text":{"term":"point"}}))?;
+    assert_eq!(reader.search(pin, &q, None)?.index, SearchIndex::Missing);
+    assert_eq!(
+        reader
+            .search_indexed(pin, &q, None)
+            .unwrap_err()
+            .downcast_ref(),
+        Some(&SearchError::MissingSearchIndex)
+    );
+    let expected = collect(&reader, pin, &unindexed(&q), SearchIndex::Bypassed)?;
+    let writer = Archive::open(&path)?;
+    let next = writer.index_search_blocks(pin, true, 1)?;
+    assert!(!next.complete && next.indexed > first.indexed);
+    assert_eq!(reader.search(pin, &q, None)?.index, SearchIndex::Missing);
+    let merging = writer.index_search_blocks(pin, true, 1)?;
+    assert!(!merging.complete);
+    assert_eq!(reader.search(pin, &q, None)?.index, SearchIndex::Missing);
+    drop(writer);
+    let writer = Archive::open(&path)?;
+    let done = writer.index_search(pin, true)?;
+    assert!(done.complete);
+    assert_eq!(done.records, count);
+    assert_eq!(
+        reader.search_indexed(pin, &q, None)?.index,
+        SearchIndex::Ready
+    );
+    assert!(reader.search_indexed(pin, &unindexed(&q), None).is_err());
+    assert_eq!(collect(&reader, pin, &q, SearchIndex::Ready)?, expected);
+    let alternate = writer.snapshot_id("alternate", Default::default())?;
+    writer.index_search(alternate, true)?;
+    writer.drop_search_index(pin)?;
+    assert_eq!(reader.search(pin, &q, None)?.index, SearchIndex::Missing);
+    assert_eq!(
+        collect(&reader, alternate, &q, SearchIndex::Ready)?,
+        expected
+    );
+    assert_eq!(
+        collect(&reader, pin, &unindexed(&q), SearchIndex::Bypassed)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn withdrawal_only_invalidates_indexes_that_depended_on_the_object() -> Result<()> {
+    let db = Archive::memory()?;
+    let ordinary = record(&db, Kind::Plan, "ordinary", json!({}), vec![])?;
+    let unaffected = db.snapshot_id("before", Default::default())?;
+    db.index_search(unaffected, true)?;
+    let grant = db
+        .blob(
+            br#"{"purposes":["lab","read"],"version":1}"#,
+            Id::blob(PUBLIC),
+        )?
+        .id;
+    db.document(
+        &Document::new(Kind::Occurrence, "revocable", "s", json!({}), vec![])?,
+        grant,
+    )?;
+    let affected = db.snapshot_id("after", Default::default())?;
+    db.index_search(affected, true)?;
+    let q = request(json!({"subject":"ordinary"}))?;
+    db.withdraw(grant)?;
+    let page = db.search(unaffected, &q, None)?;
+    assert_eq!(page.index, SearchIndex::Ready);
+    assert_eq!(ids(&page.hits), [ordinary].into());
+    assert!(!page.limited);
+    assert_eq!(db.search(affected, &q, None)?.index, SearchIndex::Missing);
+    let unrelated = db.blob(b"outside both pins", Id::blob(PUBLIC))?.id;
+    db.withdraw(unrelated)?;
+    assert_eq!(db.search(unaffected, &q, None)?.index, SearchIndex::Ready);
+    Ok(())
+}
+
+#[test]
 fn visibility_is_rechecked_after_withdrawals_without_leaking_matches_or_edges() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("policy.nao");
@@ -1269,7 +1451,13 @@ fn corrupt_originals_abort_search_and_publication_until_repaired() -> Result<()>
         )?
         .id;
     let observation = db.document(
-        &Document::new(Kind::Occurrence, "station", "s", json!({}), vec![])?,
+        &Document::new(
+            Kind::Occurrence,
+            "station",
+            "s",
+            json!({"note": "sample ".repeat(512)}),
+            vec![],
+        )?,
         grant,
     )?;
     let head = db.snapshot_id("fieldwork", Default::default())?;
@@ -1300,7 +1488,7 @@ fn corrupt_originals_abort_search_and_publication_until_repaired() -> Result<()>
         }
         assert_eq!(before, std::fs::read(&path)?);
         sql.execute(
-            "UPDATE objects SET data=? WHERE id=?",
+            "UPDATE objects SET data=?,unpacked=NULL WHERE id=?",
             rusqlite::params![bytes, original],
         )?;
         db.index_search(head, false)?;
@@ -1488,3 +1676,75 @@ fn cli_reports_scans_index_and_navigation_with_typed_failures() -> Result<()> {
 
 #[path = "search/scale.rs"]
 mod scale;
+
+#[test]
+fn descendants_keep_their_own_withdrawal_checks_after_retiring_the_base() -> Result<()> {
+    for consolidate in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shared.nao");
+        let db = Archive::open(&path)?;
+        let payload = db.blob(b"original evidence", Id::blob(PUBLIC))?.id;
+        let unrelated = db.blob(b"no edges", Id::blob(PUBLIC))?.id;
+        record(
+            &db,
+            Kind::Occurrence,
+            "original",
+            json!({}),
+            vec![link("sample", payload)],
+        )?;
+        let base = db.snapshot_id("linear", Default::default())?;
+        assert!(!db.index_search(base, true)?.limited);
+        let mut previous = base;
+        let mut heads = vec![];
+        for n in 0..4 {
+            record(&db, Kind::Claim, "child", json!({"n":n}), vec![])?;
+            let child = db.continue_snapshot("linear")?;
+            assert_eq!(db.index_search(child, false)?.base, Some(previous));
+            heads.push(child);
+            previous = child;
+        }
+        let query = request(json!({"subject":"original"}))?;
+        let sql = rusqlite::Connection::open(&path)?;
+        let watches = || {
+            sql.query_row(
+                "SELECT count(*) FROM search_dependencies WHERE object=?",
+                [payload],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(watches()?, 1);
+        db.drop_search_index(base)?;
+        db.drop_search_index(heads.remove(1))?;
+        if consolidate {
+            db.index_search(previous, true)?;
+            assert_eq!(watches()?, 2);
+        }
+        db.withdraw(unrelated)?;
+        for &head in &heads {
+            let page = db.search(head, &query, None)?;
+            assert_eq!(page.index, SearchIndex::Ready);
+            assert_eq!(page.hits.len(), 1);
+        }
+        db.withdraw(payload)?;
+        for head in heads {
+            let page = db.search(head, &query, None)?;
+            assert_eq!(page.index, SearchIndex::Missing);
+            assert_eq!(page.hits, db.search(head, &unindexed(&query), None)?.hits);
+            assert!(db.resolve(head, payload, "read").is_err());
+        }
+        assert_eq!(watches()?, 0);
+        for table in [
+            "search_pages",
+            "search_page_edges",
+            "search_owners",
+            "search_dependencies",
+            "search_retired",
+        ] {
+            let left = sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            assert_eq!(left, 0, "{table}");
+        }
+    }
+    Ok(())
+}

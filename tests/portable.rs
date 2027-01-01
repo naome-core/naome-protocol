@@ -390,7 +390,7 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
         1,
         None,
     )?;
-    assert_eq!((page.examined, page.excluded, page.after), (1, 1, None));
+    assert_eq!((page.examined, page.limited, page.after), (0, true, None));
     assert!(page.ids.is_empty());
     b.withdraw(blob)?;
     b.merge_head(&a, s.id()?)?;
@@ -518,14 +518,28 @@ fn admission_verifies_an_archived_ed25519_attestation() -> Result<()> {
     let snapshot = source.snapshot("signed", Default::default())?;
     let peer = Archive::memory()?;
     let head = peer.merge_head(&source, snapshot.id()?)?;
-    profile::verify_attestation(
-        &peer.read(head, attestation, "read")?,
-        target,
-        "bench",
-        "calibration",
-        "research-policy",
-        &[issuer.parse()?].into(),
-    )
+    let archived = peer.read(head, attestation, "read")?;
+    assert_eq!(
+        archived.encode(access)?.encode(),
+        document.encode(access)?.encode()
+    );
+    assert_eq!(
+        archived.verify_archived_signature()?,
+        profile::SignatureKind::HistoricalEd25519
+    );
+    assert!(issuer.parse::<profile::PublicKey>().is_err());
+    assert!(
+        profile::verify_attestation(
+            &archived,
+            target,
+            "bench",
+            "calibration",
+            "research-policy",
+            &[profile::SigningKey::from_seed([1; 32]).verifying_key()].into()
+        )
+        .is_err()
+    );
+    Ok(())
 }
 
 #[test]
@@ -546,7 +560,7 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_archive() -> Result<(
         "bench",
         "calibration",
         "research-policy",
-        &ed25519_dalek::SigningKey::from_bytes(&[1; 32]),
+        &naome_protocol::profile::SigningKey::from_seed([1; 32]),
     )?;
     attestation
         .fields
@@ -822,7 +836,7 @@ fn roots_include_signed_corrections_and_later_withdrawals_without_stray_bytes() 
             "study",
             "notice",
             "research-policy",
-            &ed25519_dalek::SigningKey::from_bytes(&[2; 32]),
+            &naome_protocol::profile::SigningKey::from_seed([2; 32]),
         )?,
         public,
     )?;

@@ -1616,7 +1616,7 @@ fn check_issuer_imports(
             ..Default::default()
         }
         .document(name, &s.selected(omit))?;
-        let key = hex::encode(fixture_key(11).verifying_key().to_bytes());
+        let key = fixture_key(11).verifying_key().to_string();
         policy
             .fields
             .insert("keys".into(), json!({"assessor":[key]}));

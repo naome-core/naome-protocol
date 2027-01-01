@@ -25,6 +25,7 @@ pub(super) enum Effect {
     None,
     ArchiveReady,
     Indexed,
+    IndexDropped,
     Deposited,
     SnapshotSealed,
     Merged,
@@ -508,7 +509,9 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
     let stdin = matches!(file, Some(FileRole::Json { .. })).then_some("-");
     let mut limit_argument = None;
     let ByteRange(minimum_bytes, maximum_bytes) = match file {
-        Some(FileRole::Seed | FileRole::NewSeed) => ByteRange(Some(32), Some(32)),
+        Some(FileRole::Seed | FileRole::NewSeed) => {
+            ByteRange(Some(super::KEY_BYTES), Some(super::KEY_BYTES))
+        }
         Some(FileRole::Member | FileRole::WireRecord) => ByteRange(None, Some(MAX_BYTES)),
         Some(FileRole::Json { schema }) => ByteRange(
             None,
@@ -597,6 +600,7 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
         super::CatalogRef=>"catalog_ref",super::HeadRef=>"head_ref",super::RecordRef=>"record_ref",
         Id=>"id",String=>"string",std::path::PathBuf=>"path",u64=>"u64",usize=>"usize",
         PublicKey=>"public_key",crate::store::RecordCursor=>"record_cursor",
+        crate::store::MemberCursor=>"member_cursor",
     );
     bail!("unclassified parser type for {}", arg.get_id())
 }
