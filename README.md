@@ -30,4 +30,4 @@ Check `status` before using `data`. Follow `next_action` on partial results or f
 ## Discover the interface
 
 - `nao describe` returns the JSON command tree. Use `nao describe recover file` for one operation or `nao recover file --help` for usage.
-- `nao specification` returns the [specification index](spec/protocol.json). The [whitepaper](spec/research-evidence-protocol.pdf) explains the model and its limits.
+- `nao specification` returns the [specification index](spec/protocol.json).

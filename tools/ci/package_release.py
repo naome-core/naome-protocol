@@ -109,7 +109,7 @@ def verify_readme_targets(read_packaged, cli=None):
     with (ROOT / "Cargo.toml").open("rb") as manifest:
         if spec["version"] != tomllib.load(manifest)["package"]["version"]:
             raise ValueError("specification version differs from Cargo")
-    paths.update(("README.md", "spec/research-evidence-protocol.tex"))
+    paths.add("README.md")
     names = spec["modules"]
     pins = list(names.values()) + list(spec["resources"].values())
     if len({pin["id"] for pin in pins}) != len(pins):
@@ -377,7 +377,6 @@ def source_package():
     output = cargo_target_directory() / "source-distribution"
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(archive, output)
-    shutil.copy2(ROOT / "spec/research-evidence-protocol.pdf", output)
     print(f"Staged {archive.name} from {commit}")
 
 
@@ -420,8 +419,7 @@ def package(target):
         nao = unpacked / name
         files = {path.relative_to(unpacked).as_posix() for path in unpacked.rglob("*") if path.is_file()}
         index = json.loads((ROOT / "spec/protocol.json").read_bytes())
-        allowed = {name, "README.md", "LICENSE", "spec/protocol.json",
-                   "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf"}
+        allowed = {name, "README.md", "LICENSE", "spec/protocol.json"}
         allowed.update("spec/" + key for key in index["resources"])
         allowed.update("spec/" + module["path"] for module in index["modules"].values())
         if files != allowed:

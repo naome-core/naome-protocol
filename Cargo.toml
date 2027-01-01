@@ -16,7 +16,6 @@ include = [
     "src/**/*.rs", "src/**/*.sql",
     "spec/protocol.json", "spec/modules/*.json",
     "spec/kits/A.json", "spec/kits/research-profile.txt",
-    "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf",
     "README.md", "LICENSE",
 ]
 
