@@ -128,7 +128,7 @@ impl Search<'_, '_> {
             None => (
                 root,
                 SearchCandidates::AllDocuments,
-                self.posting(probe, "d/")?,
+                self.posting(probe, index::DOCUMENTS)?,
             ),
         }))
     }
@@ -182,27 +182,9 @@ impl Search<'_, '_> {
             if let Some(batch) = self.range(probe, &key, &format!("{key}~"))? {
                 return Ok(Some(batch));
             }
-            // A frequent prefix can have many owners but few word buckets.
-            // Find every bucket before merging its ordered posting. Never use
-            // an incomplete list, even if a continuation skips earlier IDs.
-            const MAX_BUCKETS: usize = 16;
-            let mut buckets = Vec::new();
-            let mut cursor = key.clone();
-            while let Some((entry, _)) = self.tree.ordered_page(probe.root, Some(&cursor), 1)?.pop()
-            {
-                if !entry.starts_with(&key) {
-                    break;
-                }
-                if buckets.len() == MAX_BUCKETS {
-                    return Ok(None);
-                }
-                let (word, _) = entry
-                    .rsplit_once('/')
-                    .context(SearchError::InvalidSearchIndex)?;
-                // Hex word keys sort extensions after the slash and IDs below '~'.
-                cursor = format!("{word}/~");
-                buckets.push(format!("{word}/"));
-            }
+            let Some(buckets) = index::word_buckets(&mut self.tree, probe.root, &key)? else {
+                return Ok(None);
+            };
             return Batch::any(
                 buckets
                     .iter()
@@ -211,14 +193,19 @@ impl Search<'_, '_> {
             );
         }
         // Original strings still establish adjacency and field boundaries.
-        Batch::all(words.iter().map(|word| {
-            self.posting(probe, &(index::word_key(word) + "/"))
-                .map(Some)
-        }))
+        Batch::all(
+            words
+                .iter()
+                .map(|word| self.posting(probe, &index::word_posting(word)).map(Some)),
+        )
     }
 
     fn listed(&mut self, probe: Probe, id: Id) -> Result<bool> {
-        Ok(id.is_record() && self.tree.get(probe.root, &format!("d/{id}"))? == Some(id))
+        Ok(id.is_record()
+            && self
+                .tree
+                .get(probe.root, &format!("{}{id}", index::DOCUMENTS))?
+                == Some(id))
     }
 
     fn seed(&mut self, probe: Probe, filter: &Filter) -> Result<Option<Batch>> {
@@ -238,8 +225,8 @@ impl Search<'_, '_> {
                 return Ok(Some(Batch { ids, more: false }));
             }
             Filter::Kind(k) => index::kind_key(*k),
-            Filter::Subject(s) => index::label_key("s", s),
-            Filter::Scope(s) => index::label_key("p", s),
+            Filter::Subject(s) => index::subject_key(s),
+            Filter::Scope(s) => index::scope_key(s),
             Filter::Text(t) => return self.text(probe, t),
             Filter::Field(f) => match &f.test {
                 FieldTest::Eq(v) if !v.is_object() && !v.is_array() => {

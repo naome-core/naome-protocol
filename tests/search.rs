@@ -147,13 +147,17 @@ fn ids(hits: &[SearchHit]) -> BTreeSet<Id> {
 fn prefix_pages_merge_frequent_words_but_never_drop_an_unseen_bucket() -> Result<()> {
     let db = Archive::memory()?;
     let mut expected = BTreeSet::new();
+    // The byte cap cuts both accents after the same first UTF-8 byte.
+    let stem = "a".repeat(KEY_PREFIX_BYTES - 1);
+    let terms = [format!("{stem}é"), format!("{stem}è")];
     for n in 0..48 {
+        let term = &terms[n % 2];
         let signal = ["mix", "mixed", "mix mixed", "other"][n % 4];
         let id = record(
             &db,
             Kind::Occurrence,
             "trial",
-            json!({"signal":signal, "channel":format!("band{n}"), "n":n}),
+            json!({"signal":signal, "channel":format!("band{n}"), "term":term, "n":n}),
             vec![],
         )?;
         if signal != "other" {
@@ -164,6 +168,7 @@ fn prefix_pages_merge_frequent_words_but_never_drop_an_unseen_bucket() -> Result
     db.index_search(head, false)?;
     for (prefix, strategy, count) in [
         ("mix", SearchCandidates::Filtered, 36),
+        (terms[0].as_str(), SearchCandidates::Filtered, 24),
         ("band", SearchCandidates::AllDocuments, 48),
     ] {
         let mut query = request(json!({"text":{"prefix":prefix}}))?;
