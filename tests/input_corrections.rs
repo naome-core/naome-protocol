@@ -1484,6 +1484,15 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
         }
     }
     let original = db.snapshot("original chart", Default::default())?;
+    let mut originals = std::collections::BTreeMap::new();
+    for (_, _, q, count) in &cases {
+        for query in [q, count] {
+            let receipt = assess(&db, &original, query)?;
+            assert_eq!(receipt.result, Some(Standing::Supported));
+            let id = deposit_receipt(&db, &original, query, &receipt)?;
+            originals.insert(query.arguments[0], id);
+        }
+    }
     let (notice, signature) = study.notice(table, &row(0), erratum, ISSUER)?;
     let after = db.snapshot("corrected chart", [original.id()?].into())?;
     let peer = Archive::memory()?;
@@ -1491,6 +1500,11 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     let impact = peer.impact(&after, notice, 1000, Some(policy))?;
     assert_eq!(impact.correction_authority, Some(signature));
     assert!(impact.frontier.is_empty());
+    let mut history = std::collections::BTreeMap::new();
+    for (argument, first) in originals {
+        let next = db.reassess(after.id()?, first, &[], None)?;
+        history.insert(argument, (first, next.id));
+    }
     // Withdrawing the whole source also follows mappings in the unscoped report.
     let withdrawal = study.record(
         Kind::Notice,
@@ -1504,24 +1518,39 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     for (n, transform, query, count_query) in cases {
         let arg = query.arguments[0];
         let reading = peer.read(&after, arg, "read")?.one("reading")?;
-        assert_standing(&db, &original, &query, Standing::Supported)?;
-        let reassessed = assess(&peer, &after, &query)?;
-        assert_eq!(reassessed.applicable_notices.contains(&notice), n == 0);
-        assert_eq!(
-            reassessed.result,
-            Some(if n == 0 {
-                Standing::Unresolved
-            } else {
-                Standing::Supported
-            })
-        );
-        assert_standing(&db, &original, &count_query, Standing::Supported)?;
-        let withdrawn_count = assess(&peer, &withdrawn, &count_query)?;
-        assert_eq!(withdrawn_count.result, Some(Standing::Unresolved));
-        assert!(whole_table.by_kind["argument"].contains(&count_query.arguments[0]));
-        if n == 1 {
-            assert!(withdrawn_count.applicable_notices.contains(&withdrawal));
+        let corrected = if n == 0 {
+            Standing::Unresolved
+        } else {
+            Standing::Supported
+        };
+        // A recorded field survives withdrawal of documentary provenance alone.
+        // Counting stations still requires the mapped station identity.
+        for (q, current) in [(&query, corrected), (&count_query, Standing::Unresolved)] {
+            let (first, second) = history[&q.arguments[0]];
+            for (id, head, result) in [
+                (first, original.id()?, Standing::Supported),
+                (second, after.id()?, corrected),
+            ] {
+                let replay = peer.replay_assessment(&withdrawn, id)?;
+                assert!(replay.matches);
+                assert_eq!(replay.head, head);
+                assert_eq!(replay.replayed.result, Some(result));
+                assert_eq!(
+                    replay.replayed.applicable_notices.contains(&notice),
+                    head == after.id()? && n == 0
+                );
+            }
+            let latest = peer.reassess(withdrawn.id()?, second, &[], None)?;
+            assert_eq!(latest.receipt.result, Some(current));
+            assert_eq!(assess(&peer, &withdrawn, q)?.result, Some(current));
+            if n == 1 {
+                assert_eq!(
+                    latest.receipt.applicable_notices.contains(&withdrawal),
+                    current == Standing::Unresolved
+                );
+            }
         }
+        assert!(whole_table.by_kind["argument"].contains(&count_query.arguments[0]));
         let class = if n == 0 {
             &impact.by_kind
         } else {

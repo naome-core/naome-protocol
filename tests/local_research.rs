@@ -162,7 +162,25 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     )?;
     let next = elsewhere.run(&["snapshot", "--continue"])?;
     assert_ne!(next, first);
-    elsewhere.run(&["show", identifier(&next), identifier(&revised)])?;
+    // A successful capture and a newer full snapshot do not widen an earlier pin.
+    let unavailable = elsewhere.reject(
+        &["show", identifier(&first), identifier(&revised)],
+        "unavailable_input",
+    )?;
+    assert_eq!(unavailable["next_action"], "obtain_readable_input");
+    assert!(unavailable.get("data").is_none());
+    for (pin, expected) in [(&first, &original), (&selected, &revised)] {
+        let page = elsewhere.run(&["search", "--inventory", "2", "--head", identifier(pin)])?;
+        assert_eq!(page["head"], *pin);
+        assert_eq!(page["ids"], json!([expected]));
+        assert_eq!(page["limited"], false);
+        assert!(page["after"].is_null());
+        let shown = elsewhere.run(&["show", identifier(pin), identifier(expected)])?;
+        assert_eq!(
+            elsewhere.run(&["show", identifier(&next), identifier(expected)])?,
+            shown
+        );
+    }
     assert_eq!(elsewhere.run(&["status"])?["archive"]["pending_objects"], 0);
     let store = Archive::open_for_read(&archive)?;
     assert_eq!(

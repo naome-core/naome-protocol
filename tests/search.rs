@@ -144,6 +144,48 @@ fn ids(hits: &[SearchHit]) -> BTreeSet<Id> {
 }
 
 #[test]
+fn prefix_pages_merge_frequent_words_but_never_drop_an_unseen_bucket() -> Result<()> {
+    let db = Archive::memory()?;
+    let mut expected = BTreeSet::new();
+    for n in 0..48 {
+        let signal = ["mix", "mixed", "mix mixed", "other"][n % 4];
+        let id = record(
+            &db,
+            Kind::Occurrence,
+            "trial",
+            json!({"signal":signal, "channel":format!("band{n}"), "n":n}),
+            vec![],
+        )?;
+        if signal != "other" {
+            expected.insert(id);
+        }
+    }
+    let head = db.snapshot_id("readings", Default::default())?;
+    db.index_search(head, false)?;
+    for (prefix, strategy, count) in [
+        ("mix", SearchCandidates::Filtered, 36),
+        ("band", SearchCandidates::AllDocuments, 48),
+    ] {
+        let mut query = request(json!({"text":{"prefix":prefix}}))?;
+        query.budget = 5;
+        query.limit = 3;
+        let page = db.search_indexed(head, &query, None)?;
+        assert_eq!(page.candidates, strategy);
+        assert!(page.after.is_some());
+        let hits = collect(&db, head, &query, SearchIndex::Ready)?;
+        assert_eq!(hits.len(), count);
+        if prefix == "mix" {
+            assert_eq!(ids(&hits), expected);
+        }
+        assert_eq!(
+            hits,
+            collect(&db, head, &unindexed(&query), SearchIndex::Bypassed)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn independent_full_reference_and_pages_agree_on_typed_filters() -> Result<()> {
     let db = Archive::memory()?;
     for n in 0..620 {

@@ -179,7 +179,36 @@ impl Search<'_, '_> {
         let words = test.words();
         if matches!(test, TextTest::Prefix(_)) {
             let key = index::word_key(&words[0]);
-            return self.range(probe, &key, &format!("{key}~"));
+            if let Some(batch) = self.range(probe, &key, &format!("{key}~"))? {
+                return Ok(Some(batch));
+            }
+            // A frequent prefix can have many owners but few word buckets.
+            // Find every bucket before merging its ordered posting. Never use
+            // an incomplete list, even if a continuation skips earlier IDs.
+            const MAX_BUCKETS: usize = 16;
+            let mut buckets = Vec::new();
+            let mut cursor = key.clone();
+            while let Some((entry, _)) = self.tree.ordered_page(probe.root, Some(&cursor), 1)?.pop()
+            {
+                if !entry.starts_with(&key) {
+                    break;
+                }
+                if buckets.len() == MAX_BUCKETS {
+                    return Ok(None);
+                }
+                let (word, _) = entry
+                    .rsplit_once('/')
+                    .context(SearchError::InvalidSearchIndex)?;
+                // Hex word keys sort extensions after the slash and IDs below '~'.
+                cursor = format!("{word}/~");
+                buckets.push(format!("{word}/"));
+            }
+            return Batch::any(
+                buckets
+                    .iter()
+                    .map(|prefix| self.posting(probe, prefix).map(Some)),
+                probe.limit,
+            );
         }
         // Original strings still establish adjacency and field boundaries.
         Batch::all(words.iter().map(|word| {
