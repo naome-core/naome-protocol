@@ -24,7 +24,41 @@ impl Archive {
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Impact> {
-        self.with_inventory(pin, |view| view.notice_impact(notice, budget, policy))
+        Ok(self
+            .impact_with_limits(pin, notice, budget, super::default_byte_limit(), policy)?
+            .trace)
+    }
+
+    /// Trace one notice under a shared logical read allowance. A refused read
+    /// leaves the entire notice open, including any provisional exclusions.
+    pub fn impact_with_limits<'a>(
+        &'a self,
+        pin: impl Into<crate::store::Inventory<'a>>,
+        notice: Id,
+        budget: usize,
+        byte_limit: usize,
+        policy: Option<Id>,
+    ) -> Result<ImpactReport> {
+        super::validate_limits(0, byte_limit)?;
+        self.with_read_view(|| {
+            let bytes = ReadBudget::new(byte_limit);
+            let view = self.inventory(pin)?.with_read_budget(&bytes);
+            let result = view.notice_impact(notice, budget, policy, &bytes);
+            let trace = if bytes.refused() {
+                let mut trace = Impact::new(view.id(), notice);
+                trace.byte_limit_reached = true;
+                trace.frontier.insert(notice);
+                trace
+            } else {
+                result?
+            };
+            Ok(ImpactReport {
+                trace,
+                budget,
+                byte_limit,
+                bytes_read: byte_limit - bytes.remaining(),
+            })
+        })
     }
 }
 
@@ -74,7 +108,9 @@ impl InventoryReader<'_> {
         let mut inventory = ReadInventory::default();
         let read = |inventory: &mut ReadInventory, ids: &IdSet| {
             ids.iter().all(|&id| {
-                !id.is_record() || inventory.documents.contains_key(&id) || inventory.read(self, id)
+                !id.is_record()
+                    || inventory.documents.contains_key(&id)
+                    || inventory.read_for_impact(self, id).is_ok()
             })
         };
         if !read(&mut inventory, &route.dependents) {
@@ -116,7 +152,13 @@ impl InventoryReader<'_> {
         }))
     }
 
-    fn notice_impact(&self, notice: Id, budget: usize, policy: Option<Id>) -> Result<Impact> {
+    fn notice_impact(
+        &self,
+        notice: Id,
+        budget: usize,
+        policy: Option<Id>,
+        bytes: &ReadBudget,
+    ) -> Result<Impact> {
         let n = self.read(notice)?;
         ensure!(
             n.kind == Kind::Notice,
@@ -160,33 +202,20 @@ impl InventoryReader<'_> {
             horizon: self,
             inventory: &inventory,
         };
-        let mut result = Impact {
-            snapshot: self.id(),
-            unscanned,
-            notice,
-            frontier,
-            by_kind: BTreeMap::new(),
-            needs_reassessment: BTreeMap::new(),
-            outside_scope: BTreeMap::new(),
-            correction_authority: None,
-        };
+        let mut result = Impact::new(self.id(), notice);
+        result.unscanned = unscanned;
+        result.frontier = frontier;
+        result.policy_applied = selected_policy.is_some();
         if let Some(mut correction) = input {
             if let Some(policy) = &selected_policy {
                 let keys = correction_keys(policy)?;
                 if let Some(inputs) = selector {
-                    correction.bind(
-                        evidence,
-                        policy,
-                        budget,
-                        inputs,
-                        &ReadBudget::standard(),
-                        |active| {
-                            evidence
-                                .signed_corrections(&keys, Some(active))
-                                .next()
-                                .is_some()
-                        },
-                    );
+                    correction.bind(evidence, policy, budget, inputs, bytes, |active| {
+                        evidence
+                            .signed_corrections(&keys, Some(active))
+                            .next()
+                            .is_some()
+                    });
                 }
                 result.correction_authority = evidence.correction_signature(&keys, notice, &n);
             }
@@ -209,11 +238,10 @@ impl InventoryReader<'_> {
         };
         // A mixed notice has two independent routes. Limits on a calibration use
         // do not narrow an explicit challenge, and a target cannot widen the calibration.
-        let recorded = selected_policy
+        let grants = selected_policy
             .as_ref()
-            .and_then(|p| crate::science::Grants::read(p).ok())
-            .map(|grants| RecordedUses::resolve(docs, docs.keys().copied(), grants, budget))
-            .unwrap_or_default();
+            .and_then(|p| crate::science::Grants::read(p).ok());
+        let recorded = RecordedUses::resolve(docs, docs.iter(), grants, budget);
         let calibration = n
             .optional("calibration")
             .ok()
@@ -498,7 +526,32 @@ fn trace_notice_impact(
     Ok(affected)
 }
 
+/// Effective limits and the logical bytes consumed by this particular trace.
+#[derive(Debug, Serialize)]
+pub struct ImpactReport {
+    #[serde(flatten)]
+    pub trace: Impact,
+    pub budget: usize,
+    pub byte_limit: usize,
+    pub bytes_read: usize,
+}
+
 impl Impact {
+    fn new(snapshot: Id, notice: Id) -> Self {
+        Self {
+            snapshot,
+            notice,
+            frontier: IdSet::new(),
+            unscanned: None,
+            policy_applied: false,
+            byte_limit_reached: false,
+            by_kind: BTreeMap::new(),
+            needs_reassessment: BTreeMap::new(),
+            outside_scope: BTreeMap::new(),
+            correction_authority: None,
+        }
+    }
+
     fn record(&mut self, docs: &Documents, id: Id, impact: CorrectionImpact) -> Result<()> {
         let groups = match impact {
             CorrectionImpact::Affected => &mut self.by_kind,
@@ -521,6 +574,10 @@ impl Impact {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Impact {
+    /// Whether this report used the requested recipient policy.
+    pub policy_applied: bool,
+    /// At least one logical read was refused. Retry the full trace at the same pin.
+    pub byte_limit_reached: bool,
     pub snapshot: Id,
     /// Unexamined suffix of the snapshot’s record order.
     pub unscanned: Option<UnscannedRecords>,

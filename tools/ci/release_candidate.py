@@ -18,7 +18,6 @@ import zlib
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "naome-core/naome-protocol"
 WEB = f"https://github.com/{REPO}"
-PAPER = "research-evidence-protocol.pdf"
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_NOTES_BYTES = 256 * 1024
 MAX_CANDIDATE_BYTES = 64 * 1024 * 1024
@@ -70,8 +69,7 @@ def downloads(tag):
     for target, (label, ext) in TARGETS.items():
         name = f"nao-{tag}-{target}{ext}"
         files.append((label, "nao-" + target, name, name + ".sha256"))
-    files.extend([("Rust source package", "nao-source", f"naome-protocol-{tag[1:]}.crate", None),
-                  ("Protocol whitepaper", "nao-source", PAPER, None)])
+    files.append(("Rust source package", "nao-source", f"naome-protocol-{tag[1:]}.crate", None))
     return files
 
 
@@ -104,8 +102,6 @@ def prepare(packages, output, tag, previous, commit, run_id, editorial):
             with tarfile.open(path, "r:gz") as archive:
                 info = json.load(archive.extractfile(f"{prefix}/.cargo_vcs_info.json"))["git"]
                 require(info.get("sha1") == commit and not info.get("dirty"), "Crate does not identify the qualified commit")
-                pdf = archive.extractfile(f"{prefix}/spec/{PAPER}").read()
-                require(pdf == (path.parent / PAPER).read_bytes(), "Crate and standalone whitepapers differ")
         checksum_link = f" · [checksum file]({base}/{sidecar})" if sidecar else ""
         rows.append(f"| [{label}]({base}/{name}) | `{digest}`{checksum_link} |")
     footer = "\n".join(["### Downloads and SHA-256 checksums", "", "| Download | SHA-256 |", "| --- | --- |", *rows, "",

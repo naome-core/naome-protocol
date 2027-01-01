@@ -34,8 +34,6 @@ class CandidateTest(unittest.TestCase):
             if sidecar:
                 (directory / name).write_bytes(data)
                 (directory / sidecar).write_text(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
-            elif name == release.PAPER:
-                (directory / name).write_bytes(b"test paper")
             else:
                 self.crate = directory / name
                 self.write_crate(self.commit)
@@ -46,11 +44,10 @@ class CandidateTest(unittest.TestCase):
 
     def write_crate(self, commit):
         with tarfile.open(self.crate, "w:gz") as archive:
-            for name, data in [(".cargo_vcs_info.json", json.dumps({"git": {"sha1": commit}}).encode()),
-                               ("spec/" + release.PAPER, b"test paper")]:
-                info = tarfile.TarInfo(self.crate.stem + "/" + name)
-                info.size = len(data)
-                archive.addfile(info, io.BytesIO(data))
+            data = json.dumps({"git": {"sha1": commit}}).encode()
+            info = tarfile.TarInfo(self.crate.stem + "/.cargo_vcs_info.json")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
 
     def prepare(self):
         release.prepare(self.packages, self.output, self.tag, self.previous, self.commit, self.run_id, "Editorial text\n")
@@ -73,7 +70,7 @@ class CandidateTest(unittest.TestCase):
         notes = (self.output / "release-notes.md").read_text()
         self.assertTrue(notes.startswith("Editorial text\n\n### Downloads"))
         assets = list((self.output / "assets").iterdir())
-        self.assertEqual(len(assets), 8)
+        self.assertEqual(len(assets), 7)
         for asset in assets:
             self.assertIn(f"/download/{self.tag}/{asset.name})", notes)
             if not asset.name.endswith(".sha256"):
@@ -216,13 +213,9 @@ class CandidateTest(unittest.TestCase):
                 else:
                     path.write_bytes(original)
 
-    def test_mismatched_crate_and_paper_are_rejected(self):
+    def test_mismatched_crate_commit_is_rejected(self):
         self.write_crate("a" * 40)
         with self.assertRaisesRegex(ValueError, "commit"):
-            self.prepare()
-        self.write_crate(self.commit)
-        (self.crate.parent / release.PAPER).write_bytes(b"different")
-        with self.assertRaisesRegex(ValueError, "whitepapers"):
             self.prepare()
 
     def test_approval_and_successful_main_ci_must_match(self):

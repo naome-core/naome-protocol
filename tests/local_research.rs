@@ -162,7 +162,25 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     )?;
     let next = elsewhere.run(&["snapshot", "--continue"])?;
     assert_ne!(next, first);
-    elsewhere.run(&["show", identifier(&next), identifier(&revised)])?;
+    // A successful capture and a newer full snapshot do not widen an earlier pin.
+    let unavailable = elsewhere.reject(
+        &["show", identifier(&first), identifier(&revised)],
+        "unavailable_input",
+    )?;
+    assert_eq!(unavailable["next_action"], "obtain_readable_input");
+    assert!(unavailable.get("data").is_none());
+    for (pin, expected) in [(&first, &original), (&selected, &revised)] {
+        let page = elsewhere.run(&["search", "--inventory", "2", "--head", identifier(pin)])?;
+        assert_eq!(page["head"], *pin);
+        assert_eq!(page["ids"], json!([expected]));
+        assert_eq!(page["limited"], false);
+        assert!(page["after"].is_null());
+        let shown = elsewhere.run(&["show", identifier(pin), identifier(expected)])?;
+        assert_eq!(
+            elsewhere.run(&["show", identifier(&next), identifier(expected)])?,
+            shown
+        );
+    }
     assert_eq!(elsewhere.run(&["status"])?["archive"]["pending_objects"], 0);
     let store = Archive::open_for_read(&archive)?;
     assert_eq!(
@@ -910,7 +928,41 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let hits = result["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["id"], json!(correction));
-    let impact = cli.run(&["impact", pin, identifier(&hits[0]["id"])])?;
+    let notice = identifier(&hits[0]["id"]);
+    let impact = cli.run(&["impact", pin, notice])?;
+    assert_eq!(impact["policy_applied"], false);
+    assert_eq!(impact["byte_limit_reached"], false);
+    let policy = case.queries[2].policy.to_string();
+    let trace = |steps, bytes| {
+        support::cli::report(&cli.invoke(&[
+            "impact",
+            pin,
+            notice,
+            "--policy",
+            &policy,
+            "--budget",
+            steps,
+            "--byte-limit",
+            bytes,
+        ])?)
+    };
+    let complete = trace("10000", "67108864")?;
+    assert_eq!(complete["data"]["policy_applied"], true);
+    for (steps, bytes, action) in [
+        ("1", "67108864", "increase_budget"),
+        ("10000", "0", "increase_byte_budget"),
+    ] {
+        let partial = trace(steps, bytes)?;
+        assert_eq!(partial["status"], "partial");
+        assert_eq!(partial["next_action"], action);
+        let data = &partial["data"];
+        assert_eq!(data["snapshot"], corrected);
+        assert_eq!(data["notice"], notice);
+        assert_eq!(data["policy_applied"], false);
+        assert_eq!(data["budget"], steps.parse::<usize>()?);
+        assert_eq!(data["byte_limit"], bytes.parse::<usize>()?);
+        assert_eq!(data["byte_limit_reached"], bytes == "0");
+    }
     assert!(
         impact["by_kind"]["assessment"]
             .as_array()

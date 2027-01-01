@@ -1,0 +1,5 @@
+kind: upgrade
+body: Release downloads now consist of three native packages, their SHA-256 files and the Rust source package. Each package includes the modular specification.
+custom:
+  area: Release downloads
+  action: Update download allowlists to match the seven assets. Use nao specification or spec/protocol.json for the protocol definition.

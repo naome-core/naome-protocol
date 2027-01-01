@@ -1,0 +1,1 @@
+Indexed prefix searches can now skip unrelated documents even when many records contain the same few matching words. Existing v0.1.20 archives and indexes can be used directly.

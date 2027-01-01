@@ -64,11 +64,14 @@ impl ReadInventory {
     ) -> Result<(Self, IdSet, Option<UnscannedRecords>)> {
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
-        let unscanned = horizon.scan_documents(None, budget, "read", |id, read| {
-            if !inventory.record_read(horizon, id, read, None) {
+        let unscanned = horizon.scan_records(None, budget, |id| {
+            if let Err(error) = inventory.read_for_impact(horizon, id) {
+                if error.is::<crate::store::InventoryBudgetExceeded>() {
+                    return Err(error);
+                }
                 frontier.insert(id);
             }
-            Ok(())
+            Ok(true)
         })?;
         Ok((inventory, frontier, unscanned))
     }
@@ -233,8 +236,11 @@ impl ReadInventory {
         Ok(&self.identity_checks)
     }
 
-    pub(super) fn read(&mut self, horizon: &InventoryReader<'_>, id: Id) -> bool {
-        self.record_read(horizon, id, horizon.read(id), None)
+    // Impact reports gaps directly in the frontier. They never replay a scan
+    // or reuse its charges, so only retain the document and its evidence indexes.
+    pub(super) fn read_for_impact(&mut self, horizon: &InventoryReader<'_>, id: Id) -> Result<()> {
+        self.index_document(id, horizon.read(id)?, true);
+        Ok(())
     }
 
     pub(crate) fn record_read(
@@ -257,6 +263,11 @@ impl ReadInventory {
         let hidden = read.is_err() && horizon.may_be_notice(id);
         self.inspected.insert(id, Inspection { bytes, hidden });
         let Ok(document) = read else { return false };
+        self.index_document(id, document, retain);
+        true
+    }
+
+    fn index_document(&mut self, id: Id, document: Document, retain: bool) {
         match document.notice_kind() {
             Some(Kind::Notice) => {
                 if self.notices.insert(id) {
@@ -278,7 +289,7 @@ impl ReadInventory {
             }
             kind if !retain => {
                 self.skipped_identity_checks |= kind == Some(Kind::Assessment);
-                return true;
+                return;
             }
             _ => {}
         }
@@ -287,7 +298,6 @@ impl ReadInventory {
                 .insert(id, document.roles("alternative").collect());
         }
         self.documents.insert(id, document);
-        true
     }
 
     /// Reuse a scan charge only for a record actually decoded in this view.

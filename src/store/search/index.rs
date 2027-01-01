@@ -120,15 +120,53 @@ pub(super) fn kind_key(k: Kind) -> String {
 fn bucket(bytes: &[u8]) -> String {
     hex::encode(&Id::blob(bytes).reference_parts().2[..12])
 }
-pub(super) fn label_key(tag: &str, value: &str) -> String {
-    format!("{tag}/{}/", bucket(value.as_bytes()))
+pub(super) const DOCUMENTS: &str = "d/";
+
+pub(super) fn subject_key(value: &str) -> String {
+    format!("s/{}/", bucket(value.as_bytes()))
 }
+
+pub(super) fn scope_key(value: &str) -> String {
+    format!("p/{}/", bucket(value.as_bytes()))
+}
+
 pub(super) fn word_key(word: &str) -> String {
     format!(
         "w/{}",
         hex::encode(&word.as_bytes()[..word.len().min(KEY_PREFIX_BYTES)])
     )
 }
+
+pub(super) fn word_posting(word: &str) -> String {
+    word_key(word) + "/"
+}
+
+pub(super) fn word_buckets(
+    tree: &mut Tree<'_>,
+    root: Id,
+    key: &str,
+) -> Result<Option<Vec<String>>> {
+    // A frequent prefix can have many owners but few word buckets.
+    // Find every bucket before merging its ordered posting. Never use
+    // an incomplete list, even if a continuation skips earlier IDs.
+    const MAX_BUCKETS: usize = 16;
+    let mut buckets = Vec::new();
+    let mut cursor = key.to_owned();
+    while let Some((entry, _)) = tree.ordered_page(root, Some(&cursor), 1)?.pop() {
+        if !entry.starts_with(key) {
+            break;
+        }
+        if buckets.len() == MAX_BUCKETS {
+            return Ok(None);
+        }
+        let (word, _) = entry.rsplit_once('/').context(InvalidSearchIndex)?;
+        // Hex word keys sort extensions after the slash and IDs below '~'.
+        cursor = format!("{word}/~");
+        buckets.push(format!("{word}/"));
+    }
+    Ok(Some(buckets))
+}
+
 pub(super) fn equal_key(path: &[FieldPart], value: &Value) -> Result<String> {
     let Value::Number(n) = value else {
         return Ok(format!(
@@ -214,7 +252,7 @@ impl Postings {
 
     fn text(&mut self, text: &str, id: Id) -> Result<()> {
         for word in tokens(text) {
-            self.insert(word_key(&word) + "/", id)?;
+            self.insert(word_posting(&word), id)?;
         }
         Ok(())
     }
@@ -246,10 +284,10 @@ impl Postings {
     }
 
     fn document(&mut self, doc: &Document, id: Id) -> Result<()> {
-        self.insert("d/".into(), id)?;
+        self.insert(DOCUMENTS.into(), id)?;
         self.insert(kind_key(doc.kind), id)?;
-        self.insert(label_key("s", &doc.subject), id)?;
-        self.insert(label_key("p", &doc.scope), id)?;
+        self.insert(subject_key(&doc.subject), id)?;
+        self.insert(scope_key(&doc.scope), id)?;
         self.text(&doc.subject, id)?;
         self.text(&doc.scope, id)?;
         for (name, value) in &doc.fields {

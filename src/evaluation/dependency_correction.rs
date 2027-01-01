@@ -78,7 +78,7 @@ impl<'a> DependencyCorrection<'a> {
         if !inputs
             .iter()
             .filter_map(|id| docs.get(id))
-            .any(Document::has_history)
+            .any(|doc| doc.inputs.iter().any(|e| !doc.active_role(&e.role)))
         {
             return Some(inputs);
         }

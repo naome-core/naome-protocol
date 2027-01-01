@@ -5,7 +5,7 @@ default-members = ["."]
 [package]
 name = "naome-protocol"
 default-run = "nao"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -16,7 +16,6 @@ include = [
     "src/**/*.rs", "src/**/*.sql",
     "spec/protocol.json", "spec/modules/*.json",
     "spec/kits/A.json", "spec/kits/research-profile.txt",
-    "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf",
     "README.md", "LICENSE",
 ]
 

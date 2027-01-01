@@ -3768,20 +3768,30 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
         let imported = peer.merge_head(&db, horizon.id()?)?;
         assert_eq!(imported, horizon.id()?);
         #[cfg(feature = "cli")]
-        assert_eq!(
-            support::run_json(
-                tmp.path(),
-                &path,
-                &[
-                    "impact",
-                    &imported.to_string(),
-                    &notice.to_string(),
-                    "--policy",
-                    &admitted.to_string()
-                ],
-            )?,
-            json!(impact),
-        );
+        {
+            let report = peer.impact_with_limits(
+                imported,
+                notice,
+                10_000,
+                evaluation::default_byte_limit(),
+                Some(admitted),
+            )?;
+            assert_eq!(report.trace, impact);
+            assert_eq!(
+                support::run_json(
+                    tmp.path(),
+                    &path,
+                    &[
+                        "impact",
+                        &imported.to_string(),
+                        &notice.to_string(),
+                        "--policy",
+                        &admitted.to_string()
+                    ],
+                )?,
+                json!(report),
+            );
+        }
         for (arm, receipt, forwarded) in arms {
             let affected = arm == second;
             for arg in [arm, forwarded] {

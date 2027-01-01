@@ -520,6 +520,16 @@ fn profiles_share_correction_gates_and_preserve_historical_replay() -> Result<()
             ],
         ),
         (
+            "survey transects",
+            &["east", "west"][..],
+            [
+                json!(["span", "east", 30, 35]),
+                json!(["union", "east", 29, 30, 34, 36]),
+                json!(["span", "east", 22, 30]),
+                json!(["span", "west", 31, 32]),
+            ],
+        ),
+        (
             "axial events",
             &["sample-clock-1", "unrelated-clock"][..],
             [
@@ -1009,6 +1019,25 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
             .is_some()
     );
     assert!(expected.by_kind["occurrence"].contains(&read));
+    let mut costs = Vec::new();
+    for db in [&a, &offline] {
+        let run = |limit| db.impact_with_limits(s.id()?, notice, 2000, limit, Some(policy));
+        let full = run(naome_protocol::evaluation::default_byte_limit())?;
+        assert_eq!(full.trace, expected);
+        assert!(full.trace.policy_applied);
+        assert_eq!(run(full.bytes_read)?.trace, expected);
+        costs.push(full.bytes_read);
+        for limit in [0, full.bytes_read - 1] {
+            let partial = run(limit)?;
+            assert!(partial.bytes_read <= limit);
+            let trace = partial.trace;
+            assert!(trace.byte_limit_reached && !trace.policy_applied);
+            assert_eq!(trace.frontier, [notice].into());
+            assert!(trace.by_kind.is_empty() && trace.outside_scope.is_empty());
+            assert!(trace.correction_authority.is_none());
+        }
+    }
+    assert!(costs[0] < costs[1]);
     for budget in [0, 1, 16, 1000] {
         assert_eq!(
             offline.impact(s.id()?, notice, budget, None)?,
@@ -1484,6 +1513,15 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
         }
     }
     let original = db.snapshot("original chart", Default::default())?;
+    let mut originals = std::collections::BTreeMap::new();
+    for (_, _, q, count) in &cases {
+        for query in [q, count] {
+            let receipt = assess(&db, &original, query)?;
+            assert_eq!(receipt.result, Some(Standing::Supported));
+            let id = deposit_receipt(&db, &original, query, &receipt)?;
+            originals.insert(query.arguments[0], id);
+        }
+    }
     let (notice, signature) = study.notice(table, &row(0), erratum, ISSUER)?;
     let after = db.snapshot("corrected chart", [original.id()?].into())?;
     let peer = Archive::memory()?;
@@ -1491,6 +1529,11 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     let impact = peer.impact(&after, notice, 1000, Some(policy))?;
     assert_eq!(impact.correction_authority, Some(signature));
     assert!(impact.frontier.is_empty());
+    let mut history = std::collections::BTreeMap::new();
+    for (argument, first) in originals {
+        let next = db.reassess(after.id()?, first, &[], None)?;
+        history.insert(argument, (first, next.id));
+    }
     // Withdrawing the whole source also follows mappings in the unscoped report.
     let withdrawal = study.record(
         Kind::Notice,
@@ -1504,24 +1547,39 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     for (n, transform, query, count_query) in cases {
         let arg = query.arguments[0];
         let reading = peer.read(&after, arg, "read")?.one("reading")?;
-        assert_standing(&db, &original, &query, Standing::Supported)?;
-        let reassessed = assess(&peer, &after, &query)?;
-        assert_eq!(reassessed.applicable_notices.contains(&notice), n == 0);
-        assert_eq!(
-            reassessed.result,
-            Some(if n == 0 {
-                Standing::Unresolved
-            } else {
-                Standing::Supported
-            })
-        );
-        assert_standing(&db, &original, &count_query, Standing::Supported)?;
-        let withdrawn_count = assess(&peer, &withdrawn, &count_query)?;
-        assert_eq!(withdrawn_count.result, Some(Standing::Unresolved));
-        assert!(whole_table.by_kind["argument"].contains(&count_query.arguments[0]));
-        if n == 1 {
-            assert!(withdrawn_count.applicable_notices.contains(&withdrawal));
+        let corrected = if n == 0 {
+            Standing::Unresolved
+        } else {
+            Standing::Supported
+        };
+        // A recorded field survives withdrawal of documentary provenance alone.
+        // Counting stations still requires the mapped station identity.
+        for (q, current) in [(&query, corrected), (&count_query, Standing::Unresolved)] {
+            let (first, second) = history[&q.arguments[0]];
+            for (id, head, result) in [
+                (first, original.id()?, Standing::Supported),
+                (second, after.id()?, corrected),
+            ] {
+                let replay = peer.replay_assessment(&withdrawn, id)?;
+                assert!(replay.matches);
+                assert_eq!(replay.head, head);
+                assert_eq!(replay.replayed.result, Some(result));
+                assert_eq!(
+                    replay.replayed.applicable_notices.contains(&notice),
+                    head == after.id()? && n == 0
+                );
+            }
+            let latest = peer.reassess(withdrawn.id()?, second, &[], None)?;
+            assert_eq!(latest.receipt.result, Some(current));
+            assert_eq!(assess(&peer, &withdrawn, q)?.result, Some(current));
+            if n == 1 {
+                assert_eq!(
+                    latest.receipt.applicable_notices.contains(&withdrawal),
+                    current == Standing::Unresolved
+                );
+            }
         }
+        assert!(whole_table.by_kind["argument"].contains(&count_query.arguments[0]));
         let class = if n == 0 {
             &impact.by_kind
         } else {
@@ -1681,5 +1739,88 @@ fn the_steps_for_all_uses_of_a_correction_share_one_bound() -> Result<()> {
             assert_eq!(uses, (steps - 4) / 5);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn audit_only_links_preserve_access_without_reopening_independent_readings() -> Result<()> {
+    let db = Archive::memory()?;
+    let study = Study { archive: &db };
+    let key = fixture::public_key(ISSUER);
+    let policy = study.policy(json!({"keys":{"data-origin":[key],"notice":[key]}}))?;
+    let claim = study.threshold(200)?;
+    let old = db.blob(b"earlier instrument", Id::blob(PUBLIC))?.id;
+    let new = db.blob(b"independent instrument", Id::blob(PUBLIC))?.id;
+    let mut cases = vec![];
+    for role in ["previous-version", "previous-result", "correction"] {
+        for active in [false, true] {
+            let mut links = vec![link(role, old)];
+            if active {
+                links.push(link("premise", old));
+            }
+            let query = study.query(claim, policy, link("source-input", new), 250, links)?;
+            cases.push((role, active, query));
+        }
+    }
+    let before = db.snapshot("two instruments", Default::default())?;
+    let mut receipts = vec![];
+    for (_, _, query) in &cases {
+        let result = assess(&db, &before, query)?;
+        assert_eq!(result.result, Some(Standing::Supported));
+        assert!(result.dependencies.contains(&old));
+        receipts.push(deposit_receipt(&db, &before, query, &result)?);
+    }
+    let notice = study.record(
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"earlier instrument recalled"}),
+        vec![link("target", old)],
+    )?;
+    sign(&db, notice, SCOPE, "notice", ISSUER)?;
+    let after = db.snapshot("recall", [before.id()?].into())?;
+    let impact = db.impact(&after, notice, 1000, Some(policy))?;
+    let peer = Archive::memory()?;
+    let pin = peer.merge_head(&db, after.id()?)?;
+    assert_eq!(peer.impact(pin, notice, 1000, Some(policy))?, impact);
+    assert_eq!(
+        peer.impact(pin, notice, 1000, None)?.by_kind,
+        impact.by_kind
+    );
+    for ((role, active, query), receipt) in cases.iter().zip(receipts) {
+        let current = assess(&db, &after, query)?;
+        assert_eq!(
+            current.applicable_notices.contains(&notice),
+            *active,
+            "{role}"
+        );
+        assert_eq!(
+            current.result,
+            Some(if *active {
+                Standing::Unresolved
+            } else {
+                Standing::Supported
+            })
+        );
+        support::assert_impact(&impact, "argument", query.arguments[0], *active);
+        support::assert_impact(&impact, "assessment", receipt, *active);
+        assert!(peer.replay_assessment(&after, receipt)?.matches);
+        let review = review_request(
+            before.id()?,
+            pin,
+            policy,
+            vec![review_case(new, receipt, "first")],
+        );
+        if *active {
+            assert_rejected(
+                &peer.review_evidence(&review)?.rows[0],
+                RejectionCode::ReassessmentRequired,
+            );
+        } else {
+            assert_verified(&peer, &review, &[receipt])?;
+        }
+    }
+    peer.withdraw(old)?;
+    let unavailable = assess(&peer, &after, &cases[0].2)?;
+    assert!(unavailable.frontier.contains(&old));
+    assert_ne!(unavailable.result, Some(Standing::Supported));
     Ok(())
 }

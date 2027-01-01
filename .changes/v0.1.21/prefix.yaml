@@ -1,0 +1,4 @@
+kind: change
+body: For a frequent prefix with a small set of matching words, search merges their ordered record lists and checks each candidate against the original evidence. A broader prefix can still require a full pass. Follow the returned continuation even when a page has no hits.
+custom:
+  area: Search

@@ -1,6 +1,6 @@
 {
   "contract": {
-    "authority": "This edition and its pinned resources define the protocol. The paper is explanatory. The profile bytes are immutable. For this edition use generated.kinds for supported assignments and rules.research for canonical JSON. A historical label in the profile cannot authorize interpretation. No automatic migration or fallback.",
+    "authority": "This edition and its pinned resources define the protocol. The profile bytes are immutable. For this edition use generated.kinds for supported assignments and rules.research for canonical JSON. A historical label in the profile cannot authorize interpretation. No automatic migration or fallback.",
     "edition": "version is the package version. format identifies this specification layout. It adds no field to an archive or message.",
     "interfaces": "nao specification returns this index in data. Use --module NAME for a fragment, --resolve for the complete edition or both to resolve one module with its prerequisites. Use --resource PATH for a resource string. Select --raw for the original bytes of the index, a module or a resource. The Rust API exposes specification::module, specification::resolve and specification::resource.",
     "limits": "Use generated.capabilities for the native limits, method bindings, diagnostics and policy roles. max_items, max_links and related names refer to its science object. Numbers of bytes count octets. Science defaults are under science.default_limits and policy maxima under generated.science_ceilings. For portable methods use science.wasm. For .nao files use the archive object. Interpret each bound as inclusive unless stated otherwise.",
@@ -51,13 +51,13 @@
       "sha256": "6536d7e29306f2a33d78dad5f29e987d2c34f6484697b98ef6f6ab179d7a77d0"
     },
     "corrections": {
-      "id": "1:1:24d0e4f2d5a6248e05fe526dbf189e63daccda728e81bd88bb729cb5f25bad6b",
+      "id": "1:1:e37fc2149765f45b3c51f0d81356885a1bcb7f30042a996be20a9480c96ae8e3",
       "path": "modules/corrections.json",
       "requires": [
         "science"
       ],
       "resources": [],
-      "sha256": "93f361ebf4ae1caf8c756f0afdee033de5730a5b67d91f6524fd5ebc475e6891"
+      "sha256": "07c644fff0399502df667cfca8d157e98a36a548e68263ff14d8f382d3a32892"
     },
     "encoding": {
       "id": "1:1:fd6fc29c3d9fb091faa0ab2a2ddf058655e9d1924ede47b7dbaf8e8f155f814c",
@@ -70,13 +70,13 @@
       "sha256": "e6c4f74828d7b530b4b4a5a143204cb84203a23720875dabb42173c29a6fa747"
     },
     "evidence": {
-      "id": "1:1:783d4629f43aec6b703152595bfd4d989df642da9f8ea999dbbda7e9c5c8faba",
+      "id": "1:1:c5adef53cda19d7d62e16ed366ed49e2dddc5138cf85d45157121685b97b2a9b",
       "path": "modules/evidence.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "23eaa808687a8e24843782b4b80a8669d6ae5fe99f8b11ea4b866021365eb85f"
+      "sha256": "3e51e5296a0c2eb5b2352341735825a1c7ec7453eb762fbfae7eea41f253d965"
     },
     "science": {
       "id": "1:1:d0f69750e0395ef8ee9b4fbc9d4946b6a092b5c89d0d1f6f98871fb810a9efd8",
@@ -107,5 +107,5 @@
       "sha256": "2b1250c3bfe08dc4255907f23420a0bfd85989dcd71f5b4f40da474599fcd93b"
     }
   },
-  "version": "0.1.20"
+  "version": "0.1.21"
 }

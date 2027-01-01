@@ -570,6 +570,9 @@ enum ArchiveCommand {
         /// Check cross-archive identity or input correction authority under a recipient policy.
         #[arg(long)]
         policy: Option<Id>,
+        /// Shared logical byte allowance for evidence, profiles and grants.
+        #[arg(long, default_value_t = evaluation::default_byte_limit(), add = Quantity("bytes", Some(0), Some(evaluation::MAX_EVALUATION_BYTE_LIMIT)))]
+        byte_limit: usize,
         /// Bound the record scan and each proof dependency walk.
         #[arg(long, default_value_t = 10000, add = Quantity::STEPS)]
         budget: usize,
@@ -1432,8 +1435,10 @@ fn dispatch(command: ArchiveCommand, out: Output, parser: &mut clap::Command) ->
             notice,
             policy,
             budget,
+            byte_limit,
         } => out.at(head, "read", |db, pin, scope| {
-            let trace = db.impact(pin, scope.resolve(&notice)?, budget, policy)?;
+            let trace =
+                db.impact_with_limits(pin, scope.resolve(&notice)?, budget, byte_limit, policy)?;
             out.prepare(scope, &trace, Decision::impact(&trace))
         }),
         Compare {

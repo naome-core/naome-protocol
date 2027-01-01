@@ -1,6 +1,7 @@
 //! Which evidence an argument uses, independently of any decision about that evidence.
 use super::{EvaluationContext, Method};
 use crate::prelude::*;
+use crate::profile::audit_role;
 use crate::science::{self, BoundRule};
 use crate::store::{Archive, Closure};
 use std::cell::OnceCell;
@@ -127,18 +128,20 @@ impl RecordedUses {
     }
 
     /// Resolve forwarded or indexed arguments against the recipient's own
-    /// grants. Without a checked binding, retain all paths conservatively.
-    pub(super) fn resolve(
-        docs: &Documents,
-        members: impl Iterator<Item = Id> + Clone,
-        grants: Rc<science::Grants>,
+    /// grants. Audit links carry provenance independently of method admission.
+    pub(super) fn resolve<'a>(
+        docs: &'a Documents,
+        documents: impl Iterator<Item = (&'a Id, &'a Document)> + Clone,
+        grants: Option<Rc<science::Grants>>,
         mut budget: usize,
     ) -> Self {
         let lookup = |id| docs.get(&id);
         let mut selected = Self::default();
-        let documents = members.filter_map(|id| Some((id, lookup(id)?)));
-        for (id, arg) in documents.clone() {
-            if arg.argument_method() == Some(Method::DefinedRule)
+        let mut audit = false;
+        for (&id, arg) in documents.clone() {
+            audit |= arg.audit_inputs().next().is_some();
+            if let Some(grants) = &grants
+                && arg.argument_method() == Some(Method::DefinedRule)
                 && let Some(definition) = arg.one(science::RULE_ROLE).ok().and_then(lookup)
                 && definition
                     .fields
@@ -158,20 +161,31 @@ impl RecordedUses {
                 selected.include(&rule);
             }
         }
-        if selected.roles.is_empty() {
+        if selected.roles.is_empty() && !audit {
             return selected;
         }
-        for (id, doc) in documents {
+        for (&id, doc) in documents {
             if !doc.has_transcript() {
                 continue;
             }
             let inputs = active_inputs(doc.roles("argument"), lookup);
-            if inputs.iter().any(|id| selected.roles.contains_key(id)) {
-                let copies = doc
-                    .roles("dependency")
-                    .filter(|target| inputs.contains(target));
-                selected.repeated.extend(copies.map(|target| (id, target)));
-            }
+            let bound = inputs.iter().any(|id| selected.roles.contains_key(id));
+            // A receipt also lists the provenance of its arguments. A flat copy
+            // cannot turn a historical reference into a new use.
+            let audit_roots = inputs
+                .iter()
+                .filter_map(|id| lookup(*id))
+                .flat_map(Document::audit_inputs);
+            let history = input_subset(audit_roots, lookup, |_, _| true, usize::MAX)
+                .expect("no additional limit");
+            let copies = doc.roles("dependency").filter(|target| {
+                if inputs.contains(target) {
+                    bound
+                } else {
+                    history.contains(target)
+                }
+            });
+            selected.repeated.extend(copies.map(|target| (id, target)));
         }
         selected
     }
@@ -315,13 +329,32 @@ pub(super) fn active_subset<'a>(
     include: impl Fn(&Id) -> bool,
     budget: usize,
 ) -> Option<IdSet> {
+    input_subset(
+        roots,
+        lookup,
+        |doc, edge| doc.active_role(&edge.role) && include(&edge.target),
+        budget,
+    )
+}
+
+fn input_subset<'a>(
+    roots: impl IntoIterator<Item = Id>,
+    lookup: impl Fn(Id) -> Option<&'a Document>,
+    include: impl Fn(&Document, &Link) -> bool,
+    budget: usize,
+) -> Option<IdSet> {
     let mut walk = crate::store::BreadthFirst::new(roots);
     while let Some((id, _)) = walk.pop() {
         if walk.seen.len() > budget {
             return None;
         }
         if let Some(doc) = lookup(id) {
-            walk.extend(doc.active_links().map(|edge| edge.target).filter(&include));
+            walk.extend(
+                doc.inputs
+                    .iter()
+                    .filter(|edge| include(doc, edge))
+                    .map(|edge| edge.target),
+            );
         }
     }
     Some(walk.seen)
@@ -647,6 +680,7 @@ impl EvaluationContext<'_, '_> {
         };
         let mut envelopes = BTreeMap::new();
         let mut history = false;
+        let mut audit = false;
         let full = horizon.walk_sources(
             &[root],
             budget,
@@ -656,6 +690,7 @@ impl EvaluationContext<'_, '_> {
             |id, record, _| {
                 let headers = if let Some(doc) = docs.get(&id) {
                     history |= doc.has_history();
+                    audit |= doc.audit_inputs().next().is_some();
                     vec![record.profile, record.access]
                 } else {
                     record.inputs().collect()
@@ -718,18 +753,26 @@ impl EvaluationContext<'_, '_> {
             && method == Some(Method::Delegated)
             && let Ok(grants) = self.science_grants()
         {
-            recorded = RecordedUses::resolve(docs, full.visited.iter().copied(), grants, budget);
+            recorded = RecordedUses::resolve(
+                docs,
+                full.visited.iter().filter_map(|id| docs.get_key_value(id)),
+                Some(grants),
+                budget,
+            );
         }
         let selected = checked.filter(|ids| {
             complete
                 && doc.kind == Kind::Derivation
                 && doc.roles("argument").any(|id| ids.contains(&id))
         });
-        if recorded.roles.is_empty() && selected.is_none() {
+        if recorded.roles.is_empty() && selected.is_none() && !(audit && complete) {
             return Ok((protect(full), None));
         }
         let mut fields = BTreeSet::new();
         let mut active = project(&full, &mut |id, edge| {
+            if complete && audit_role(&edge.role) {
+                return false;
+            }
             if id == root
                 && edge.role == "argument"
                 && selected.is_some_and(|ids| ids.contains(&edge.target))
