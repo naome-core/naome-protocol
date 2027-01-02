@@ -164,7 +164,19 @@ pub struct ReviewRow {
     pub release_attestations: IdSet,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejection: Option<Rejection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub partition_witnesses: Vec<PartitionWitness>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partition_witnesses_truncated: bool,
 }
+
+/// One already checked axis and ancestor shared across independent groups.
+#[derive(Debug, Clone, Serialize)]
+pub struct PartitionWitness {
+    pub role: String,
+    pub ancestor: Id,
+}
+const MAX_PARTITION_WITNESSES: usize = 8;
 
 type Axes<'a> = BTreeSet<(&'a str, Id)>;
 
@@ -775,6 +787,8 @@ impl Archive {
                     origin_attestations: origins.witnesses,
                     release_attestations,
                     rejection,
+                    partition_witnesses: Vec::new(),
+                    partition_witnesses_truncated: false,
                 };
                 if let Some(name) = ex.group.as_deref() {
                     for &axis in &axes {
@@ -791,7 +805,19 @@ impl Archive {
             for ex in &request.cases {
                 let (axes, row) = &validated[ex];
                 let mut row = row.clone();
-                if review.grouped && axes.iter().any(|g| assignments[g].is_none()) {
+                let mut conflicts = axes.iter().filter(|axis| assignments[axis].is_none());
+                if review.grouped {
+                    row.partition_witnesses.extend(
+                        conflicts.by_ref().take(MAX_PARTITION_WITNESSES).map(
+                            |&(role, ancestor)| PartitionWitness {
+                                role: role.to_owned(),
+                                ancestor,
+                            },
+                        ),
+                    );
+                    row.partition_witnesses_truncated = conflicts.next().is_some();
+                }
+                if !row.partition_witnesses.is_empty() {
                     row.rejection = Some(
                         PartitionConflict.reason("shared ancestor crosses independent groups"),
                     );

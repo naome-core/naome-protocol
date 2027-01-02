@@ -271,7 +271,7 @@ fn failures(defs: &mut Value, caps: &Value) {
                 "input":{"anyOf":[reference("Id"),{"type":"null"}]}}}
         ],
         "dependentRequired":{
-            "source_index":["expected_head"],"session":["terminal"],"import_progress":["terminal","retry"],
+            "source_index":["expected_head"],"session":["terminal"],"import_progress":["terminal"],
             "budget_bytes":["required_bytes"],"required_bytes":["budget_bytes"]
         },
         "allOf":[{
@@ -285,6 +285,13 @@ fn failures(defs: &mut Value, caps: &Value) {
             "if":{"properties":{"effect":{"const":"stream_prefix_saved"}}},
             "then":{"required":["stream_progress","retry"],"not":{"required":["import_progress"]}},
             "else":{"not":{"required":["stream_progress"]},"dependentRequired":{"retry":["import_progress"]}}
+        },{
+            "if":{"required":["import_progress"]},
+            "then":{
+                "if":{"properties":{"code":{"const":"stale_import_parent"}}},
+                "then":{"not":{"required":["retry"]},"properties":{"next_action":{"const":"reconcile_import_checkpoint"}}},
+                "else":{"required":["retry"]}
+            }
         },{
             "properties":{"retry":{"const":"use_original_parent"}}
         }]

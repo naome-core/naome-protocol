@@ -285,7 +285,7 @@ failures! {
         NoFullTip,
         #[failure(SelectSnapshotExplicitly, "multiple local tips compete for continuation; select a source or an explicit parent")]
         AmbiguousTip,
-        #[failure(SelectSnapshotExplicitly, "the submitted parent is no longer the sole local tip for this import source")]
+        #[failure(ReconcileImportCheckpoint, "the submitted parent is no longer the sole local tip for this import source")]
         StaleImportParent,
         #[failure(RestartRecordScan, "scan cursor is outside the snapshot record inventory")]
         InvalidRecordCursor,

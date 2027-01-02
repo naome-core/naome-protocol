@@ -1,0 +1,5 @@
+kind: upgrade
+body: A stale custody import reports a checkpoint mismatch while preserving the acknowledged offset and prior effects.
+custom:
+  area: Custody import
+  action: Handle reconcile_import_checkpoint without retrying the stale parent. Read the source tips and reconcile them with the sender checkpoint before submitting again.

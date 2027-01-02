@@ -179,6 +179,8 @@ impl Decision {
             Self::Partial(CheckLimits)
         } else if !gaps.unavailable_input.is_empty() || !gaps.unavailable_record.is_empty() {
             Self::Partial(ObtainReadableInput)
+        } else if !gaps.unsupported_policy.is_empty() {
+            Self::Partial(CheckPolicy)
         } else if !receipt.horizon_complete
             || !receipt.notice_scan_complete()
             || !receipt.frontier.is_empty()

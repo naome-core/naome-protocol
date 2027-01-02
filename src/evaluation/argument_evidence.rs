@@ -674,14 +674,19 @@ impl Receipt {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown predicate or scientific evaluator")]
+pub(super) struct MissingMethodBinding;
+
 impl EvaluationContext<'_, '_> {
     /// Apply the same scientific bindings when computing a warrant and when
     /// relying on a native computation preserved inside a signed assessment.
     pub(super) fn check_claim_bindings(&self, method: Method, argument: &Document) -> Result<()> {
         let claim = &self.claim;
-        if method == Method::Custom && !argument.uses_program() {
-            bail!("unknown predicate or scientific evaluator")
-        }
+        ensure!(
+            method != Method::Custom || argument.uses_program(),
+            MissingMethodBinding
+        );
         for &role in method.operands() {
             check_operand(claim, argument, role)?;
         }

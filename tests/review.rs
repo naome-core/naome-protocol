@@ -137,6 +137,9 @@ fn feature_and_partition_checks_cannot_silently_drop_missing_inputs() -> Result<
     request.cases[0].group = Some("A".into());
     for row in db.review_evidence(&request)?.rows {
         assert_rejected(&row, RejectionCode::PartitionConflict);
+        assert_eq!(row.partition_witnesses.len(), 1);
+        assert_eq!(row.partition_witnesses[0].role, "claim");
+        assert!(!row.partition_witnesses_truncated);
     }
     request.cases[1].group = None;
     request.cases[0].group = None;

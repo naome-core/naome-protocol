@@ -75,12 +75,15 @@
       "verify": "Bind the target by one signed-original edge. Substitute the exact ID string, signer (Attestation subject, 1312-byte ML-DSA-44 public key in lowercase hex), scope and role into signed_array. Use compact UTF-8 research JSON. Require matching scope, role, scheme ML-DSA-44-v1 and context research-policy. Use FIPS 204 pure ML-DSA-44 with empty algorithm context, deterministic signing (32 zero bytes for rnd) and standard verification of the 2420-byte lowercase hex signature. The statement context is part of the signed array. For detached applications replace research-policy with the exact requested context. Select trusted keys independently from the Policy keys map for the role unless a rule specifies a narrower map. A signature authenticates the statement, not an event or its time."
     },
     "coverage_reasons": {
+      "argument_claim_mismatch": "Include a selected argument if its checked context or claim binding differs from the request.",
       "byte_budget": "Records skipped for lack of bytes. Smaller records may still fit.",
       "depth_limit": "Dependencies or programs beyond the nesting limit.",
+      "missing_method_binding": "Include a custom argument with no checker binding when method evaluation reaches the binding check.",
       "step_budget": "Unscanned records or unfinished dependencies at the step limit. For reviewed warrants include the Argument ID when cases x criteria > budget, counting an ordinary warrant as one case, even with a complete inventory. Also include an Argument ID when its program exhausts its budget or the Derivation ID when the interpretation exhausts its budget.",
       "unavailable_input": "Unreadable query inputs or dependencies, including correction sources.",
       "unavailable_record": "Absent, restricted or opaque notice-search candidates.",
-      "unresolved_notice": "Include every notice whose applicability remains uncertain on a checked use, even when required_notices is empty. This covers direct withdrawals, linked calibration notices and open input corrections on arguments, review alternatives, calibration reports and selected interpretations. Include unresolved counter-notices on the selected use if no alternative signer survives. Keep a notice here when one use is uncertain even if another use is affected."
+      "unresolved_notice": "Include every notice whose applicability remains uncertain on a checked use, even when required_notices is empty. This covers direct withdrawals, linked calibration notices and open input corrections on arguments, review alternatives, calibration reports and selected interpretations. Include unresolved counter-notices on the selected use if no alternative signer survives. Keep a notice here when one use is uncertain even if another use is affected.",
+      "unsupported_policy": "Include the requested policy ID if the record is readable and is not a research policy."
     },
     "query": {
       "classification": "A signer inspects a recognised record outside these discovery classes. For an unavailable record at the same head accept only an admitted notice_coverage role and scope, with a signed-original record target. Include the signer witness in dependencies and map the ID to that signature in notice_search.classified_records. Inspect readable envelopes directly. Disable this exception for the whole query whenever foreign_calibration_keys is present, even if empty. Exclusion grants no other access or interpretation. Read Policy.fields.keys[generated.capabilities.notice_coverage.role]. Omit notice_search entirely and do not use classification signatures as exclusion witnesses whenever the key set is absent, empty or disabled by foreign_calibration_keys. The latter condition applies even if role keys are present. Attestations themselves remain members of the inventory. No independent classification dependency is added then.",
@@ -130,10 +133,16 @@
       "AssessmentCoverage": {
         "additionalProperties": false,
         "properties": {
+          "argument_claim_mismatch": {
+            "$ref": "#/$defs/IdSet"
+          },
           "byte_budget": {
             "$ref": "#/$defs/IdSet"
           },
           "depth_limit": {
+            "$ref": "#/$defs/IdSet"
+          },
+          "missing_method_binding": {
             "$ref": "#/$defs/IdSet"
           },
           "step_budget": {
@@ -146,6 +155,9 @@
             "$ref": "#/$defs/IdSet"
           },
           "unresolved_notice": {
+            "$ref": "#/$defs/IdSet"
+          },
+          "unsupported_policy": {
             "$ref": "#/$defs/IdSet"
           }
         },

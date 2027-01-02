@@ -1,0 +1,4 @@
+kind: change
+body: Review rows that conflict across independent groups include the verified shared ancestor and role for up to eight conflicts, with an explicit truncation flag.
+custom:
+  area: Review

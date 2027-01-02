@@ -155,10 +155,59 @@ fn historical_policy_cannot_restore_a_claim_by_dropping_corrections() -> Result<
         historical.fields.insert(field.into(), map);
         query.policy = archive.document(&historical, Id::blob(PUBLIC))?;
         let head = archive.snapshot("historical authorities", [case.published].into())?;
-        let receipt = evaluation::assess(&archive, &head, &query)?;
+        let (receipt, coverage) = evaluation::assess_with_coverage(&archive, &head, &query)?;
+        assert_eq!(coverage.unsupported_policy, [query.policy].into());
+        assert!(coverage.unavailable_input.is_empty());
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert!(!receipt.horizon_complete);
         support::assert_check(&receipt, |c| c.basis == "unsupported query policy");
+    }
+    Ok(())
+}
+
+#[test]
+fn assessment_repair_observations_do_not_change_receipts() -> Result<()> {
+    let (archive, case) = support::seeded()?;
+    let query = &case.queries[2];
+    let original = archive.head(case.published)?;
+    let argument = archive.read(&original, query.arguments[0], "read")?;
+    let mut unknown = argument.clone();
+    unknown
+        .fields
+        .insert("method".into(), json!("local-rubric"));
+    unknown.inputs.retain(|edge| edge.role != "checker");
+    let unknown = archive.document(&unknown, Id::blob(PUBLIC))?;
+    let mut wrong = argument;
+    let other_claim = case.queries[0].target;
+    assert_ne!(other_claim, query.target);
+    wrong.inputs.retain(|edge| edge.role != "claim");
+    wrong.inputs.push(link("claim", other_claim));
+    let wrong = archive.document(&wrong, Id::blob(PUBLIC))?;
+    let head = archive.snapshot("repair diagnostics", [case.published].into())?;
+    for (argument, missing_checker) in [(unknown, true), (wrong, false)] {
+        let q = Query {
+            arguments: argument.into(),
+            ..query.clone()
+        };
+        let report = archive.assess_and_deposit_report(head.id()?, &q)?;
+        assert_eq!(report.receipt.result, Some(Standing::Unresolved));
+        assert!(report.coverage_reasons.unavailable_input.is_empty());
+        if missing_checker {
+            assert_eq!(
+                report.coverage_reasons.missing_method_binding,
+                [argument].into()
+            );
+            assert!(report.coverage_reasons.argument_claim_mismatch.is_empty());
+        } else {
+            assert_eq!(
+                report.coverage_reasons.argument_claim_mismatch,
+                [argument].into()
+            );
+            assert!(report.coverage_reasons.missing_method_binding.is_empty());
+        }
+        let replay = archive.replay_local_assessment(report.id)?;
+        assert!(replay.matches);
+        assert_eq!(replay.replayed, report.receipt);
     }
     Ok(())
 }
