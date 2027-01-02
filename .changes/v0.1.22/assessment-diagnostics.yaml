@@ -1,0 +1,4 @@
+kind: change
+body: Assessment reports distinguish a readable unsupported policy, an argument linked to a different claim and a custom argument without a checker binding. Stored receipt contents and replay are unchanged.
+custom:
+  area: Assessment

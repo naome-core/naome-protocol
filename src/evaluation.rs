@@ -829,7 +829,14 @@ impl<'db> EvaluationContext<'_, 'db> {
         assessment: &mut Assessment,
         binding: Option<Result<BoundRule<'_>>>,
     ) -> Result<CaseWarrant> {
-        ensure!(self.targets_claim(a)?, "argument targets a different claim");
+        if !self.targets_claim(a)? {
+            assessment
+                .trace
+                .coverage
+                .argument_claim_mismatch
+                .insert(proof.argument);
+            bail!("argument targets a different claim");
+        }
         let id = proof.argument;
         let (pending_cases, forwarded) = self.check_corrections(id, a, evidence, assessment)?;
         let trace = &mut assessment.trace;
@@ -851,7 +858,11 @@ impl<'db> EvaluationContext<'_, 'db> {
         );
         let method = a.require_argument_method()?;
         let c = &self.claim;
-        self.check_claim_bindings(method, a)?;
+        self.check_claim_bindings(method, a).inspect_err(|error| {
+            if error.is::<argument_evidence::MissingMethodBinding>() {
+                trace.coverage.missing_method_binding.insert(id);
+            }
+        })?;
         match method {
             Method::SignedTests => self.signed_tests(a, proof, trace),
             Method::ReviewedWarrant => self.reviewed_warrant(a, proof, assessment, &pending_cases),
@@ -1010,6 +1021,15 @@ pub struct AssessmentCoverage {
     /// Required, directly targeted or linked notices with undetermined applicability.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub unresolved_notice: IdSet,
+    /// A readable input cannot serve as the requested research policy.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsupported_policy: IdSet,
+    /// Readable arguments rejected because their claim binding differs from the request.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub argument_claim_mismatch: IdSet,
+    /// Custom arguments that supply no checker binding.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing_method_binding: IdSet,
 }
 
 impl Trace {
@@ -1096,7 +1116,10 @@ fn assess_in(
             ..
         } = &mut assessment.trace;
         let policy = coverage.query_input(q.policy, horizon.read(q.policy))?;
-        ensure!(policy.is_research_policy(), "unsupported query policy");
+        if !policy.is_research_policy() {
+            coverage.unsupported_policy.insert(q.policy);
+            bail!("unsupported query policy");
+        }
         let primary = policy.roles(crate::science::JUDGMENT_ROLE).next();
         if let Some(derivation) = primary {
             out.result = None;

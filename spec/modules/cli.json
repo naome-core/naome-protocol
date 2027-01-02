@@ -79,10 +79,16 @@
         ]
       },
       "AssessmentCoverage": {
+        "argument_claim_mismatch": [
+          "member"
+        ],
         "byte_budget": [
           "member"
         ],
         "depth_limit": [
+          "member"
+        ],
+        "missing_method_binding": [
           "member"
         ],
         "step_budget": [
@@ -95,6 +101,9 @@
           "member"
         ],
         "unresolved_notice": [
+          "member"
+        ],
+        "unsupported_policy": [
           "member"
         ]
       },
@@ -370,6 +379,9 @@
       "OriginExpectation": {
         "$keys": "member"
       },
+      "PartitionWitness": {
+        "ancestor": "member"
+      },
       "ProposalRequest": {
         "generator": "member",
         "inputs": {
@@ -597,6 +609,9 @@
         "origin_attestations": [
           "member"
         ],
+        "partition_witnesses": [
+          "PartitionWitness"
+        ],
         "receipt": "member",
         "release_attestations": [
           "member"
@@ -741,7 +756,7 @@
       "presentation": "Request generated.capabilities.cli.references.full for canonical output. Otherwise use generated.navigation on the selected output and supported local request schemas. A string selects a named declaration or a terminal role. A singleton array applies to each element. An object maps field names to slots. $keys and $values select map keys and values. Reject duplicate keys after expansion. Skip nulls, undeclared locations, literal Document fields, attestation and policy documents and Diagnostic branches. For head use the selected archive snapshot catalog. For custody use its private receipt catalog. For local use ordinary local objects, for member use the chosen head and purpose or ordinary readable objects when the operation has no head. Display navigation_digits digest digits with b: only for object blobs. Emit a short name only when resolving it yields exactly the original ID. Retain the full ID otherwise, including on exhausted presentation limits. Restore complete IDs before validation, hashing, authorization, storage and replay. No name changes a field label, number, scientific value, signed statement, independent pin or original byte sequence.",
       "publication": "Validate a first local write in a private file before installing a new working archive without replacement. A rejected first operation leaves the requested destination absent. An existing archive uses its ordinary transaction boundaries. A stream capture or import can commit multiple batches and an assessment session commits per request. A failure writing a response cannot roll back an already committed operation.",
       "question": "On limited coverage check byte_budget first (check_limits), then unavailable_record or unavailable_input (obtain_readable_input). For a relation problem other than science_budget_exhausted follow the first such code in catalogue order as for that science diagnostic. In particular use check_input for invalid_science_record and check_policy for unadmitted_definition. Otherwise a confirmed candidate, record, dependency or science step shortage suggests increase_budget below the command ceiling and check_limits at it. If no cause is known use inspect_failure. Only retry with authorized resources, preserving the selected head and policy.",
-      "repetition": "A new read may see withdrawals or a different implicit head. For repeat_identical keep the entire request, pins, evidence and output location fixed. For use_original_parent preserve the original source, parent, exact bytes and stream offset. Inspect archive state before another local seal, and inspect outputs before retrying publication to a new file. Inspect each session frame independently. Repetition never overrides a grant or authorizes a replacement.",
+      "repetition": "A new read may see withdrawals or a different implicit head. For repeat_identical keep the entire request, pins, evidence and output location fixed. For use_original_parent preserve the original source, parent, exact bytes and stream offset. Inspect archive state before another local seal, and inspect outputs before retrying publication to a new file. Inspect each session frame independently. Repetition never overrides a grant or authorizes a replacement. For stale_import_parent with import_progress, omit retry and return reconcile_import_checkpoint. Treat the reported head and offset as the acknowledged input position for this invocation. Read refs --tips SOURCE in the same archive, and compare the durable tip, the sender checkpoint and pending batch before choosing an explicit parent. A mismatch does not authorize another submission or a different history.",
       "report": "Use generated.capabilities.cli.report.result on success and report.failure on failure. Empty data is null. A resource is its exact UTF-8 string even when the resource contains JSON. Only operations with raw permit the report.raw option. In original_bytes mode write the exact pinned index, module or resource bytes without framing. Do not reserialize data to recover these bytes. In submission mode write the bounded Submissions JSON directly for grade. Charge the suite byte limit on this submission including its final newline before framing. Framing adds no work to evaluation budgets.",
       "requests": "A runtime failure exits with code 1. An invalid_json diagnostic distinguishes syntax, incomplete and invalid_data. Line and column identify the decoder position when available. For invalid_receipt the field names the part that could not be decoded. A suite_limit diagnostic identifies the SuiteLimit. An assessment session returns individual request failures as JSON lines on standard output and can continue. A terminal session_request_too_large on standard error ends the process before any more requests run.",
       "routing": "For exchange use the first incomplete input for the summary, or the first input if all are complete. Preserve each ArchiveReport and its action. Limited question coverage, unfinished impact searches, missing or opaque or restricted custody coverage, and a structural review with standing open are partial. Follow up on a missing working archive, a withdrawn deposit, reported nonexecution, rejected review rows, impact requiring reassessment and structural review matches. A complete suite submission can contain open scientific cases.",
@@ -1876,6 +1891,39 @@
             }
           },
           {
+            "if": {
+              "required": [
+                "import_progress"
+              ]
+            },
+            "then": {
+              "else": {
+                "required": [
+                  "retry"
+                ]
+              },
+              "if": {
+                "properties": {
+                  "code": {
+                    "const": "stale_import_parent"
+                  }
+                }
+              },
+              "then": {
+                "not": {
+                  "required": [
+                    "retry"
+                  ]
+                },
+                "properties": {
+                  "next_action": {
+                    "const": "reconcile_import_checkpoint"
+                  }
+                }
+              }
+            }
+          },
+          {
             "properties": {
               "retry": {
                 "const": "use_original_parent"
@@ -1888,8 +1936,7 @@
             "required_bytes"
           ],
           "import_progress": [
-            "terminal",
-            "retry"
+            "terminal"
           ],
           "required_bytes": [
             "budget_bytes"
@@ -2771,6 +2818,7 @@
           "obtain_missing_evidence",
           "obtain_readable_input",
           "resolve_access_conflict",
+          "reconcile_import_checkpoint",
           "restart_record_scan",
           "rebuild_search_index",
           "retry_publication",

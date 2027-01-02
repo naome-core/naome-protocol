@@ -429,8 +429,19 @@ fn import_frames_quarantine_atomic_batches_and_resume_the_committed_prefix() -> 
     assert!(archive.resolve(head, Id::blob(b"old"), "read").is_err());
     let repeated = frames("retry.nao", &feed)?;
     assert_eq!(repeated[4]["data"]["admitted"]["replayed"], true);
-    let competing = line("retry.nao", &format!("[{}]\n", entry("new")))?;
-    assert!(!competing.status.success());
+    let before = std::fs::read(root.join("retry.nao"))?;
+    for _ in 0..2 {
+        let competing = line("retry.nao", &format!("[{}]\n", entry("new")))?;
+        assert!(!competing.status.success());
+        assert!(competing.stdout.is_empty());
+        let report: serde_json::Value = serde_json::from_slice(&competing.stderr)?;
+        assert_eq!(report["code"], "stale_import_parent");
+        assert_eq!(report["next_action"], "reconcile_import_checkpoint");
+        assert_eq!(report["effect"], "none");
+        assert_eq!(report["import_progress"]["offset"], 0);
+        assert!(report.get("retry").is_none());
+        assert_eq!(std::fs::read(root.join("retry.nao"))?, before);
+    }
     assert_eq!(archive.custody_tips("stream", None, 2)?, [head]);
     Ok(())
 }

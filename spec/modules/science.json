@@ -1209,7 +1209,7 @@
       "A commitment fixes the recipient's cutoff inventory. It must be contained in the review horizon and inherits its access restrictions. Never infer the cutoff from the outcome. Omitted case inputs and commitment bindings and concealed_roles are empty. A nonempty inputs list requires a commitment. For each binding require a distinct (role, qualifier) pair and exactly one premise with that pair and target on every original Argument, including those reached through delegated Assessments. Require an original Argument for any bindings or concealed roles. These links establish registered availability. A link alone does not establish that the method consumed the value.",
       "Verify the complete dependencies of case inputs, binding targets and any commitment plan at the cutoff. A plan requires case inputs or bindings and activates controlled release. Additional concealed_roles must be distinct and require a plan. Require each role on every original Argument as a premise. Add all occurrences of these roles, including those on delegating Arguments, to protected outcomes. They cannot exclude any other outcomes. Omission of the plan makes no controlled release claim.",
       "If any case has a group, require a nonblank group on every case. Otherwise skip comparisons between groups. Return invalid_case for a missing group, an ambiguous or missing binding, missing required roles or a request for controlled release without inputs. Check duplicate cases and all independence roles even without groups.",
-      "Rebuild each assessment from its recorded query and horizon, verifying its identity and policy. Check the dependencies of evidence at the review horizon. Verify data-origin signatures on contributing arguments, including delegated arguments. In current review check the chosen signature independently even if the same notice already applied to the argument. Require each requested independence role. For both committed inputs and evidence, apply the definition lineage rule to previous-version links of scientific definitions. Keep the full graph for authorization. Exclude history-only paths from independence groups and present notice applicability. Keep any other active path to the same ID. Across otherwise eligible cases flag every partition_conflict involving the same claim or a shared target of a declared role. Flag duplicate_case for repeated receipt, condition and case input lists even without groups.",
+      "Rebuild each assessment from its recorded query and horizon, verifying its identity and policy. Check the dependencies of evidence at the review horizon. Verify data-origin signatures on contributing arguments, including delegated arguments. In current review check the chosen signature independently even if the same notice already applied to the argument. Require each requested independence role. For both committed inputs and evidence, apply the definition lineage rule to previous-version links of scientific definitions. Keep the full graph for authorization. Exclude history-only paths from independence groups and present notice applicability. Keep any other active path to the same ID. Across otherwise eligible cases flag every partition_conflict involving the same claim or a shared target of a declared role. Flag duplicate_case for repeated receipt, condition and case input lists even without groups. On each partition_conflict row emit partition_witnesses with the first eight already verified conflicting {role,ancestor} pairs ordered by role then full ID. The implicit claim axis uses role claim. Set partition_witnesses_truncated to true if another such pair exists. Omit empty fields. A row that failed verification supplies no conflict witness.",
       "For controlled release require an Occurrence bound by plan and feature-cutoff links to the independently pinned Plan and cutoff, and an admitted release signature. Check the release witnesses and their notices at the recorded horizon independently of the replay scan budget and the order of review cases. Keep the original limits when replaying the assessment. Require each argument's signed release to cover the plan, cutoff and declared measurement coordinates of every reading or outcome. Verify concealment and strictly ordered sealing and release times. Check release coverage and concealment for both explicitly declared outcome inputs and observed Occurrences selected by the method, even for an open conclusion. For a calibrated rule check concealment of auxiliary observations as well as ranged readings. An auxiliary signal defined in rules.observation_binding.coordinates adds no measurement restriction. For every other auxiliary observation declaring mode or event, check the coordinates against the release. Keep the coordinate selection for scoped withdrawals in rules.observation_binding.coordinates. Follow the input links of the outcome records recursively regardless of role name. A plan present at the cutoff may pin previously readable common inputs by baseline links. Skip only that exact baseline target and qualifier on a baseline link and the fixed profile blob on a valid measurement-profile edge. Check all other paths to the same target independently, including direct observations selected by the method. Check chunk descriptors as complete payloads. Detect outcomes in the earlier inventory, including equivalent full payloads across chunk layouts and JSON copies differing only in whitespace outside strings. An unreadable potential match cannot establish non-exposure. If a delegated receipt, argument or required record for observation selection is unavailable, including in an incomplete replay cache, return input_unavailable.",
       "A controlled release can share preregistered metadata on a replayed checker witness. Require commitment bindings for the unqualified claim and checker. In the Plan each shared-context link names an exact target and its use as qualifier. On a direct witness of a successfully computed checker, or the Occurrence read through a signed criterion, skip the unqualified unit or type link only if its target is an admitted definition in that calculation and the Plan declares that exact use. On the signed Assessment itself allow the corresponding claim and checker links only for the exact pinned targets and uses declared in the Plan. Other links, other paths, the witness, its source and all ordinary access and correction checks remain subject to the full rules. A shared-context declaration by itself grants nothing.",
       "Select a typed condition whenever at least one closed interpretation of the submitted arguments carries that exact condition ID, including a synthesis or named reading without a primary judgment. If a primary judgment was requested, require both an issued primary judgment and such a typed selection for a conditional review. Reject a missing selection in this case as invalid_case. Keep the whole result and all its dependencies for review. A typed selection does not narrow notices to one review alternative. Include the source reads of every interpretation in permission checks. Current review also checks freshness, withdrawals, input corrections, standing, applicable notices and any typed results at the chosen horizon. Preserve disagreements. A changed interpretation or an open correction can require reassessment. Return one row per supplied case in order with its receipt, verified witnesses when available, and a structured rejection on failure. Review writes no records. A successful row checks the stated conditions and can refer to an unresolved claim.",
@@ -3237,6 +3237,22 @@
           }
         ]
       },
+      "PartitionWitness": {
+        "additionalProperties": false,
+        "properties": {
+          "ancestor": {
+            "$ref": "#/$defs/Id"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "ancestor"
+        ],
+        "type": "object"
+      },
       "Position": {
         "oneOf": [
           {
@@ -4384,6 +4400,15 @@
           },
           "origin_attestations": {
             "$ref": "#/$defs/IdSet"
+          },
+          "partition_witnesses": {
+            "items": {
+              "$ref": "#/$defs/PartitionWitness"
+            },
+            "type": "array"
+          },
+          "partition_witnesses_truncated": {
+            "type": "boolean"
           },
           "receipt": {
             "$ref": "#/$defs/Id"

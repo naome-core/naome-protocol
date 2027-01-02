@@ -660,7 +660,7 @@ pub fn generate(
         (
             "science",
             "review",
-            "ReviewRequest Commitment Case OriginExpectation ReviewStanding Review ReviewRow Rejection RejectionCode",
+            "ReviewRequest Commitment Case OriginExpectation ReviewStanding Review ReviewRow PartitionWitness Rejection RejectionCode",
         ),
     ] {
         let src = std::fs::read_to_string(format!("src/{file}.rs")).unwrap();

@@ -44,6 +44,7 @@ pub(crate) enum NextAction {
     ObtainMissingEvidence,
     ObtainReadableInput,
     ResolveAccessConflict,
+    ReconcileImportCheckpoint,
     RestartRecordScan,
     RebuildSearchIndex,
     RetryPublication,
@@ -277,7 +278,9 @@ pub fn error_report(error: &Error) -> Value {
     if let Some(progress) = error.downcast_ref::<custody::ImportProgress>() {
         report["terminal"] = json!(true);
         report["import_progress"] = json!(progress);
-        report["retry"] = json!(Retry::UseOriginalParent);
+        if !matches!(action, NextAction::ReconcileImportCheckpoint) {
+            report["retry"] = json!(Retry::UseOriginalParent);
+        }
         if progress.committed > 0 {
             report["effect"] = json!(Effect::BatchAdmitted);
         }

@@ -93,6 +93,18 @@ impl Contract<'_> {
 }
 
 impl<'ast> Visit<'ast> for Contract<'_> {
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        // Typed failures can retain the same literal receipt diagnostic.
+        for attribute in &item.attrs {
+            if attribute.path().is_ident("error")
+                && let Ok(message) = attribute.parse_args::<syn::LitStr>()
+            {
+                self.errors.insert(message.value());
+            }
+        }
+        syn::visit::visit_item_struct(self, item);
+    }
+
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
         if let Some(value) = literal(&item.expr) {
             self.constants.insert(item.ident.to_string(), value);
